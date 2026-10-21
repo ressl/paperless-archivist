@@ -466,6 +466,7 @@ async fn explicit_conflict_resolution_preserves_intervening_changes() {
     let id: Uuid = sqlx::query_scalar("insert into review_items (paperless_document_id,stage,status,suggested_patch,validation_warnings,baseline) values (1,'metadata','pending',$1,'[]',$2) returning id")
         .bind(json!({"title":"suggestion"})).bind(baseline).fetch_one(&pool).await.unwrap();
     mock.lock().await["title"] = json!("manual change");
+    mock.lock().await["correspondent"] = json!(7);
     let api = TestApi::new(state);
     let conflict = api
         .send(
@@ -513,6 +514,22 @@ async fn explicit_conflict_resolution_preserves_intervening_changes() {
             Some(json!({"patch":{"title":"bad"},"resolution_token":format!("invalid{token}")})),
         )
         .await;
+    // Refreshing the displayed title must not silently acknowledge a changed
+    // correspondent that was never shown in that snapshot.
+    let unseen = api.send(Method::POST, &format!("/api/reviews/{id}/edit"), &session,
+        Some(json!({"patch":{"title":"explicit replacement","correspondent":8},"resolution_token":token}))).await;
+    assert_eq!(unseen.status, StatusCode::CONFLICT, "{}", unseen.body);
+    assert_eq!(mock.lock().await["correspondent"], 7);
+    let refreshed = api
+        .send(
+            Method::GET,
+            &format!("/api/reviews/{id}/conflict-context"),
+            &session,
+            None,
+        )
+        .await;
+    assert_eq!(refreshed.body["current_fields"]["correspondent"], 7);
+    let body = json!({"patch":{"title":"explicit replacement"},"resolution_token":refreshed.body["resolution_token"]});
     mock.lock().await["title"] = json!("another manual change");
     let raced = api
         .send(

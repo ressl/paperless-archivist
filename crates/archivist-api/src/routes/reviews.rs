@@ -730,6 +730,8 @@ pub(crate) async fn review_conflict_context(
     let document = client.get_document(review.paperless_document_id).await?;
     let current = serde_json::to_value(&document)?;
     let mut fields = serde_json::Map::new();
+    let fresh = archivist_apply::review_apply_baseline_for_archive(&document, &client);
+    let mut baseline = review.baseline.clone();
     for field in review
         .conflict_fields
         .as_array()
@@ -739,6 +741,11 @@ pub(crate) async fn review_conflict_context(
     {
         if let Some(value) = current.get(field) {
             fields.insert(field.to_owned(), value.clone());
+            // Only acknowledge the fields actually shown to the reviewer.
+            // Unseen fields retain their original concurrency protection.
+            if let Some(fingerprint) = fresh.get(field) {
+                baseline[field] = fingerprint.clone();
+            }
         }
     }
     let claims = ReviewResolutionClaims {
@@ -746,7 +753,7 @@ pub(crate) async fn review_conflict_context(
         sub: id.to_string(),
         actor,
         exp: (Utc::now() + Duration::minutes(10)).timestamp() as usize,
-        baseline: archivist_apply::review_apply_baseline_for_archive(&document, &client),
+        baseline,
         previous_baseline: review.baseline,
         conflicted_at,
     };
