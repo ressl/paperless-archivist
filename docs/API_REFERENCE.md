@@ -424,7 +424,8 @@ events (`chat.session_created`, `chat.session_renamed`, `chat.session_deleted`,
 | `GET` | `/api/reviews?status=pending&limit=100` | List review items. |
 | `POST` | `/api/reviews/{id}/approve` | Apply the worker suggestion. |
 | `POST` | `/api/reviews/{id}/reject` | Reject the suggestion. |
-| `POST` | `/api/reviews/{id}/edit` | Apply a reviewer-edited patch. |
+| `POST` | `/api/reviews/{id}/edit` | Apply a reviewer-edited `patch`; optional `resolution_token` acknowledges a conflict snapshot. |
+| `GET` | `/api/reviews/{id}/conflict-context` | Read current conflicting values and a ten-minute `resolution_token` bound to this review, conflict and user. Session only, `reviews:write`. |
 | `POST` | `/api/reviews/batch` | Approve/apply or reject up to 100 review items. |
 | `GET` | `/api/reviews/{id}/thumbnail` | Proxied Paperless thumbnail of the review's document (WebP/PNG/JPEG, max 4 MiB). `reviews:read`. |
 | `GET` | `/api/reviews/{id}/preview` | Proxied Paperless preview (archive PDF or image, max 32 MiB), `Cache-Control: private, no-store`. `reviews:read`. |
@@ -435,7 +436,8 @@ The preview proxy is keyed by review id, so only documents in the review queue
 can be fetched with Archivist's Paperless token. The browser never contacts
 Paperless; upstream content types outside the allow-list are refused (502), a
 document missing in Paperless returns 404, and a missing Paperless connection
-409 `NotConfigured`.
+409 `NotConfigured`. Reviews bound to another archive, or legacy reviews without
+an archive binding, return `409` before fetching preview bytes.
 
 Retry body (every field optional; omitted fields keep the current
 configuration):

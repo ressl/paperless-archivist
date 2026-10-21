@@ -94,6 +94,29 @@ pub async fn create_review_item(
     baseline: Value,
     lease_owner: &str,
 ) -> Result<Option<Uuid>> {
+    Ok(create_review_items(
+        pool,
+        job,
+        vec![(suggested_patch, validation_warnings)],
+        baseline,
+        lease_owner,
+    )
+    .await?
+    .and_then(|items| items.into_iter().next()))
+}
+
+/// Publish the whole job's review group in one transaction (#461). No decision
+/// can observe a partial sibling set or settle the job while it is being built.
+pub async fn create_review_items(
+    pool: &DbPool,
+    job: &JobRecord,
+    items: Vec<(Value, Value)>,
+    baseline: Value,
+    lease_owner: &str,
+) -> Result<Option<Vec<Uuid>>> {
+    if items.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
     let mut tx = pool.begin().await?;
     let fenced = sqlx::query(
         r#"
@@ -113,8 +136,10 @@ pub async fn create_review_item(
         return Ok(None);
     }
 
-    let id: Uuid = sqlx::query(
-        r#"
+    let mut ids = Vec::with_capacity(items.len());
+    for (suggested_patch, validation_warnings) in items {
+        let id: Uuid = sqlx::query(
+            r#"
         insert into review_items (
           run_id, job_id, paperless_document_id, stage, status,
           suggested_patch, validation_warnings, baseline
@@ -122,18 +147,20 @@ pub async fn create_review_item(
         values ($1, $2, $3, $4, 'pending', $5, $6, $7)
         returning id
         "#,
-    )
-    .bind(job.run_id)
-    .bind(job.id)
-    .bind(job.paperless_document_id)
-    .bind(job.stage.to_string())
-    .bind(&suggested_patch)
-    .bind(&validation_warnings)
-    .bind(&baseline)
-    .fetch_one(&mut *tx)
-    .await?
-    .try_get("id")?;
+        )
+        .bind(job.run_id)
+        .bind(job.id)
+        .bind(job.paperless_document_id)
+        .bind(job.stage.to_string())
+        .bind(&suggested_patch)
+        .bind(&validation_warnings)
+        .bind(&baseline)
+        .fetch_one(&mut *tx)
+        .await?
+        .try_get("id")?;
 
+        ids.push(id);
+    }
     transition_run_tx(&mut tx, job.run_id, RunTransition::AwaitingReview, None).await?;
     set_inventory_stage_status_tx(
         &mut tx,
@@ -148,27 +175,31 @@ pub async fn create_review_item(
     // #439: the badge used to stay on `running` while the run waited for a
     // decision, breaking the #303 mirror invariant.
     mirror_run_status_tx(&mut tx, &[job.run_id], None).await?;
-    append_audit_tx(
-        &mut tx,
-        AuditEventInput {
-            event_type: "review.created".to_owned(),
-            actor_type: "worker".to_owned(),
-            actor_id: None,
-            run_id: Some(job.run_id),
-            job_id: Some(job.id),
-            paperless_document_id: Some(job.paperless_document_id),
-            before: None,
-            after: Some(json!({ "review_id": id, "stage": job.stage })),
-            metadata: None,
-            outcome: "success".to_owned(),
-            error_message: None,
-            source_ip: None,
-            user_agent: None,
-        },
-    )
-    .await?;
+    // Take the global audit-chain lock only after run/inventory locks,
+    // matching the ordering of the single-item and job completion paths.
+    for id in &ids {
+        append_audit_tx(
+            &mut tx,
+            AuditEventInput {
+                event_type: "review.created".to_owned(),
+                actor_type: "worker".to_owned(),
+                actor_id: None,
+                run_id: Some(job.run_id),
+                job_id: Some(job.id),
+                paperless_document_id: Some(job.paperless_document_id),
+                before: None,
+                after: Some(json!({ "review_id": id, "stage": job.stage })),
+                metadata: None,
+                outcome: "success".to_owned(),
+                error_message: None,
+                source_ip: None,
+                user_agent: None,
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
-    Ok(Some(id))
+    Ok(Some(ids))
 }
 
 pub async fn list_reviews(
@@ -297,6 +328,30 @@ pub async fn count_reviews(pool: &DbPool, status: Option<&str>) -> Result<i64> {
     };
     Ok(count)
 }
+
+/// Archive binding for previews and retries, including terminal reviews.
+pub async fn review_archive_context(
+    pool: &DbPool,
+    review_id: Uuid,
+) -> Result<Option<(i32, Value)>> {
+    sqlx::query("select paperless_document_id, baseline from review_items where id = $1")
+        .bind(review_id)
+        .fetch_optional(pool)
+        .await?
+        .map(|row| {
+            Ok((
+                row.try_get("paperless_document_id")?,
+                row.try_get("baseline")?,
+            ))
+        })
+        .transpose()
+}
+
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error(
+    "review or apply belongs to another Paperless archive, or predates archive binding; reject and queue a new review in the intended archive"
+)]
+pub struct ApplyArchiveMismatch;
 
 /// Paperless document id a review item belongs to (any status). The preview
 /// proxy is keyed by review id so only documents that are in the review queue
@@ -513,6 +568,25 @@ pub async fn review_decision(
     edited_patch: Option<Value>,
     actor_id: Uuid,
 ) -> Result<()> {
+    review_decision_with_baseline(pool, review_id, status, edited_patch, actor_id, None).await
+}
+
+/// A signed, reviewer-confirmed snapshot may replace a conflicted baseline,
+/// but only while the exact conflict that was inspected is still current.
+pub struct ReviewBaselineResolution {
+    pub expected_baseline: Value,
+    pub expected_conflicted_at: DateTime<Utc>,
+    pub baseline: Value,
+}
+
+pub async fn review_decision_with_baseline(
+    pool: &DbPool,
+    review_id: Uuid,
+    status: &str,
+    edited_patch: Option<Value>,
+    actor_id: Uuid,
+    resolution: Option<ReviewBaselineResolution>,
+) -> Result<()> {
     // #439: legal decision targets come from the review transition table.
     if ReviewStatus::parse(status)
         .and_then(|to| ReviewTransition::Decided(to).to())
@@ -526,11 +600,13 @@ pub async fn review_decision(
         update review_items
            set status = $2,
                edited_patch = coalesce($3, edited_patch),
+               baseline = coalesce($5, baseline),
                reviewed_by = $4,
                reviewed_at = now(),
                conflict_fields = '[]'::jsonb,
                conflicted_at = null
          where id = $1 and status = 'pending'
+           and ($5::jsonb is null or (baseline = $6 and conflicted_at = $7))
         returning run_id, job_id, paperless_document_id, stage, suggested_patch, edited_patch
         "#,
     )
@@ -538,6 +614,13 @@ pub async fn review_decision(
     .bind(status)
     .bind(&edited_patch)
     .bind(actor_id)
+    .bind(resolution.as_ref().map(|value| &value.baseline))
+    .bind(resolution.as_ref().map(|value| &value.expected_baseline))
+    .bind(
+        resolution
+            .as_ref()
+            .map(|value| value.expected_conflicted_at),
+    )
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -576,7 +659,7 @@ pub async fn review_decision(
             paperless_document_id: Some(document_id),
             before: Some(suggested_patch),
             after: edited_patch.or(stored_edited_patch),
-            metadata: Some(json!({ "review_id": review_id, "stage": stage_text })),
+            metadata: Some(json!({ "review_id": review_id, "stage": stage_text, "conflict_resolved": resolution.is_some() })),
             outcome: "success".to_owned(),
             error_message: None,
             source_ip: None,
@@ -729,6 +812,9 @@ pub async fn prepare_apply_intent<'a>(
         .fetch_one(&mut *tx)
         .await?;
         let record = apply_intent_from_row(row)?;
+        if record.metadata.get("archive_identity") != input.metadata.get("archive_identity") {
+            return Err(ApplyArchiveMismatch.into());
+        }
         if record.paperless_document_id != input.paperless_document_id
             || record.patch != input.patch
         {
@@ -1199,11 +1285,28 @@ pub async fn list_recoverable_review_apply_intents(
     pool: &DbPool,
     limit: i64,
 ) -> Result<Vec<ApplyIntentRecord>> {
+    list_review_apply_intents_for_archive(pool, limit, None).await
+}
+
+pub async fn list_recoverable_review_apply_intents_for_archive(
+    pool: &DbPool,
+    limit: i64,
+    archive: &str,
+) -> Result<Vec<ApplyIntentRecord>> {
+    list_review_apply_intents_for_archive(pool, limit, Some(archive)).await
+}
+
+async fn list_review_apply_intents_for_archive(
+    pool: &DbPool,
+    limit: i64,
+    archive: Option<&str>,
+) -> Result<Vec<ApplyIntentRecord>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         r#"
         select {APPLY_INTENT_COLUMNS}
           from paperless_apply_intents candidate
          where candidate.review_id is not null
+           and ($2::text is null or candidate.metadata->>'archive_identity' = $2)
            and candidate.state in ('prepared', 'in_flight', 'confirmed', 'reconciled', 'failed')
            and candidate.finalized_at is null
            and not exists (
@@ -1218,6 +1321,7 @@ pub async fn list_recoverable_review_apply_intents(
         "#
     )))
     .bind(limit.clamp(1, 1000))
+    .bind(archive)
     .fetch_all(pool)
     .await?;
     rows.into_iter().map(apply_intent_from_row).collect()

@@ -1071,10 +1071,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ ids, decision })
     }),
-  editReview: (id: string, patch: unknown) =>
+  reviewConflictContext: (id: string) => request<{ current_fields: Record<string, unknown>; resolution_token: string }>(`/api/reviews/${id}/conflict-context`),
+  editReview: (id: string, patch: unknown, resolutionToken?: string) =>
     request<{ ok: boolean }>(`/api/reviews/${id}/edit`, {
       method: 'POST',
-      body: JSON.stringify({ patch })
+      body: JSON.stringify({ patch, resolution_token: resolutionToken })
     }),
   paperlessCorrespondents: (options?: RequestOptions) =>
     request<PaperlessNamedOptionList>('/api/paperless/correspondents', options),

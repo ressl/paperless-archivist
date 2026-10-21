@@ -409,16 +409,21 @@ function ReviewCard({
   t
 }: ReviewCardProps) {
   const { formatPercent } = useI18n();
-  const patch = asReviewPatch(item.suggested_patch);
-  const metadata = asReviewPatch(patch?.standard_metadata);
+  const patch = asReviewPatch(item.edited_patch ?? item.suggested_patch);
+  const originalMetadata = asReviewPatch(asReviewPatch(item.suggested_patch)?.standard_metadata);
+  const metadata = item.edited_patch
+    ? { ...originalMetadata, suggested_name: undefined, suggested_date: undefined }
+    : originalMetadata;
   const [edit, setEdit] = useState<ReviewEditState>(() => reviewEditStateFromPatch(patch));
   const [busy, setBusy] = useState(false);
+  const [resolution, setResolution] = useState<{ current_fields: Record<string, unknown>; resolution_token: string } | null>(null);
+  useEffect(() => { setResolution(null); }, [item.id, item.conflicted_at]);
 
   // Re-seed the edit form when the card shows another review or the server's
-  // suggestion changed. Keyed by the suggestion's content, not its object
+  // persisted patch changed. Keyed by the patch's content, not its object
   // identity: every queue reload delivers new objects, and resetting on those
   // would wipe in-progress edits. (#435)
-  const patchKey = useMemo(() => JSON.stringify(item.suggested_patch ?? null), [item.suggested_patch]);
+  const patchKey = useMemo(() => JSON.stringify(item.edited_patch ?? item.suggested_patch ?? null), [item.edited_patch, item.suggested_patch]);
   const latestPatch = useRef(patch);
   latestPatch.current = patch;
   // The form was seeded from this suggestion on mount; only a later change
@@ -443,20 +448,28 @@ function ReviewCard({
       return;
     }
     await run(setBusy, setError, async () => {
-      await api.editReview(item.id, editedPatch);
+      if (resolution) {
+        await api.editReview(item.id, editedPatch, resolution.resolution_token);
+      } else {
+        await api.editReview(item.id, editedPatch);
+      }
       await onDecided(item.id);
     }, t);
-  }, [patch, edit, item.id, onDecided, setError, t]);
+  }, [patch, edit, item.id, resolution, onDecided, setError, t]);
 
   // Wrap approve/reject in the shared busy guard so `disabled={busy}` actually
   // blocks a double-click — otherwise a second click fired a duplicate POST
   // before the reload removed the card. (#296)
   const approve = useCallback(
     () => run(setBusy, setError, async () => {
-      await api.approveReview(item.id);
+      if (resolution && patch) {
+        await api.editReview(item.id, patch, resolution.resolution_token);
+      } else {
+        await api.approveReview(item.id);
+      }
       await onDecided(item.id);
     }, t),
-    [item.id, onDecided, setError, t]
+    [item.id, patch, resolution, onDecided, setError, t]
   );
 
   const reject = useCallback(
@@ -497,7 +510,16 @@ function ReviewCard({
       {conflictFields.length > 0 && (
         <div className="review-conflict" role="alert">
           <AlertTriangle size={18} />
-          <span>{t('review.conflict', { fields: conflictFields.join(', ') })}</span>
+          <div>
+            <span>{t('review.conflict', { fields: conflictFields.join(', ') })}</span>
+            <button disabled={busy} onClick={() => void run(setBusy, setError, async () => {
+              setResolution(null);
+              setResolution(await api.reviewConflictContext(item.id));
+            }, t)}>{t('generic.refresh')}</button>
+            {resolution && Object.entries(resolution.current_fields).map(([field, value]) => (
+              <p key={field}>{stageLabel((field === 'created' ? 'document_date' : field === 'content' ? 'ocr' : field) as Stage, t) ?? field}: {t('review.current', { value: metadataValue(value) ?? t('generic.empty') })}</p>
+            ))}
+          </div>
         </div>
       )}
 
@@ -556,15 +578,15 @@ function ReviewCard({
 
       <details>
         <summary>{t('review.raw_patch')}</summary>
-        <pre>{JSON.stringify(item.suggested_patch, null, 2)}</pre>
+        <pre>{JSON.stringify(item.edited_patch ?? item.suggested_patch, null, 2)}</pre>
       </details>
 
       <footer>
-        <button title={t('review.approve')} disabled={busy} onClick={approve} data-review-action="approve" aria-keyshortcuts="a">
+        <button title={t('review.approve')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={approve} data-review-action="approve" aria-keyshortcuts="a">
           <Check size={16} /> {t('review.approve')}
         </button>
         {patch && Object.keys(edit).length > 0 && (
-          <button title={t('review.apply_edited')} disabled={busy} onClick={() => void applyEdited()}>
+          <button title={t('review.apply_edited')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={() => void applyEdited()}>
             <Save size={16} /> {t('review.apply_edited')}
           </button>
         )}

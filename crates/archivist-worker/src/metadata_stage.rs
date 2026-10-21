@@ -6,7 +6,7 @@ use archivist_ai::{
     AiResponse, ChatRequest, MetadataParseDiagnostics, MetadataParseStatus, PromptLanguageContext,
     parse_metadata_suggestion, prompt_for_metadata,
 };
-use archivist_apply::review_apply_baseline;
+use archivist_apply::review_apply_baseline_for_archive;
 use archivist_config::AppConfig;
 use archivist_core::{
     AuditEventInput, DocumentPatch, LanguageDetection, MetadataFieldFlags, MetadataSuggestion,
@@ -1130,19 +1130,13 @@ pub(crate) async fn process_metadata(
             ));
         }
 
-        let baseline = review_apply_baseline(&document);
-        for (patch, warnings) in review_items {
-            if create_review_item(pool, job, patch, warnings, baseline.clone(), lease_owner)
-                .await?
-                .is_none()
-            {
-                warn!(
-                    job_id = %job.id,
-                    document_id = job.paperless_document_id,
-                    "metadata lease lost during review creation; stopping so a replica isn't duplicated"
-                );
-                return Ok(());
-            }
+        let baseline = review_apply_baseline_for_archive(&document, paperless);
+        if archivist_db::create_review_items(pool, job, review_items, baseline, lease_owner)
+            .await?
+            .is_none()
+        {
+            warn!(job_id = %job.id, document_id = job.paperless_document_id,
+                "metadata lease lost before review group publication");
         }
         Ok(())
     } else if !applied_fields.is_empty() {
@@ -1212,7 +1206,7 @@ pub(crate) async fn process_metadata(
         } else {
             // manual_review (or dry_run): a single composite review item with all validated
             // suggestions so the operator approves the whole set atomically.
-            let baseline = review_apply_baseline(&document);
+            let baseline = review_apply_baseline_for_archive(&document, paperless);
             let mut composite_review_patch = serde_json::to_value(&composite_patch)?;
             pending_new_objects.attach_to(&mut composite_review_patch);
             if create_review_item(

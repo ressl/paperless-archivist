@@ -16,7 +16,7 @@ use archivist_db::{
     ApplyIntentInput, ApplyIntentRecord, DbConnection, DbPool, fail_apply_intent,
     finalize_apply_intent, finalize_failed_apply_intent, get_apply_intent,
     get_recoverable_apply_intent_by_source_key, get_review_status,
-    list_recoverable_review_apply_intents, mark_apply_intent_confirmed,
+    list_recoverable_review_apply_intents_for_archive, mark_apply_intent_confirmed,
     mark_apply_intent_in_flight, mark_review_applied, mark_review_auto_applied,
     prepare_apply_intent, reconcile_apply_intent, release_transient_apply_intent,
     revert_review_from_applying, try_lock_apply_source,
@@ -64,6 +64,30 @@ impl Display for ApplySourceBusy {
 }
 
 impl std::error::Error for ApplySourceBusy {}
+
+pub const ARCHIVE_IDENTITY_KEY: &str = "archive_identity";
+
+pub use archivist_db::ApplyArchiveMismatch;
+
+/// Must run before *any* Paperless request, including object creation and
+/// reconciliation. An unbound legacy record is deliberately not adopted.
+pub fn ensure_review_archive(baseline: &Value, client: &PaperlessClient) -> Result<()> {
+    if baseline.get(ARCHIVE_IDENTITY_KEY).and_then(Value::as_str)
+        != Some(client.archive_identity().as_str())
+    {
+        return Err(ApplyArchiveMismatch.into());
+    }
+    Ok(())
+}
+
+pub fn review_apply_baseline_for_archive(
+    document: &PaperlessDocumentDetail,
+    client: &PaperlessClient,
+) -> Value {
+    let mut baseline = review_apply_baseline(document);
+    baseline[ARCHIVE_IDENTITY_KEY] = json!(client.archive_identity());
+    baseline
+}
 
 /// Field-scoped optimistic-concurrency input for review-backed applies.
 /// Direct worker applies deliberately omit it because they are generated and
@@ -428,23 +452,44 @@ pub async fn apply_document(
     client: &PaperlessClient,
     mut request: ApplyRequest,
 ) -> Result<ApplyExecution> {
-    if let Some(precondition) = request.review_precondition.take() {
-        let current = client
-            .get_document(request.paperless_document_id)
-            .await
-            .context("read latest Paperless document for review concurrency check")?;
-        request.patch = resolve_review_patch(
-            &precondition.baseline,
-            request.patch,
-            &current,
-            &precondition.tag_operations,
-        )?;
-        request.before = Some(audit_before_for_patch(&current, &request.patch));
+    let archive = client.archive_identity();
+    if let Some(bound) = request.metadata.get(ARCHIVE_IDENTITY_KEY)
+        && bound.as_str() != Some(archive.as_str())
+    {
+        return Err(ApplyArchiveMismatch.into());
     }
+    request
+        .metadata
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("apply metadata must be an object"))?
+        .insert(ARCHIVE_IDENTITY_KEY.to_owned(), json!(archive));
     let Some(mut guard) = try_lock_apply_source(pool, &request.source_key).await? else {
         return Err(ApplySourceBusy.into());
     };
-    let result = apply_document_inner(guard.connection(), client, request, false).await;
+    let result = async {
+        if !guard
+            .try_lock_document(&archive, request.paperless_document_id)
+            .await?
+        {
+            return Err(ApplySourceBusy.into());
+        }
+        if let Some(precondition) = request.review_precondition.take() {
+            ensure_review_archive(&precondition.baseline, client)?;
+            let current = client
+                .get_document(request.paperless_document_id)
+                .await
+                .context("read latest Paperless document for review concurrency check")?;
+            request.patch = resolve_review_patch(
+                &precondition.baseline,
+                request.patch,
+                &current,
+                &precondition.tag_operations,
+            )?;
+            request.before = Some(audit_before_for_patch(&current, &request.patch));
+        }
+        apply_document_inner(guard.connection(), client, request, false).await
+    }
+    .await;
     guard.release().await?;
     result
 }
@@ -465,6 +510,13 @@ pub async fn resume_apply_source(
         else {
             return Ok(None);
         };
+        ensure_review_archive(&intent.metadata, client)?;
+        if !guard
+            .try_lock_document(&client.archive_identity(), intent.paperless_document_id)
+            .await?
+        {
+            return Err(ApplySourceBusy.into());
+        }
         let request = request_from_intent(&intent)?;
         apply_document_inner(guard.connection(), client, request, false)
             .await
@@ -503,6 +555,8 @@ async fn apply_document_inner(
             },
         )
         .await?;
+
+        ensure_review_archive(&intent.metadata, client)?;
 
         match intent.state.as_str() {
             "confirmed" => {
@@ -696,7 +750,9 @@ pub async fn recover_review_apply_intents(
     client: &PaperlessClient,
     limit: i64,
 ) -> Result<RecoverySummary> {
-    let intents = list_recoverable_review_apply_intents(pool, limit).await?;
+    let intents =
+        list_recoverable_review_apply_intents_for_archive(pool, limit, &client.archive_identity())
+            .await?;
     let mut summary = RecoverySummary {
         examined: intents.len(),
         ..RecoverySummary::default()
@@ -707,6 +763,14 @@ pub async fn recover_review_apply_intents(
             summary.deferred += 1;
             continue;
         };
+        if !guard
+            .try_lock_document(&client.archive_identity(), intent.paperless_document_id)
+            .await?
+        {
+            guard.release().await?;
+            summary.deferred += 1;
+            continue;
+        }
         let result =
             recover_review_apply_intent(guard.connection(), client, intent.attempt_id).await;
         guard.release().await?;
@@ -743,6 +807,7 @@ async fn recover_review_apply_intent(
     let intent = get_apply_intent(&mut *connection, attempt_id)
         .await?
         .ok_or_else(|| anyhow!("Paperless review intent disappeared"))?;
+    ensure_review_archive(&intent.metadata, client)?;
     if intent.finalized_at.is_some() {
         return Ok(ReviewIntentRecovery::AlreadyFinalized);
     }

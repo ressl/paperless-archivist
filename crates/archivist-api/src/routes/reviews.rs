@@ -70,12 +70,13 @@ pub(crate) async fn review_preview_response(
     review_id: Uuid,
     kind: ReviewPreviewKind,
 ) -> ApiResult<Response> {
-    let document_id = archivist_db::review_document_id(&state.pool, review_id)
+    let (document_id, baseline) = archivist_db::review_archive_context(&state.pool, review_id)
         .await?
         .ok_or_else(|| ApiError::not_found("review item does not exist"))?;
     let settings = get_runtime_settings(&state.pool).await?;
     // Missing token/profile -> 409 NotConfigured like every Paperless route.
     let client = paperless_client_from_settings(&state.pool, &state.config, &settings).await?;
+    archivist_apply::ensure_review_archive(&baseline, &client)?;
     let fetched = match kind {
         ReviewPreviewKind::Thumbnail => client.download_thumbnail(document_id).await,
         ReviewPreviewKind::Document => client.download_preview(document_id).await,
@@ -197,6 +198,11 @@ pub(crate) async fn retry_review(
     }
     .normalized();
     let settings = get_runtime_settings(&state.pool).await?;
+    let (_, baseline) = archivist_db::review_archive_context(&state.pool, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("review item does not exist"))?;
+    let client = paperless_client_from_settings(&state.pool, &state.config, &settings).await?;
+    archivist_apply::ensure_review_archive(&baseline, &client)?;
     overrides
         .validate(&settings.ai)
         .map_err(ApiError::bad_request)?;
@@ -688,6 +694,104 @@ pub(crate) async fn auto_fix_apply_one(
 #[derive(Debug, Deserialize)]
 pub(crate) struct EditReviewRequest {
     pub(crate) patch: EditedReviewPatch,
+    #[serde(default)]
+    pub(crate) resolution_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReviewResolutionClaims {
+    iss: String,
+    sub: String,
+    actor: Uuid,
+    exp: usize,
+    baseline: Value,
+    previous_baseline: Value,
+    conflicted_at: DateTime<Utc>,
+}
+
+/// Read the current conflicting values without changing the review. The
+/// signed token makes the subsequent, explicit edit an acknowledgement of
+/// this snapshot, rather than a blind optimistic-concurrency bypass (#463).
+pub(crate) async fn review_conflict_context(
+    State(state): State<AppState>,
+    auth: Authenticated,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Value>> {
+    let actor = auth.session_user_id()?;
+    let review = archivist_db::get_pending_review(&state.pool, id)
+        .await?
+        .ok_or_else(|| ApiError::conflict("review is no longer pending"))?;
+    let conflicted_at = review
+        .conflicted_at
+        .ok_or_else(|| ApiError::conflict("review has no unresolved conflict"))?;
+    let settings = get_runtime_settings(&state.pool).await?;
+    let client = paperless_client_from_settings(&state.pool, &state.config, &settings).await?;
+    archivist_apply::ensure_review_archive(&review.baseline, &client)?;
+    let document = client.get_document(review.paperless_document_id).await?;
+    let current = serde_json::to_value(&document)?;
+    let mut fields = serde_json::Map::new();
+    for field in review
+        .conflict_fields
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some(value) = current.get(field) {
+            fields.insert(field.to_owned(), value.clone());
+        }
+    }
+    let claims = ReviewResolutionClaims {
+        iss: "archivist-review-resolution".to_owned(),
+        sub: id.to_string(),
+        actor,
+        exp: (Utc::now() + Duration::minutes(10)).timestamp() as usize,
+        baseline: archivist_apply::review_apply_baseline_for_archive(&document, &client),
+        previous_baseline: review.baseline,
+        conflicted_at,
+    };
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(state.config.secret_key.expose_secret().as_bytes()),
+    )
+    .map_err(|_| ApiError::internal("could not prepare review conflict resolution"))?;
+    Ok(Json(
+        json!({"current_fields": fields, "resolution_token": token}),
+    ))
+}
+
+fn review_resolution(
+    state: &AppState,
+    id: Uuid,
+    actor: Uuid,
+    token: &str,
+) -> ApiResult<archivist_db::ReviewBaselineResolution> {
+    let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::HS256);
+    validation.set_issuer(&["archivist-review-resolution"]);
+    validation.sub = Some(id.to_string());
+    validation.leeway = 0;
+    let claims = jsonwebtoken::decode::<ReviewResolutionClaims>(
+        token,
+        &jsonwebtoken::DecodingKey::from_secret(state.config.secret_key.expose_secret().as_bytes()),
+        &validation,
+    )
+    .map_err(|_| {
+        ApiError::conflict(
+            "review conflict resolution expired or changed; refresh the current values",
+        )
+    })?
+    .claims;
+    if claims.actor != actor {
+        return Err(ApiError::forbidden(
+            "review conflict resolution belongs to another user",
+        ));
+    }
+    Ok(archivist_db::ReviewBaselineResolution {
+        expected_baseline: claims.previous_baseline,
+        expected_conflicted_at: claims.conflicted_at,
+        baseline: claims.baseline,
+    })
 }
 
 /// Review-only names must survive edits without entering the Paperless PATCH
@@ -711,12 +815,18 @@ pub(crate) async fn edit_review(
     // apply intents. All review decision endpoints now require an
     // interactive session, matching batch/auto-fix. #393
     let actor_id = auth.session_user_id()?;
-    review_decision(
+    let resolution = request
+        .resolution_token
+        .as_deref()
+        .map(|token| review_resolution(&state, id, actor_id, token))
+        .transpose()?;
+    archivist_db::review_decision_with_baseline(
         &state.pool,
         id,
         "edited",
         Some(serde_json::to_value(request.patch)?),
         actor_id,
+        resolution,
     )
     .await?;
     apply_review_patch(&state, id, actor_id).await?;
@@ -820,6 +930,7 @@ pub(crate) async fn apply_claimed_review(
         false
     };
     let client = paperless_client_from_settings(&state.pool, &state.config, &settings).await?;
+    archivist_apply::ensure_review_archive(&review.baseline, &client)?;
     let mut tag_operations =
         review_workflow_tag_operations(&client, &settings, review.stage, final_run_stage).await?;
     // #404: model-proposed tags/correspondent exist only as names until the
@@ -923,4 +1034,51 @@ pub(crate) async fn review_workflow_tag_operations(
         additions,
         removals,
     })
+}
+
+#[cfg(test)]
+mod resolution_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resolution_snapshot_rejects_expired_and_wrong_algorithm_tokens() {
+        let state = crate::test_support::api_text_test_state();
+        let id = Uuid::now_v7();
+        let actor = Uuid::now_v7();
+        for (algorithm, expiration) in [
+            (
+                jsonwebtoken::Algorithm::HS256,
+                Utc::now() - Duration::minutes(1),
+            ),
+            (
+                jsonwebtoken::Algorithm::HS512,
+                Utc::now() + Duration::minutes(10),
+            ),
+        ] {
+            let claims = ReviewResolutionClaims {
+                iss: "archivist-review-resolution".to_owned(),
+                sub: id.to_string(),
+                actor,
+                exp: expiration.timestamp() as usize,
+                baseline: json!({}),
+                previous_baseline: json!({}),
+                conflicted_at: Utc::now(),
+            };
+            let token = jsonwebtoken::encode(
+                &jsonwebtoken::Header::new(algorithm),
+                &claims,
+                &jsonwebtoken::EncodingKey::from_secret(
+                    state.config.secret_key.expose_secret().as_bytes(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                review_resolution(&state, id, actor, &token)
+                    .err()
+                    .unwrap()
+                    .status,
+                StatusCode::CONFLICT
+            );
+        }
+    }
 }

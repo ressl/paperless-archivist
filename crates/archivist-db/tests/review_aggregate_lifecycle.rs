@@ -3,7 +3,7 @@
 
 use archivist_core::{ProcessingMode, Stage};
 use archivist_db::{
-    DbPool, claim_jobs, claim_review_for_apply, connect, create_review_item,
+    DbPool, claim_jobs, claim_review_for_apply, connect, create_review_items,
     create_run_with_jobs_with_priority, mark_review_applied, migrate, review_decision,
 };
 use serde_json::json;
@@ -65,22 +65,18 @@ async fn fixture() -> Option<Fixture> {
         .await
         .expect("claim first-stage job");
     let job = jobs.first().expect("OCR job");
-    let mut review_ids = Vec::new();
-    for index in 0..3 {
-        review_ids.push(
-            create_review_item(
-                &pool,
-                job,
-                json!({"content": format!("candidate-{index}")}),
-                json!([]),
-                json!({"content": "sha256:test", "tags": []}),
-                "aggregate-worker",
-            )
-            .await
-            .expect("create sibling review")
-            .expect("review ID"),
-        );
-    }
+    let review_ids = create_review_items(
+        &pool,
+        job,
+        (0..3)
+            .map(|index| (json!({"content": format!("candidate-{index}")}), json!([])))
+            .collect(),
+        json!({"content": "sha256:test", "tags": []}),
+        "aggregate-worker",
+    )
+    .await
+    .expect("publish complete sibling group")
+    .expect("lease owned");
     Some(Fixture {
         _guard: guard,
         pool,

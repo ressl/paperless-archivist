@@ -2586,6 +2586,56 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/reviews/{id}/conflict-context": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect current Paperless values before resolving a review conflict
+         * @description Requires an interactive session. Returns a ten-minute signed snapshot bound to this review and user. Submit its resolution_token with an explicit edit; intervening changes still cause a conflict.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Current conflicting fields and resolution token */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            current_fields: {
+                                [key: string]: unknown;
+                            };
+                            resolution_token: string;
+                        };
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                409: components["responses"]["Conflict"];
+                500: components["responses"]["InternalServerError"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/reviews/{id}/edit": {
         parameters: {
             query?: never;
@@ -2614,6 +2664,8 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
+                        /** @description Signed snapshot returned by conflict-context */
+                        resolution_token?: string;
                         patch: {
                             [key: string]: unknown;
                         };

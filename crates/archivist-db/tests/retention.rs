@@ -195,3 +195,54 @@ async fn retention_prunes_terminal_runs_but_keeps_reviews_and_active_runs() {
         "inventory pointer nulls out instead of dangling"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn run_retention_must_not_invalidate_retained_audit_hashes() {
+    let (_guard, p) = fresh_pool().await.unwrap();
+    let run_id = seed_run(&p, 1, "succeeded", 100).await;
+    let job_id = seed_job(&p, run_id, 1, "succeeded").await;
+    let actor = Uuid::now_v7();
+    archivist_db::append_audit(
+        &p,
+        archivist_core::AuditEventInput {
+            event_type: "review.retention-fixture".into(),
+            actor_type: "user".into(),
+            actor_id: Some(actor.to_string()),
+            run_id: Some(run_id),
+            job_id: Some(job_id),
+            paperless_document_id: Some(1),
+            before: None,
+            after: None,
+            metadata: None,
+            outcome: "success".into(),
+            error_message: None,
+            source_ip: None,
+            user_agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        archivist_db::verify_audit_integrity(&p).await.unwrap().ok,
+        "fixture chain starts valid"
+    );
+    sqlx::query("update jobs set status='succeeded',lease_owner=null,lease_until=null where id=$1")
+        .bind(job_id)
+        .execute(&p)
+        .await
+        .unwrap();
+    sqlx::query("update pipeline_runs set status='succeeded',created_at=now()-interval '100 days' where id=$1").bind(run_id).execute(&p).await.unwrap();
+    let mut settings = archivist_core::RuntimeSettings::default();
+    settings.security.runs_retention_days = 90;
+    settings.security.audit_retention_days = 365;
+    let result = archivist_db::apply_security_retention(&p, &settings, actor)
+        .await
+        .unwrap();
+    assert_eq!(result.pipeline_runs_deleted, 1);
+    let after = archivist_db::verify_audit_integrity(&p).await.unwrap();
+    assert!(
+        after.ok,
+        "normal retention changed hashed FK fields of retained events: {after:?}"
+    );
+}

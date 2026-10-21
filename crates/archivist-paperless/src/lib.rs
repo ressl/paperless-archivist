@@ -201,7 +201,13 @@ pub struct PaperlessClient {
 }
 
 impl PaperlessClient {
+    pub fn archive_identity(&self) -> String {
+        archivist_core::paperless_archive_identity(self.base_url.as_str())
+            .expect("validated Paperless base URL")
+    }
+
     pub fn new(base_url: &str, token: SecretString, timeout_seconds: u64) -> Result<Self> {
+        archivist_core::paperless_archive_identity(base_url).map_err(|error| anyhow!(error))?;
         let mut base_url = Url::parse(base_url).context("parse Paperless base URL")?;
         if !base_url.path().ends_with('/') {
             base_url.set_path(&format!("{}/", base_url.path().trim_end_matches('/')));

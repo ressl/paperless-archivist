@@ -969,6 +969,13 @@ async fn review_metadata_options_retry_and_preview_proxy_follow_permissions() {
         .await
         .expect("store settings");
 
+    sqlx::query("update review_items set baseline = $2 where id = $1")
+        .bind(review)
+        .bind(json!({"archive_identity": settings.paperless.archive_identity().unwrap()}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
     let thumb = get_as(&reviewer, &format!("/api/reviews/{review}/thumbnail"))
         .send()
         .await
@@ -1042,7 +1049,7 @@ async fn review_metadata_options_retry_and_preview_proxy_follow_permissions() {
         &job,
         json!({ "correspondent": 4 }),
         json!([]),
-        json!({}),
+        json!({"archive_identity": settings.paperless.archive_identity().unwrap()}),
         "retry-test-worker",
     )
     .await

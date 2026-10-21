@@ -280,6 +280,10 @@ fn router(state: AppState) -> Router {
         .route("/reviews/{id}/approve", post(approve_review))
         .route("/reviews/{id}/reject", post(reject_review))
         .route("/reviews/{id}/edit", post(edit_review))
+        .route(
+            "/reviews/{id}/conflict-context",
+            get(review_conflict_context),
+        )
         .route("/reviews/{id}/auto-fix", post(auto_fix_single))
         .route("/reviews/retry-options", get(review_retry_options))
         .route("/reviews/{id}/retry", post(retry_review))
