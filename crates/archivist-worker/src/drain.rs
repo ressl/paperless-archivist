@@ -295,6 +295,7 @@ async fn apply_autopilot_drain_patch(
     tag_cache: &mut Vec<archivist_paperless::PaperlessTag>,
     completion_full: &archivist_paperless::PaperlessTag,
 ) -> Result<ApplyExecution> {
+    archivist_apply::ensure_review_archive(&review.baseline, paperless)?;
     let patch_value = review
         .edited_patch
         .clone()

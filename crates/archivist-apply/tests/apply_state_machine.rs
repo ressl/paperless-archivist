@@ -3,7 +3,7 @@ use std::sync::Arc;
 use archivist_apply::{
     ApplyExecution, ApplyRequest, ReviewApplyConflict, ReviewApplyPrecondition,
     ReviewTagOperations, apply_document, patch_hash, recover_review_apply_intents,
-    resume_apply_source, review_apply_baseline,
+    resume_apply_source, review_apply_baseline_for_archive,
 };
 use archivist_core::DocumentPatch;
 use archivist_db::{
@@ -119,7 +119,7 @@ async fn fresh_pool() -> Option<DbPool> {
     Some(pool)
 }
 
-fn request(patch: DocumentPatch) -> ApplyRequest {
+fn request(patch: DocumentPatch, client: &PaperlessClient) -> ApplyRequest {
     ApplyRequest {
         source: "worker_auto".to_owned(),
         source_key: "job:00000000-0000-0000-0000-000000000001".to_owned(),
@@ -131,7 +131,7 @@ fn request(patch: DocumentPatch) -> ApplyRequest {
         review_id: None,
         patch,
         before: Some(json!({"title": "old"})),
-        metadata: json!({"stage": "metadata"}),
+        metadata: json!({"stage": "metadata", "archive_identity": client.archive_identity()}),
         review_revert_status: None,
         review_precondition: None,
         allow_custom_fields_fallback: false,
@@ -151,17 +151,16 @@ fn title_patch() -> DocumentPatch {
 }
 
 #[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn review_conflict_reads_latest_document_but_never_creates_an_intent_or_patches() {
     let (client, state) = mock_client(false).await;
     let original: PaperlessDocumentDetail =
         serde_json::from_value(state.lock().await.document.clone()).expect("original document");
     let patch = title_patch();
-    let baseline = review_apply_baseline(&original);
+    let baseline = review_apply_baseline_for_archive(&original, &client);
     state.lock().await.document["title"] = json!("newer manual title");
-    let pool = sqlx::postgres::PgPoolOptions::new()
-        .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
-        .expect("lazy pool");
-    let mut request = request(patch);
+    let pool = fresh_pool().await.expect("disposable PostgreSQL");
+    let mut request = request(patch, &client);
     request.review_precondition = Some(ReviewApplyPrecondition {
         baseline,
         tag_operations: ReviewTagOperations::default(),
@@ -184,7 +183,7 @@ async fn ambiguous_success_is_reconciled_and_never_patched_twice() {
         return;
     };
     let (client, state) = mock_client(true).await;
-    let request = request(title_patch());
+    let request = request(title_patch(), &client);
 
     let first = apply_document(&pool, &client, request.clone())
         .await
@@ -204,7 +203,7 @@ async fn existing_in_flight_mismatch_fails_without_blind_patch() {
         return;
     };
     let (client, state) = mock_client(false).await;
-    let request = request(title_patch());
+    let request = request(title_patch(), &client);
     let hash = patch_hash(&request.patch).expect("hash");
     let intent = prepare_apply_intent(
         &pool,
@@ -254,7 +253,7 @@ async fn confirmed_job_is_resumed_after_lease_change_without_second_patch() {
         return;
     };
     let (client, state) = mock_client(false).await;
-    let request = request(title_patch());
+    let request = request(title_patch(), &client);
 
     let first = apply_document(&pool, &client, request.clone())
         .await
@@ -305,6 +304,7 @@ async fn confirmed_human_intent_finalizes_local_review_after_restart() {
     .fetch_one(&pool)
     .await
     .expect("insert review");
+    let (client, state) = mock_client(false).await;
     let request = ApplyRequest {
         source: "human_review".to_owned(),
         source_key: format!("review:{review_id}"),
@@ -316,7 +316,7 @@ async fn confirmed_human_intent_finalizes_local_review_after_restart() {
         review_id: Some(review_id),
         patch: title_patch(),
         before: Some(json!({"title": "old"})),
-        metadata: json!({"stage": "metadata"}),
+        metadata: json!({"stage": "metadata", "archive_identity": client.archive_identity()}),
         review_revert_status: Some("approved".to_owned()),
         review_precondition: None,
         allow_custom_fields_fallback: false,
@@ -358,7 +358,15 @@ async fn confirmed_human_intent_finalizes_local_review_after_restart() {
         .expect("confirm")
     );
 
-    let (client, state) = mock_client(false).await;
+    let (other_archive, other_state) = mock_client(false).await;
+    let foreign = recover_review_apply_intents(&pool, &other_archive, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        foreign.examined, 0,
+        "another archive must not finalize this review"
+    );
+    assert_eq!(other_state.lock().await.patch_count, 0);
     let summary = recover_review_apply_intents(&pool, &client, 10)
         .await
         .expect("recover review intents");
@@ -425,7 +433,7 @@ async fn transient_patch_failure_keeps_the_same_patch_retryable() {
         return;
     };
     let (client, state) = transient_failure_mock().await;
-    let request = request(title_patch());
+    let request = request(title_patch(), &client);
 
     let error = apply_document(&pool, &client, request.clone())
         .await
@@ -454,7 +462,7 @@ async fn transient_patch_failure_keeps_the_same_patch_retryable() {
     assert_eq!(guard.document["title"], "new");
 }
 
-async fn human_review_request(pool: &DbPool) -> ApplyRequest {
+async fn human_review_request(pool: &DbPool, client: &PaperlessClient) -> ApplyRequest {
     let actor_id = uuid::Uuid::now_v7();
     sqlx::query("insert into users (id, username, password_hash) values ($1, $2, 'test-hash')")
         .bind(actor_id)
@@ -472,7 +480,7 @@ async fn human_review_request(pool: &DbPool) -> ApplyRequest {
         owner_id: actor_id.to_string(),
         review_id: Some(review_id),
         review_revert_status: Some("pending".to_owned()),
-        ..request(title_patch())
+        ..request(title_patch(), client)
     }
 }
 
@@ -512,9 +520,9 @@ async fn recovery_does_not_fail_a_live_review_patch() {
     let Some(pool) = fresh_pool().await else {
         return;
     };
-    let request = human_review_request(&pool).await;
-    let source_key = request.source_key.clone();
     let (client, state) = mock_client(false).await;
+    let request = human_review_request(&pool, &client).await;
+    let source_key = request.source_key.clone();
     let gate = Arc::new(PatchGate::default());
     state.lock().await.patch_gate = Some(gate.clone());
     let task_pool = pool.clone();
@@ -554,9 +562,9 @@ async fn concurrent_recovery_workers_do_not_take_over_each_others_patch() {
     let Some(pool) = fresh_pool().await else {
         return;
     };
-    let request = human_review_request(&pool).await;
-    prepare_request(&pool, &request).await;
     let (client, state) = mock_client(false).await;
+    let request = human_review_request(&pool, &client).await;
+    prepare_request(&pool, &request).await;
     let gate = Arc::new(PatchGate::default());
     state.lock().await.patch_gate = Some(gate.clone());
     let task_pool = pool.clone();
@@ -586,9 +594,9 @@ async fn cancelled_execution_releases_ownership_and_recovers_without_second_patc
     let Some(pool) = fresh_pool().await else {
         return;
     };
-    let request = human_review_request(&pool).await;
-    let source_key = request.source_key.clone();
     let (client, state) = mock_client(false).await;
+    let request = human_review_request(&pool, &client).await;
+    let source_key = request.source_key.clone();
     let gate = Arc::new(PatchGate::default());
     state.lock().await.patch_gate = Some(gate.clone());
     let task_pool = pool.clone();
@@ -639,11 +647,11 @@ async fn recovery_preserves_null_clears_and_uses_only_one_pool_connection() {
     let Some(pool) = fresh_pool().await else {
         return;
     };
-    let mut request = human_review_request(&pool).await;
+    let (client, state) = mock_client(false).await;
+    let mut request = human_review_request(&pool, &client).await;
     request.patch.correspondent = Some(None);
     request.patch.document_type = Some(None);
     prepare_request(&pool, &request).await;
-    let (client, state) = mock_client(false).await;
     state.lock().await.document["correspondent"] = json!(7);
     state.lock().await.document["document_type"] = json!(9);
     let single = connect(&std::env::var("DATABASE_URL").expect("database URL"), 1)
@@ -662,4 +670,97 @@ async fn recovery_preserves_null_clears_and_uses_only_one_pool_connection() {
     assert_eq!(state.document["correspondent"], Value::Null);
     assert_eq!(state.document["document_type"], Value::Null);
     assert_eq!(state.patch_count, 1);
+}
+
+/// Different review IDs still share the document fence; retry re-reads tags
+/// after the first PATCH instead of merging against a stale snapshot (#460).
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn sibling_reviews_preserve_tags_after_a_busy_document_retry() {
+    let pool = fresh_pool().await.unwrap();
+    let (client, state) = mock_client(false).await;
+    let original: PaperlessDocumentDetail =
+        serde_json::from_value(state.lock().await.document.clone()).unwrap();
+    let baseline = review_apply_baseline_for_archive(&original, &client);
+    let gate = Arc::new(PatchGate::default());
+    state.lock().await.patch_gate = Some(gate.clone());
+    let mut first = request(
+        serde_json::from_value(json!({"tags":[1,2]})).unwrap(),
+        &client,
+    );
+    first.source_key = "review:tags".into();
+    first.review_precondition = Some(ReviewApplyPrecondition {
+        baseline: baseline.clone(),
+        tag_operations: ReviewTagOperations {
+            additions: vec![100],
+            removals: vec![],
+        },
+    });
+    let mut second = request(title_patch(), &client);
+    second.source_key = "review:title".into();
+    second.review_precondition = Some(ReviewApplyPrecondition {
+        baseline,
+        tag_operations: ReviewTagOperations {
+            additions: vec![100],
+            removals: vec![],
+        },
+    });
+    let task_pool = pool.clone();
+    let task_client = client.clone();
+    let task = tokio::spawn(async move { apply_document(&task_pool, &task_client, first).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
+        .await
+        .unwrap();
+    let busy = apply_document(&pool, &client, second.clone())
+        .await
+        .unwrap_err();
+    assert!(busy.is::<archivist_apply::ApplySourceBusy>());
+    gate.finish.notify_one();
+    task.await.unwrap().unwrap();
+    state.lock().await.patch_gate = None;
+    apply_document(&pool, &client, second).await.unwrap();
+    let state = state.lock().await;
+    assert_eq!(state.document["tags"], json!([1, 2, 100]));
+    assert_eq!(state.document["title"], "new");
+    assert_eq!(state.patch_count, 2);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn intents_and_legacy_reviews_cannot_cross_archives() {
+    let pool = fresh_pool().await.unwrap();
+    let (client_a, _) = mock_client(false).await;
+    let (client_b, state_b) = mock_client(false).await;
+    let applied = request(title_patch(), &client_a);
+    apply_document(&pool, &client_a, applied.clone())
+        .await
+        .unwrap();
+    let error = resume_apply_source(&pool, &client_b, &applied.source_key)
+        .await
+        .unwrap_err();
+    assert!(error.is::<archivist_apply::ApplyArchiveMismatch>());
+    // Even a proved-failed, finalized attempt may not have its binding
+    // overwritten when the same source/hash is retried against another URL.
+    sqlx::query("update paperless_apply_intents set state = 'failed', finalized_at = now() where source_key = $1")
+        .bind(&applied.source_key).execute(&pool).await.unwrap();
+    let error = apply_document(&pool, &client_b, request(title_patch(), &client_b))
+        .await
+        .unwrap_err();
+    assert!(
+        error.is::<archivist_apply::ApplyArchiveMismatch>(),
+        "{error:#}"
+    );
+    let mut legacy = request(title_patch(), &client_b);
+    legacy.source_key = "review:legacy".into();
+    legacy.review_precondition = Some(ReviewApplyPrecondition {
+        baseline: json!({"tags": []}),
+        tag_operations: ReviewTagOperations::default(),
+    });
+    assert!(
+        apply_document(&pool, &client_b, legacy)
+            .await
+            .unwrap_err()
+            .is::<archivist_apply::ApplyArchiveMismatch>()
+    );
+    assert_eq!(state_b.lock().await.patch_count, 0);
 }

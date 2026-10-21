@@ -131,6 +131,12 @@ pub(crate) fn not_configured(message: impl Into<String>) -> anyhow::Error {
 
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
+        if error
+            .downcast_ref::<archivist_apply::ApplyArchiveMismatch>()
+            .is_some()
+        {
+            return Self::conflict(error.to_string());
+        }
         // Expected domain conditions are client-visible states, not server
         // faults: 4xx and no ERROR log. #441
         if let Some(not_found) = error.downcast_ref::<NotFoundError>() {

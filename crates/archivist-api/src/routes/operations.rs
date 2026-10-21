@@ -30,7 +30,15 @@ pub(crate) async fn update_workflow_mode(
 pub(crate) struct UpdateWorkflowControlsRequest {
     pub(crate) paused: Option<bool>,
     pub(crate) dry_run: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "archivist_core::deserialize_present_option"
+    )]
     pub(crate) hourly_document_limit: Option<Option<i64>>,
+    #[serde(
+        default,
+        deserialize_with = "archivist_core::deserialize_present_option"
+    )]
     pub(crate) daily_document_limit: Option<Option<i64>>,
 }
 

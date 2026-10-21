@@ -182,6 +182,7 @@ pub(crate) const ROUTE_POLICIES: &[RoutePolicy] = &[
     route(Post, "/api/reviews/{id}/approve", Require(WriteReviews), REVIEW_SESSION),
     route(Post, "/api/reviews/{id}/reject", Require(WriteReviews), REVIEW_SESSION),
     route(Post, "/api/reviews/{id}/edit", Require(WriteReviews), REVIEW_SESSION),
+    route(Get, "/api/reviews/{id}/conflict-context", Require(WriteReviews), REVIEW_SESSION),
     route(Post, "/api/reviews/{id}/auto-fix", Require(WriteReviews), REVIEW_SESSION),
     // #445: retry with provider/model/prompt, document preview proxy.
     route(Get, "/api/reviews/retry-options", Require(WriteReviews), SessionOrToken),

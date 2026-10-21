@@ -308,6 +308,16 @@ profiles are stored as runtime settings and are intended for controlled
 multi-archive preparation; keep only one profile active in production until the
 operator runbook and secrets are verified for that archive.
 
+New reviews and durable apply intents carry a fingerprint of the Paperless base
+URL (including any subpath). Applying, previewing or retrying a review in another
+archive returns `409`; recovery only selects intents for the active archive.
+Switch back to the original URL to finish its work. Records created before
+archive binding are refused because their numeric document IDs cannot safely
+identify an archive. Reject pending legacy reviews and queue fresh reviews in
+the intended archive. For legacy `applying` records, inspect the durable intent
+and reconcile the document in its original archive before resolving local state;
+do not bulk-assign the current archive or replay uncertain PATCH requests.
+
 The dashboard maintenance panel has two safe Paperless tools:
 
 - `Check consistency` compares Paperless documents with Archivist inventory and
@@ -665,7 +675,11 @@ short diagnostic window and apply retention afterwards.
 The Audit page can verify the audit hash chain. New audit events include
 `prev_event_hash` and `event_hash`; legacy events created before this feature
 are reported separately. Retention can also be applied from the Audit page and
-writes an `audit.retention_applied` event with deleted row counts.
+writes an `audit.retention_applied` event with deleted row counts. Retained audit
+events keep their original run/job UUIDs even after those source rows are pruned;
+the IDs are immutable hash inputs. Migration 0058 prevents future retention from
+changing them. It does not repair any hashes already broken by earlier pruning;
+preserve that evidence and use a pre-pruning backup for investigation.
 
 API tokens are shown once, stored hashed, scoped, expiring by policy, and can be
 rotated without keeping the old raw token. Rotation revokes the old token,
@@ -713,7 +727,11 @@ approval and the autopilot review drain read the document again immediately
 before PATCH. A newer edit to a requested scalar field returns HTTP `409`,
 moves the review back to `pending`, and records `review.apply_conflict` with
 field names only; the shared job and run stay in `waiting_review`. Refresh the
-review, compare the named fields with Paperless, then edit/approve again. Tag
+card's conflict values using its Refresh button, compare the displayed current
+values, then edit/approve again. The explicit decision includes a signed snapshot
+valid for ten minutes and bound to that reviewer and conflict. A later Paperless
+edit still returns `409` and requires another refresh. Document applies are
+serialized across sibling reviews, including their pre-PATCH reads. Tag
 changes are merged as a three-way set delta, so tags added directly in
 Paperless after review creation are retained unless they are workflow trigger
 tags scheduled for removal.

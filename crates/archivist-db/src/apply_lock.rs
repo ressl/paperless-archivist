@@ -7,7 +7,7 @@ use super::*;
 /// cannot deadlock waiting for a second connection.
 pub struct ApplySourceLock {
     connection: Option<sqlx::PoolConnection<Postgres>>,
-    source_key: String,
+    lock_keys: Vec<String>,
 }
 
 impl ApplySourceLock {
@@ -18,18 +18,36 @@ impl ApplySourceLock {
     /// Return a clean session to the pool only after PostgreSQL confirms the
     /// unlock. Cancellation or any error closes the session instead.
     pub async fn release(mut self) -> Result<()> {
-        let source_key = self.source_key.clone();
-        let unlocked: bool = sqlx::query_scalar(
-            "select pg_advisory_unlock(hashtextextended('paperless-apply:' || $1, 0))",
-        )
-        .bind(source_key)
-        .fetch_one(self.connection())
-        .await?;
-        if !unlocked {
-            return Err(anyhow!("Paperless apply source lock was lost"));
+        for source_key in self.lock_keys.clone().into_iter().rev() {
+            let unlocked: bool = sqlx::query_scalar(
+                "select pg_advisory_unlock(hashtextextended('paperless-apply:' || $1, 0))",
+            )
+            .bind(source_key)
+            .fetch_one(self.connection())
+            .await?;
+            if !unlocked {
+                return Err(anyhow!("Paperless apply source lock was lost"));
+            }
         }
         self.connection.take();
         Ok(())
+    }
+
+    /// The source fence handles recovery; this second fence serializes distinct
+    /// reviews/jobs writing the same archive/document (#460). Never hold a
+    /// second pool connection or wait behind an unrelated apply.
+    pub async fn try_lock_document(&mut self, archive: &str, document_id: i32) -> Result<bool> {
+        let key = format!("document:{archive}:{document_id}");
+        let acquired: bool = sqlx::query_scalar(
+            "select pg_try_advisory_lock(hashtextextended('paperless-apply:' || $1, 0))",
+        )
+        .bind(&key)
+        .fetch_one(self.connection())
+        .await?;
+        if acquired {
+            self.lock_keys.push(key);
+        }
+        Ok(acquired)
     }
 }
 
@@ -52,7 +70,7 @@ pub async fn try_lock_apply_source(
 ) -> Result<Option<ApplySourceLock>> {
     let mut guard = ApplySourceLock {
         connection: Some(pool.acquire().await?),
-        source_key: source_key.to_owned(),
+        lock_keys: Vec::new(),
     };
     let acquired: bool = sqlx::query_scalar(
         "select pg_try_advisory_lock(hashtextextended('paperless-apply:' || $1, 0))",
@@ -66,5 +84,6 @@ pub async fn try_lock_apply_source(
         guard.connection.take();
         return Ok(None);
     }
+    guard.lock_keys.push(source_key.to_owned());
     Ok(Some(guard))
 }

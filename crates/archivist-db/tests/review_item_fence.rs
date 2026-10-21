@@ -7,7 +7,7 @@
 
 use archivist_core::{ProcessingMode, Stage};
 use archivist_db::{
-    DbPool, claim_jobs, connect, create_review_item, create_run_with_jobs_with_priority, migrate,
+    DbPool, claim_jobs, connect, create_review_items, create_run_with_jobs_with_priority, migrate,
 };
 use serde_json::json;
 use sqlx::Executor;
@@ -54,11 +54,13 @@ async fn create_review_item_is_fenced_on_lease_owner() {
     let job = &jobs[0];
 
     // A worker that no longer owns the lease is fenced out entirely.
-    let foreign = create_review_item(
+    let foreign = create_review_items(
         &pool,
         job,
-        json!({"title": "x"}),
-        json!([]),
+        vec![
+            (json!({"title": "x"}), json!([])),
+            (json!({"tags": [1]}), json!([])),
+        ],
         json!({"title": "sha256:test", "tags": []}),
         "worker-b",
     )
@@ -77,30 +79,22 @@ async fn create_review_item_is_fenced_on_lease_owner() {
         .expect("review count");
     assert_eq!(count, 0);
 
-    // The owner creates two per-field items back to back (second call runs
-    // against the job already in waiting_review).
-    let first = create_review_item(
+    // All siblings become visible in one transaction, before any decision
+    // may finalize their shared job (#461).
+    let ids = create_review_items(
         &pool,
         job,
-        json!({"title": "x"}),
-        json!([]),
+        vec![
+            (json!({"title": "x"}), json!([])),
+            (json!({"tags": [1]}), json!([])),
+        ],
         json!({"title": "sha256:test", "tags": []}),
         "worker-a",
     )
     .await
-    .expect("first item");
-    assert!(first.is_some());
-    let second = create_review_item(
-        &pool,
-        job,
-        json!({"tags": [1]}),
-        json!([]),
-        json!({"tags": []}),
-        "worker-a",
-    )
-    .await
-    .expect("second item");
-    assert!(second.is_some());
+    .unwrap()
+    .unwrap();
+    assert_eq!(ids.len(), 2);
 
     let status: String = sqlx::query_scalar("select status from jobs where id = $1")
         .bind(job.id)
@@ -113,4 +107,44 @@ async fn create_review_item_is_fenced_on_lease_owner() {
         .await
         .expect("review count");
     assert_eq!(count, 2);
+    // A failure publishing the second sibling must roll back the first,
+    // its audit event and the job transition as well.
+    sqlx::query("update jobs set status = 'running' where id = $1")
+        .bind(job.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.execute("alter table review_items add constraint review_group_fixture check (not (suggested_patch ? 'reject_fixture')) not valid").await.unwrap();
+    let failed = create_review_items(
+        &pool,
+        job,
+        vec![
+            (json!({"title": "would be partial"}), json!([])),
+            (json!({"reject_fixture": true}), json!([])),
+        ],
+        json!({"tags": []}),
+        "worker-a",
+    )
+    .await;
+    pool.execute("alter table review_items drop constraint review_group_fixture")
+        .await
+        .unwrap();
+    assert!(failed.is_err());
+    let count: i64 = sqlx::query_scalar("select count(*) from review_items")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 2);
+    let count: i64 =
+        sqlx::query_scalar("select count(*) from audit_events where event_type = 'review.created'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 2);
+    let status: String = sqlx::query_scalar("select status from jobs where id = $1")
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "running");
 }

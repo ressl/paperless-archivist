@@ -1275,6 +1275,12 @@ impl Default for PaperlessSettings {
 }
 
 impl PaperlessSettings {
+    /// Stable instance identity, including a sub-path but excluding credentials
+    /// and query/fragment data. Stored with work so changing the active archive
+    /// cannot redirect an old document ID to another instance (#459).
+    pub fn archive_identity(&self) -> Option<String> {
+        paperless_archive_identity(self.active_connection().0).ok()
+    }
     pub fn normalized(mut self) -> Self {
         if self.active_archive.trim().is_empty() {
             self.active_archive = "default".to_owned();
@@ -1320,6 +1326,57 @@ impl PaperlessSettings {
                 .filter(|_| same_http_origin(&profile.base_url, &self.base_url))
         });
         (&profile.base_url, token)
+    }
+}
+
+pub fn paperless_archive_identity(base_url: &str) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut url = url::Url::parse(base_url.trim()).map_err(|_| "invalid Paperless URL")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err("Paperless URL must use HTTP or HTTPS".to_owned());
+    }
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    if !url.path().ends_with('/') {
+        url.set_path(&format!("{}/", url.path()));
+    }
+    Ok(format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(url.as_str().as_bytes()))
+    ))
+}
+
+#[cfg(test)]
+mod archive_identity_tests {
+    use super::*;
+
+    #[test]
+    fn identity_normalizes_connection_spelling_but_preserves_archive_boundaries() {
+        let identity = paperless_archive_identity("https://EXAMPLE.test:443/paperless").unwrap();
+        assert_eq!(
+            identity,
+            paperless_archive_identity(
+                "https://user:password@example.test/paperless/?key=private#fragment"
+            )
+            .unwrap()
+        );
+        assert!(!identity.contains("example"));
+        for other in [
+            "http://example.test/paperless/",
+            "https://other.test/paperless/",
+            "https://example.test/other/",
+            "https://example.test:8443/paperless/",
+            "https://example.test/paperless//",
+        ] {
+            assert_ne!(
+                identity,
+                paperless_archive_identity(other).unwrap(),
+                "{other}"
+            );
+        }
+        assert!(paperless_archive_identity("file:///archive").is_err());
     }
 }
 
@@ -4283,13 +4340,13 @@ pub struct DocumentPatch {
     pub tags: Option<Vec<i32>>,
     #[serde(
         default,
-        deserialize_with = "deserialize_patch_reference",
+        deserialize_with = "deserialize_present_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub correspondent: Option<Option<i32>>,
     #[serde(
         default,
-        deserialize_with = "deserialize_patch_reference",
+        deserialize_with = "deserialize_present_option",
         skip_serializing_if = "Option::is_none"
     )]
     pub document_type: Option<Option<i32>>,
@@ -4299,13 +4356,14 @@ pub struct DocumentPatch {
     pub custom_fields: Option<Value>,
 }
 
-/// Missing reference fields leave Paperless unchanged; present nulls clear
-/// them. Serde's ordinary nested Option decoder collapses those two states.
-fn deserialize_patch_reference<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
+/// Missing patch fields preserve their value; present nulls clear it. Serde's
+/// ordinary nested Option decoder collapses those two states.
+pub fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
 {
-    Option::<i32>::deserialize(deserializer).map(Some)
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 impl DocumentPatch {

@@ -3,7 +3,8 @@
 
 use anyhow::Result;
 use archivist_apply::{
-    ApplyExecution, ApplyRequest, apply_document, resume_apply_source, review_apply_baseline,
+    ApplyExecution, ApplyRequest, apply_document, resume_apply_source,
+    review_apply_baseline_for_archive,
 };
 use archivist_core::{AuditEventInput, DocumentPatch, OldTagStrategy, RuntimeSettings, Stage};
 use archivist_db::{
@@ -127,7 +128,7 @@ pub(crate) async fn handle_patch_result(
     let auto_apply = settings.workflow.mode.auto_apply_validated_suggestions();
     if !auto_apply || settings.workflow.dry_run {
         let document = paperless.get_document(job.paperless_document_id).await?;
-        let baseline = review_apply_baseline(&document);
+        let baseline = review_apply_baseline_for_archive(&document, paperless);
         let mut review_patch = serde_json::to_value(patch)?;
         if let Some(metadata) = review_metadata
             && let Some(object) = review_patch.as_object_mut()
