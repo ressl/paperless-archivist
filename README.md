@@ -1,4 +1,7 @@
 # Paperless Archivist - AI OCR, Tagging, RAG, and Secure Automation for Paperless-ngx
+<!-- ressl-badges -->
+![Rust](https://img.shields.io/badge/Rust-DEA584)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
 ![Paperless Archivist logo](assets/brand/paperless-archivist-logo.png)
 
