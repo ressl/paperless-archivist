@@ -1,66 +1,25 @@
-/* Responsive <= 860px: single-column shell with collapsible navigation, stacked forms. */
-
 @media (max-width: 860px) {
   .app-shell {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
   }
 
-  .sidebar {
-    position: static;
-    height: auto;
-    grid-template-rows: auto;
-    gap: 0;
-  }
+  .sidebar { position: static; height: auto; padding: 0 16px; }
+  .sidebar .brand { padding: 10px 0; }
+  .sidebar .brand img { width: 31px; height: 31px; }
 
-  /* Collapsed by default so the page content starts right below the brand
-     bar; the Menu toggle expands the navigation in place (#431). */
   .sidebar-toggle {
     display: inline-flex;
-    width: auto;
     flex: 0 0 auto;
     margin-left: auto;
   }
 
-  .sidebar-panel {
-    display: none;
-  }
+  .sidebar-panel { display: none; }
+  .sidebar--open .sidebar-panel { display: flex; }
+  .sidebar nav { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); align-items: start; }
+  .nav-link { min-height: 40px; padding: 8px; gap: 8px; }
+  .sidebar-preferences { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
-  .sidebar--open .sidebar-panel {
-    display: grid;
-    gap: 18px;
-    padding-top: 18px;
-  }
-
-  .sidebar nav {
-    grid-template-columns: repeat(2, 1fr);
-  }
-
-  .workspace {
-    padding: var(--space-4);
-  }
-
-  .compact-form {
-    grid-template-columns: 1fr;
-  }
-
-  .metadata-review-row {
-    grid-template-columns: 1fr;
-  }
-
-  .prompt-workbench,
-  .prompt-lab-grid,
-  .prompt-diff {
-    grid-template-columns: 1fr;
-  }
-
-  .prompt-editor-grid,
-  .prompt-test-grid,
-  .prompt-stats-grid,
-  .prompt-diff-summary {
-    grid-template-columns: 1fr;
-  }
-
-  .prompt-editor-field textarea {
-    min-height: 320px;
-  }
+  .workspace { padding: 20px clamp(14px, 3.5vw, 24px) 32px; }
+  .page { gap: 16px; }
 }

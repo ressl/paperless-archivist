@@ -1,11 +1,10 @@
 import { memo, useMemo } from 'react';
 import { DashboardRange, DashboardStats } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
-import { formatCost } from '../lib/format';
 import { Sparkline } from './Primitives';
 
 export const CostPanel = memo(function CostPanel({ stats, range }: { stats: DashboardStats | null; range: DashboardRange }) {
-  const { t, formatNumber } = useI18n();
+  const { t, formatCost, formatNumber } = useI18n();
   const total = stats?.kpis.cost_in_range_usd ?? null;
   const breakdown = stats?.cost_breakdown_by_provider ?? [];
   const sortedBreakdown = useMemo(() => {
@@ -20,7 +19,7 @@ export const CostPanel = memo(function CostPanel({ stats, range }: { stats: Dash
   const requestCount = series.reduce((sum, b) => sum + b.request_count, 0);
   return (
     <section className="card cost-panel chart-panel wide">
-      <h3>{t('dashboard.cost.title', { range })}</h3>
+      <h3>{t('dashboard.cost.title', { range: t(`dashboard.range.${range}`) })}</h3>
       <p className="chart-panel-subtitle">{t('dashboard.cost.subtitle')}</p>
       {total == null || total <= 0 ? (
         <p className="empty-state compact">{t('dashboard.cost.no_data')}</p>
@@ -29,8 +28,7 @@ export const CostPanel = memo(function CostPanel({ stats, range }: { stats: Dash
           <div className="cost-total-card">
             <span>{t('dashboard.cost.total')}</span>
             <strong>{formatCost(total)}</strong>
-            {/* TODO(i18n): replace literal with t('dashboard.cost.request_count', { count }) once the key exists. */}
-            <em>{formatNumber(requestCount)} requests</em>
+            <em>{t('stats.col.requests')} · {formatNumber(requestCount)}</em>
             <div className="cost-sparkline" aria-hidden="true">
               {series.map((bucket, idx) => {
                 const heightPct = maxBucket > 0 ? Math.max(2, ((bucket.cost_usd ?? 0) / maxBucket) * 100) : 0;
@@ -47,7 +45,7 @@ export const CostPanel = memo(function CostPanel({ stats, range }: { stats: Dash
                   <li key={`${item.provider}-${item.model}`}>
                     <div className="cost-breakdown-row">
                       <span className="cost-breakdown-label">{item.provider} / {item.model}</span>
-                      <Sparkline data={item.sparkline} label={`${item.provider} / ${item.model}`} format={formatCost} />
+                      <Sparkline data={item.sparkline} label={`${item.provider} / ${item.model}`} description={formatCost(item.cost_usd)} />
                       <strong>{formatCost(item.cost_usd)}</strong>
                     </div>
                     <div className="cost-breakdown-track">

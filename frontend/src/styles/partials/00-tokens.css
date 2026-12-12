@@ -2,43 +2,39 @@
 
 :root {
   color-scheme: light;
-  --ink: #172331;
-  --ink-2: #263545;
-  --text: #1e2933;
-  --muted: #566474; /* >= 4.5:1 on base, surfaces and tone-soft fills (#430) */
-  --line: #d8e0e6;
-  --line-strong: #b9c4ce;
+  --ink: #13263c;
+  --ink-2: #273c53;
+  --text: #24364c;
+  --muted: #56687e; /* >= 4.5:1 on base, surfaces and tone-soft fills (#430) */
+  --line: #dde5ec;
+  --line-strong: #c1ceda;
   --surface: #ffffff;
-  --surface-2: #f7f9fa;
-  --base: #f6f3ed;
-  --paper: #f6f3ed;
-  --teal: #147f7a;
-  --teal-soft: #d9eeee;
-  --brass: #a9782b;
-  --brass-soft: #f1e5d0;
-  --danger: #a6403a;
-  --danger-soft: #f5dddd;
-  --info: #28649b;
-  --info-soft: #dbe9f5;
-  --success: #147f7a;
-  --success-soft: #d9eeee;
-  --warning: #a9782b;
-  --warning-soft: #f1e5d0;
+  --surface-2: #f7f9fc;
+  --base: #f3f6fa;
+  --paper: #f3f6fa;
+  --teal: #007568;
+  --teal-soft: #dcf5ef;
+  --brass: #8b5b13;
+  --brass-soft: #fff1d6;
+  --danger: #b23546;
+  --danger-soft: #ffeaed;
+  --info: #285faa;
+  --info-soft: #e7f0ff;
+  --success: #007568;
+  --success-soft: #dcf5ef;
+  --warning: #8b5b13;
+  --warning-soft: #fff1d6;
 
-  /* Tone surfaces — named from the de-facto hexes the .metric.{tone} and
-     .range-tabs rules used inline; lifting them here is a pixel-identical
-     refactor (same values), it just removes the raw hexes. */
-  --success-border: #b7d8cf;
-  --success-bg: #f3fbf7;
+  /* Feedback surfaces and chart accents. */
+  --success-border: #a9dcd0;
+  --success-bg: #f2fbf8;
   --warning-border: #e0c999;
-  --danger-border: #e0a09b;
-  --info-border: #b7d3e6;
-  --teal-border: #b7d8cf;
-  --teal-fg: #0f5f5b;
+  --danger-border: #efb8c0;
+  --info-border: #bfd5ef;
+  --teal-border: #a9dcd0;
+  --teal-fg: #066558;
 
-  /* #450: former literal colours, tokenised with identical light values so
-     the dark theme (18-theme-dark.css) can redefine them. */
-  --surface-3: #edf1f3; /* neutral pill / inline code fill */
+  --surface-3: #edf2f7; /* neutral pill / inline code fill */
   --info-line: #c9dbe8;
   --info-bg: #f8fbfd;
   --info-line-strong: #9bb7d4;
@@ -58,11 +54,11 @@
   --conflict-border: #d97706;
   --conflict-bg: #fff7ed;
   --conflict-fg: #9a3412;
-  --sidebar-bg: #172331; /* the navigation rail stays dark in both themes */
-  --accent-bg: #147f7a; /* filled accent controls (primary buttons, active tabs) */
+  --sidebar-bg: #102238; /* the navigation rail stays dark in both themes */
+  --accent-bg: #007568; /* filled accent controls (primary buttons, active tabs) */
   --on-accent: #ffffff; /* text on --accent-bg / --brass-solid / --danger-solid */
-  --brass-solid: #a9782b;
-  --danger-solid: #a6403a;
+  --brass-solid: #8b5b13;
+  --danger-solid: #b23546;
 
   /* Spacing scale — replaces ad-hoc 4/8/10/12/14/16/24px paddings & gaps */
   --space-1: 4px;
@@ -75,7 +71,7 @@
   /* Radius scale — replaces 2/3/4/6/8/18/999px ad-hoc radii */
   --radius-sm: 4px;
   --radius-md: 8px;
-  --radius-lg: 12px;
+  --radius-lg: 14px;
   --radius-pill: 999px;
 
   /* Typography scale — replaces 11..42px hardcoded font sizes */
@@ -89,7 +85,7 @@
   --font-size-3xl: 42px;
 
   /* Elevation scale — replaces one-off box-shadows */
-  --shadow-sm: 0 1px 2px rgb(23 35 49 / 8%);
+  --shadow-sm: 0 2px 4px rgb(21 44 73 / 4%);
   --shadow-md: 0 8px 24px rgb(23 35 49 / 12%);
   --shadow-lg: 0 20px 60px rgb(23 35 49 / 14%);
 

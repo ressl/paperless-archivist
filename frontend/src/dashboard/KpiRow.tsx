@@ -1,47 +1,58 @@
 import type { ReactNode } from 'react';
-import { Counts, DashboardRange, DashboardStats } from '../api/client';
+import { Activity, CircleAlert, Clock3, Coins, Gauge, Inbox, ListChecks, Timer, type LucideIcon } from 'lucide-react';
+import type { Counts, DashboardRange, DashboardStats } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
-import { deltaTone, formatCost, formatDelta, formatMs, formatMttc } from '../lib/format';
-
-type MetricTone = 'success' | 'warning' | 'danger' | 'neutral' | 'info' | 'review';
+import { deltaTone, formatDelta, formatMttc, progressLabel } from '../lib/format';
 
 type Metric = {
   label: string;
+  icon: LucideIcon;
   value: ReactNode;
-  tone: MetricTone;
+  tone?: 'success' | 'warning' | 'danger' | 'info';
   delta?: number | null;
-  higherIsBetter: boolean;
+  higherIsBetter?: boolean;
 };
 
-// Bespoke metric tile (rather than the shared <KpiCard/>) because the dashboard
-// needs the `info`/`review` tones and the larger `hero` variant that KpiCard's
-// tone union and markup do not cover. See css_needed in the handoff.
-function MetricTile({
-  metric,
-  hero,
-  formatNumber,
-  formatDelta: fmtDelta
-}: {
-  metric: Metric;
-  hero?: boolean;
-  formatNumber: (value: number) => string;
-  formatDelta: (value: number) => string;
-}) {
-  const { label, value, tone, delta, higherIsBetter } = metric;
+function MetricTile({ label, icon: Icon, value, tone, delta, higherIsBetter = false }: Metric) {
+  const { t, formatNumber } = useI18n();
   return (
-    <div className={`card metric${hero ? ' hero' : ''} ${tone}`}>
-      <span>{label}</span>
+    <div className={`kpi-tile ${tone ?? ''}`}>
+      <span className="kpi-icon"><Icon size={18} aria-hidden="true" /></span>
+      <span className="kpi-label">{label}</span>
       <strong>{typeof value === 'number' ? formatNumber(value) : value}</strong>
-      {typeof delta === 'number' && <em className={deltaTone(delta, higherIsBetter)}>{fmtDelta(delta)}</em>}
+      {delta != null && (
+        <em className={deltaTone(delta, higherIsBetter)}>{formatDelta(delta, t, formatNumber)}</em>
+      )}
     </div>
   );
 }
 
-/**
- * Primary KPI hierarchy: one prominent hero metric (open backlog), a small row
- * of headline metrics, then demoted secondary stats — instead of a flat wall of
- * competing numbers (issue #237).
- */
+function ArchiveProgress({ counts }: { counts: Counts }) {
+  const { t, formatNumber, formatPercent } = useI18n();
+  const { total_documents: total, complete } = counts;
+  // Keep the ring and both numbers on the same snapshot. Even a single
+  // unfinished document must keep the label below 100%.
+  const fraction = total > 0 ? Math.min(1, Math.max(0, complete / total)) : 0;
+  const percent = progressLabel(fraction, formatPercent);
+  return (
+    <div className="archive-progress">
+      <div>
+        <span>{t('dashboard.metric.documents')}</span>
+        <strong>{formatNumber(total)}</strong>
+        <span>{t('dashboard.metric.completed_count', { count: formatNumber(complete) })}</span>
+      </div>
+      <div className="completion-ring">
+        <svg viewBox="0 0 100 100" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="8">
+          <circle cx="50" cy="50" r="45" opacity=".18" />
+          <circle cx="50" cy="50" r="45" pathLength="100" strokeDasharray={`${fraction * 100} 100`} transform="rotate(-90 50 50)" />
+        </svg>
+        <span className="sr-only">{t('dashboard.metric.completion')} </span>
+        {total > 0 ? percent : '–'}
+      </div>
+    </div>
+  );
+}
+
 export function KpiRow({
   stats,
   counts,
@@ -51,60 +62,37 @@ export function KpiRow({
   counts: Counts;
   range: DashboardRange;
 }) {
-  const { t, formatNumber, formatPercent } = useI18n();
-  const fmtDelta = (value: number) => formatDelta(value, t, formatNumber);
-
-  const comparison = stats?.comparison;
-  const openBacklog = counts.total_documents - counts.complete;
-  const runningJobs = stats?.kpis.running_jobs ?? counts.running;
-
-  // Derive the hero backlog tone from the value/trend instead of hardcoding
-  // 'warning': empty or shrinking backlog reads success, growth reads
-  // warning (or danger when it grew by a quarter or more) (issue #233).
-  const backlogValue = stats?.kpis.open_backlog ?? openBacklog;
-  const backlogDelta = comparison?.open_backlog_delta ?? 0;
-  const backlogGrowthPct = backlogValue > 0 && backlogDelta > 0 ? backlogDelta / backlogValue : 0;
-  const heroTone: MetricTone =
-    backlogValue === 0 || backlogDelta < 0
-      ? 'success'
-      : backlogDelta === 0
-        ? 'neutral'
-        : backlogGrowthPct >= 0.25
-          ? 'danger'
-          : 'warning';
-
-  const heroMetric: Metric = {
-    label: t('dashboard.metric.open_backlog'),
-    value: backlogValue,
-    tone: heroTone,
-    delta: comparison?.open_backlog_delta,
-    higherIsBetter: false
-  };
-  const secondaryMetrics: Metric[] = [
-    { label: t('dashboard.metric.throughput'), value: stats?.kpis.throughput ?? 0, tone: 'success', delta: comparison?.jobs_succeeded_delta, higherIsBetter: true },
-    { label: t('dashboard.metric.completion'), value: formatPercent(stats?.kpis.completion_rate ?? 0), tone: 'neutral', delta: null, higherIsBetter: true },
-    { label: t('dashboard.metric.mttc'), value: formatMttc(stats?.kpis.mttc_seconds), tone: 'neutral', delta: null, higherIsBetter: false },
-    { label: t('dashboard.metric.cost', { range }), value: formatCost(stats?.kpis.cost_in_range_usd), tone: 'neutral', delta: null, higherIsBetter: false }
-  ];
-  const tertiaryMetrics: Metric[] = [
-    { label: t('dashboard.metric.running_now'), value: runningJobs, tone: 'info', delta: null, higherIsBetter: true },
-    { label: t('dashboard.metric.review_queue'), value: counts.waiting_review, tone: 'review', delta: null, higherIsBetter: false },
-    { label: t('dashboard.metric.failed'), value: counts.failed, tone: 'danger', delta: comparison?.jobs_failed_delta, higherIsBetter: false },
-    { label: t('dashboard.metric.p95_latency'), value: formatMs(stats?.kpis.p95_stage_duration_ms ?? 0), tone: 'neutral', delta: null, higherIsBetter: false }
-  ];
+  const { t, locale, formatMs, formatCost } = useI18n();
+  // With no earlier window the server fills the comparison with zeroes.
+  const comparison = range === 'all' ? null : stats?.comparison;
+  const backlog = stats?.kpis.open_backlog ?? counts.total_documents - counts.complete;
+  const delta = comparison?.open_backlog_delta ?? 0;
+  const cost = stats?.kpis.cost_in_range_usd;
 
   return (
     <div className="kpi-grid">
-      <MetricTile metric={heroMetric} hero formatNumber={formatNumber} formatDelta={fmtDelta} />
-      <div className="kpi-secondary card-grid card-grid--compact">
-        {secondaryMetrics.map((metric) => (
-          <MetricTile key={metric.label} metric={metric} formatNumber={formatNumber} formatDelta={fmtDelta} />
-        ))}
+      <ArchiveProgress counts={counts} />
+      <div className="kpi-counts">
+        <MetricTile
+          icon={Inbox}
+          label={t('dashboard.metric.open_backlog')}
+          value={backlog}
+          tone={backlog === 0 || delta < 0 ? 'success' : delta === 0 ? undefined : delta >= backlog / 4 ? 'danger' : 'warning'}
+          delta={comparison?.open_backlog_delta}
+        />
+        <MetricTile icon={Activity} label={t('dashboard.metric.running_now')} value={stats?.kpis.running_jobs ?? counts.running} tone="info" />
+        <MetricTile icon={ListChecks} label={t('dashboard.metric.review_queue')} value={counts.waiting_review} tone={counts.waiting_review ? 'warning' : undefined} />
+        <MetricTile icon={CircleAlert} label={t('dashboard.metric.failed')} value={counts.failed} tone={counts.failed ? 'danger' : undefined} />
       </div>
-      <div className="kpi-tertiary card-grid card-grid--compact">
-        {tertiaryMetrics.map((metric) => (
-          <MetricTile key={metric.label} metric={metric} formatNumber={formatNumber} formatDelta={fmtDelta} />
-        ))}
+      <div className="kpi-period card">
+        <MetricTile icon={Gauge} label={t('dashboard.metric.throughput')} value={stats?.kpis.throughput ?? '–'} delta={comparison?.jobs_succeeded_delta} higherIsBetter />
+        <MetricTile icon={Timer} label={t('dashboard.metric.mttc')} value={formatMttc(stats?.kpis.mttc_seconds, locale)} />
+        <MetricTile icon={Clock3} label={t('dashboard.metric.p95_latency')} value={formatMs(stats?.kpis.p95_stage_duration_ms ?? 0)} />
+        <MetricTile
+          icon={Coins}
+          label={t('dashboard.metric.cost', { range: t(`dashboard.range.${range}`) })}
+          value={formatCost(cost)}
+        />
       </div>
     </div>
   );

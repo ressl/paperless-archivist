@@ -10,7 +10,7 @@ import {
 import { languageOptions } from '../data/worldLanguages';
 import { replaceLocation } from '../lib/router';
 import { useI18n } from '../i18n/I18nProvider';
-import { PageHeader, localizedErrorMessage, run } from '../lib/ui';
+import { localizedErrorMessage, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
 import { useResource } from '../lib/useResource';
 import { AdvancedPanel, type InventoryFacets } from './AdvancedPanel';
@@ -41,7 +41,8 @@ export function Inventory({
   /** Open the chat scoped to these documents; omitted without chat permission (#449). */
   onAskInChat?: (documentIds: number[]) => void;
 }) {
-  const { t, locale } = useI18n();
+  const { t, locale, formatNumber } = useI18n();
+  const [viewsOpen, setViewsOpen] = useState(false);
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [total, setTotal] = useState<number>(0);
   const [busy, setBusy] = useState(false);
@@ -137,14 +138,13 @@ export function Inventory({
         if (requestId !== requestIdRef.current) return;
         const message = localizedErrorMessage(err, t);
         setLoadError(message);
-        setError(message);
       })
       .finally(() => {
         // Only the newest in-flight request may clear the loading flag, so a
         // stale earlier response can't hide the spinner for a pending newer one.
         if (requestId === requestIdRef.current) setLoading(false);
       });
-  }, [filters, setError, t]);
+  }, [filters, t]);
 
   const loadMore = useCallback(() => {
     const requestId = ++requestIdRef.current;
@@ -358,28 +358,35 @@ export function Inventory({
   const hasMore = items.length < total;
 
   return (
-    <section className="page">
-      <PageHeader title={t('inventory.title')} />
+    <section className="page inventory-page">
+      <header className="page-header">
+        <h2>{t('inventory.title')}</h2>
+        {!loadError && !loading && (
+          <span className="inventory-count">{t('inventory.count_label', { shown: formatNumber(items.length), total: formatNumber(total) })}</span>
+        )}
+      </header>
 
-      <InventoryFiltersBar
-        filters={filters}
-        setFilters={setFilters}
-        searchText={searchText}
-        setSearchText={setSearchText}
-        commitSearch={commitSearch}
-        busy={busy}
-        setBusy={setBusy}
-        setError={setError}
-        reload={loadFirst}
-        shown={items.length}
-        total={total}
-        advancedOpen={advancedOpen}
-        setAdvancedOpen={setAdvancedOpen}
-        duplicatesOpen={duplicatesOpen}
-        setDuplicatesOpen={setDuplicatesOpen}
-      />
+      <div className="inventory-tools card" data-views-open={viewsOpen}>
+        <InventoryFiltersBar
+          filters={filters}
+          setFilters={setFilters}
+          searchText={searchText}
+          setSearchText={setSearchText}
+          commitSearch={commitSearch}
+          busy={busy}
+          setBusy={setBusy}
+          setError={setError}
+          reload={loadFirst}
+          viewsOpen={viewsOpen}
+          setViewsOpen={setViewsOpen}
+          advancedOpen={advancedOpen}
+          setAdvancedOpen={setAdvancedOpen}
+          duplicatesOpen={duplicatesOpen}
+          setDuplicatesOpen={setDuplicatesOpen}
+        />
 
-      <SavedViewsBar filters={filters} applyFilters={applyFilters} setError={setError} />
+        <SavedViewsBar filters={filters} applyFilters={applyFilters} setError={setError} />
+      </div>
 
       {advancedOpen && (
         <AdvancedPanel filters={filters} setFilters={setFilters} languages={languages} facets={facets.data ?? null} />
@@ -387,7 +394,7 @@ export function Inventory({
 
       {duplicatesOpen && <DuplicatesPanel setError={setError} />}
 
-      <div className="toolbar inventory-selection-bar">
+      <div className="toolbar inventory-selection-bar" data-active={visibleSelected.size > 0}>
         <button
           className="primary-button"
           disabled={busy || visibleSelected.size === 0 || visibleSelected.size > MAX_RERUN_DOCUMENTS}
@@ -414,8 +421,8 @@ export function Inventory({
             <X size={14} /> {t('inventory.clear_selection')}
           </button>
         )}
-        <small className="field-hint inline-notice" role="status" aria-live="polite">{notice}</small>
       </div>
+      <div className="inline-notice inventory-notice" role="status">{notice}</div>
 
       <InventoryTable
         items={items}

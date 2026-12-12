@@ -1,3 +1,4 @@
+import { MonitorCog } from 'lucide-react';
 import { useState } from 'react';
 import { useI18n } from '../i18n/I18nProvider';
 
@@ -56,6 +57,7 @@ export function ThemeSelector() {
   const [preference, setPreference] = useState<ThemePreference>(readThemePreference);
   return (
     <label className="language-selector theme-selector">
+      <MonitorCog size={17} aria-hidden="true" />
       <span>{t('theme.label')}</span>
       <select
         value={preference}

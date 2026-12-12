@@ -269,30 +269,3 @@ a.chat-citation:hover {
 .budget-alert small {
   color: var(--muted);
 }
-
-/* --- Theme selector (#450) ------------------------------------------------ */
-
-.theme-selector {
-  margin-top: calc(-1 * var(--space-2));
-}
-
-/* Recharts ships light-grey axes and grid lines; follow the dark tokens. */
-:root[data-theme='dark'] .recharts-cartesian-axis-tick-value,
-:root[data-theme='dark'] .recharts-legend-item-text {
-  fill: var(--muted);
-}
-
-:root[data-theme='dark'] .recharts-cartesian-grid line {
-  stroke: var(--line);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .recharts-cartesian-axis-tick-value,
-  :root:not([data-theme='light']) .recharts-legend-item-text {
-    fill: var(--muted);
-  }
-
-  :root:not([data-theme='light']) .recharts-cartesian-grid line {
-    stroke: var(--line);
-  }
-}

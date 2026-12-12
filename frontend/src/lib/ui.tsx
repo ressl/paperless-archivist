@@ -1,5 +1,7 @@
 import {
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -7,6 +9,7 @@ import {
   type ReactNode,
   type RefObject
 } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, Check, CircleDashed, Eye, Info, X } from 'lucide-react';
 import { ApiError } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
@@ -32,6 +35,93 @@ export function Button({
       {icon}
       {children}
     </button>
+  );
+}
+
+export function InfoTooltip({ label, children, compact }: { label: string; children: ReactNode; compact?: boolean }) {
+  const [mode, setMode] = useState<'preview' | 'pinned' | null>(null);
+  const open = mode !== null;
+  const tooltipId = useId();
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const button = buttonRef.current;
+    const panel = panelRef.current;
+    if (!open || !button || !panel) return;
+
+    // Position outside scrolling cards. Choose the side with room and keep the text in view.
+    const position = () => {
+      const rect = button.getBoundingClientRect();
+      if (rect.height > 0 && (rect.bottom <= 0 || rect.top >= window.innerHeight)) {
+        setMode(null);
+        return;
+      }
+      const gutter = 12;
+      const above = rect.top - gutter;
+      const below = window.innerHeight - rect.bottom - gutter;
+      const flip = below < panel.scrollHeight && above > below;
+      const centered = rect.left + (rect.width - panel.offsetWidth) / 2;
+      const rightmost = document.documentElement.clientWidth - panel.offsetWidth - gutter;
+      panel.style.left = `${Math.max(gutter, Math.min(centered, rightmost))}px`;
+      panel.style.maxHeight = `${Math.max(0, flip ? above : below)}px`;
+      panel.style.top = `${flip ? rect.top - panel.offsetHeight : rect.bottom}px`;
+    };
+    position();
+    window.addEventListener('resize', position);
+    window.addEventListener('scroll', position, true);
+    return () => {
+      window.removeEventListener('resize', position);
+      window.removeEventListener('scroll', position, true);
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as Node;
+      if (!buttonRef.current?.contains(target) && !panelRef.current?.contains(target)) setMode(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMode(null);
+    };
+    document.addEventListener('keydown', escape);
+    document.addEventListener('mousedown', dismiss);
+    document.addEventListener('touchstart', dismiss);
+    return () => {
+      document.removeEventListener('keydown', escape);
+      document.removeEventListener('mousedown', dismiss);
+      document.removeEventListener('touchstart', dismiss);
+    };
+  }, [open]);
+
+  const preview = () => setMode((current) => current ?? 'preview');
+  return (
+    <span
+      className="tooltip-shell"
+      onMouseEnter={preview}
+      onMouseLeave={() => setMode((current) => current === 'preview' ? null : current)}
+    >
+      <button
+        type="button"
+        className="info-button"
+        ref={buttonRef}
+        aria-label={label}
+        aria-expanded={open}
+        aria-describedby={open ? tooltipId : undefined}
+        onFocus={preview}
+        onBlur={() => setMode(null)}
+        onClick={() => setMode((current) => current === 'pinned' ? null : 'pinned')}
+      >
+        <Info size={16} />
+      </button>
+      {open && createPortal(
+        <div className={compact ? 'info-tooltip compact' : 'info-tooltip'} ref={panelRef} id={tooltipId} role="tooltip">
+          {children}
+        </div>,
+        document.body
+      )}
+    </span>
   );
 }
 
@@ -214,8 +304,13 @@ export function KpiCard({
   );
 }
 
-export function PageHeader({ title }: { title: string }) {
-  return <header className="page-header"><h2>{title}</h2></header>;
+export function PageHeader({ title, children }: { title: string; children?: ReactNode }) {
+  return (
+    <header className="page-header">
+      <h2>{title}</h2>
+      {children}
+    </header>
+  );
 }
 
 export type BannerTone = 'error' | 'success' | 'info';
@@ -254,7 +349,7 @@ export function useFocusTrap(active: boolean, containerRef: RefObject<HTMLElemen
     const focusable = () =>
       Array.from(
         container.querySelectorAll<HTMLElement>(
-          'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          'a[href], summary, button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
         )
       ).filter((el) => el.offsetParent !== null);
 
@@ -300,7 +395,7 @@ const STATUS_ICONS: Record<StatusTone, ReactNode> = {
 export function Status({ value }: { value: string }) {
   const { t } = useI18n();
   const tone = useMemo<StatusTone>(() => {
-    if (['succeeded', 'success', 'complete'].includes(value)) return 'success';
+    if (['succeeded', 'success', 'complete', 'active', 'valid'].includes(value)) return 'success';
     if (['failed', 'error'].includes(value)) return 'danger';
     if (['running', 'queued', 'applying', 'retry_scheduled', 'retry_ready'].includes(value)) return 'info';
     if (['waiting_review', 'review'].includes(value)) return 'review';

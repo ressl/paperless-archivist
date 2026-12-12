@@ -1,8 +1,8 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo } from 'react';
 import { DashboardStats } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
-import { formatMs, stageLabel } from '../lib/format';
-import { ChartPanel } from './Primitives';
+import { stageLabel } from '../lib/format';
+import { ChartPanel, useSortableColumns } from './Primitives';
 import { StageMatrixRow, buildStageMatrix } from './helpers';
 
 type StageMatrixSortKey = 'stage' | 'queued' | 'running' | 'failed' | 'avg_ms' | 'p95_ms' | 'throughput_per_hour';
@@ -14,9 +14,8 @@ export const StageMatrix = memo(function StageMatrix({
   stats: DashboardStats | null;
   onStageSelect?: (stage: string) => void;
 }) {
-  const { t, formatNumber } = useI18n();
-  const [sortKey, setSortKey] = useState<StageMatrixSortKey>('queued');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const { t, formatMs, formatNumber } = useI18n();
+  const { sortKey, sortDir, column } = useSortableColumns<StageMatrixSortKey>('queued');
   const rows = useMemo(() => buildStageMatrix(stats), [stats]);
   const sorted = useMemo(() => {
     const arr = [...rows];
@@ -41,39 +40,28 @@ export const StageMatrix = memo(function StageMatrix({
     return pick?.queued && pick.bottleneck_score > 1 ? pick.stage : null;
   }, [rows]);
 
-  const handleSort = (key: StageMatrixSortKey) => {
-    if (sortKey === key) {
-      setSortDir((dir) => (dir === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortKey(key);
-      setSortDir('desc');
-    }
-  };
-
-  const arrow = (key: StageMatrixSortKey) => (sortKey === key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
-
   return (
     <ChartPanel title={t('dashboard.stage_matrix.title')} wide>
       <p className="chart-panel-subtitle">{t('dashboard.stage_matrix.subtitle')}</p>
-      <div className="table-wrap compact-table stage-matrix-table">
+      <div className="table-wrap data-table sortable-table stage-matrix-table">
         <table>
           <thead>
             <tr>
-              <th><button type="button" onClick={() => handleSort('stage')}>{t('dashboard.stage_matrix.stage')}{arrow('stage')}</button></th>
-              <th><button type="button" onClick={() => handleSort('queued')}>{t('dashboard.stage_matrix.queued')}{arrow('queued')}</button></th>
-              <th><button type="button" onClick={() => handleSort('running')}>{t('dashboard.stage_matrix.running')}{arrow('running')}</button></th>
-              <th><button type="button" onClick={() => handleSort('failed')}>{t('dashboard.stage_matrix.failed')}{arrow('failed')}</button></th>
-              <th><button type="button" onClick={() => handleSort('avg_ms')}>{t('dashboard.stage_matrix.avg')}{arrow('avg_ms')}</button></th>
-              <th><button type="button" onClick={() => handleSort('p95_ms')}>{t('dashboard.stage_matrix.p95')}{arrow('p95_ms')}</button></th>
-              <th><button type="button" onClick={() => handleSort('throughput_per_hour')}>{t('dashboard.stage_matrix.throughput_per_hour')}{arrow('throughput_per_hour')}</button></th>
+              {column('stage', t('dashboard.stage_matrix.stage'))}
+              {column('queued', t('dashboard.stage_matrix.queued'))}
+              {column('running', t('dashboard.stage_matrix.running'))}
+              {column('failed', t('dashboard.stage_matrix.failed'))}
+              {column('avg_ms', t('dashboard.stage_matrix.avg'))}
+              {column('p95_ms', t('dashboard.stage_matrix.p95'))}
+              {column('throughput_per_hour', t('dashboard.stage_matrix.throughput_per_hour'))}
               <th>{t('dashboard.stage_matrix.complete')}</th>
-              <th scope="col">{t('dashboard.stage_matrix.bottleneck')}</th>
+              {bottleneckStage && <th scope="col">{t('dashboard.stage_matrix.bottleneck')}</th>}
             </tr>
           </thead>
           <tbody>
             {sorted.map((row) => (
               <tr key={row.stage} className={bottleneckStage === row.stage ? 'is-bottleneck' : ''}>
-                <td>
+                <td data-label={t('dashboard.stage_matrix.stage')}>
                   {onStageSelect ? (
                     <button className="link-button" type="button" onClick={() => onStageSelect(row.stage)}>
                       {stageLabel(row.stage, t)}
@@ -82,14 +70,18 @@ export const StageMatrix = memo(function StageMatrix({
                     stageLabel(row.stage, t)
                   )}
                 </td>
-                <td>{formatNumber(row.queued)}</td>
-                <td>{formatNumber(row.running)}</td>
-                <td className={row.failed > 0 ? 'cell-danger' : ''}>{formatNumber(row.failed)}</td>
-                <td>{formatMs(row.avg_ms)}</td>
-                <td>{formatMs(row.p95_ms)}</td>
-                <td>{row.throughput_per_hour > 0 ? formatNumber(Math.round(row.throughput_per_hour)) : '-'}</td>
-                <td>{formatNumber(row.complete)}</td>
-                <td>{bottleneckStage === row.stage && <span className="bottleneck-badge">{t('dashboard.stage_matrix.bottleneck')}</span>}</td>
+                <td data-label={t('dashboard.stage_matrix.queued')}>{formatNumber(row.queued)}</td>
+                <td data-label={t('dashboard.stage_matrix.running')}>{formatNumber(row.running)}</td>
+                <td data-label={t('dashboard.stage_matrix.failed')} className={row.failed > 0 ? 'cell-danger' : ''}>{formatNumber(row.failed)}</td>
+                <td data-label={t('dashboard.stage_matrix.avg')}>{formatMs(row.avg_ms)}</td>
+                <td data-label={t('dashboard.stage_matrix.p95')}>{formatMs(row.p95_ms)}</td>
+                <td data-label={t('dashboard.stage_matrix.throughput_per_hour')}>{row.throughput_per_hour > 0 ? formatNumber(Math.round(row.throughput_per_hour)) : '-'}</td>
+                <td data-label={t('dashboard.stage_matrix.complete')}>{formatNumber(row.complete)}</td>
+                {bottleneckStage && (
+                  <td data-label={t('dashboard.stage_matrix.bottleneck')}>
+                    {bottleneckStage === row.stage && <span className="bottleneck-badge">{t('dashboard.stage_matrix.bottleneck')}</span>}
+                  </td>
+                )}
               </tr>
             ))}
           </tbody>

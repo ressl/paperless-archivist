@@ -1,200 +1,225 @@
-/* App shell: login, sidebar navigation (skip link, mobile menu), language selector, first-run wizard, page frame. */
+/* Application frame, identity and sign-in */
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  color: #f5f9ff;
+  font-size: 16px;
+  letter-spacing: -.035em;
+  line-height: 1.2;
+}
+
+.brand img { width: 34px; height: 34px; }
 
 .login {
   min-height: 100vh;
+  min-height: 100dvh;
   display: grid;
-  place-items: center;
-  padding: var(--space-5);
-  background: var(--base);
+  grid-template-columns: minmax(0, 430px);
+  place-content: center;
+  padding: clamp(16px, 4vw, 40px);
+  background:
+    radial-gradient(ellipse at top right, rgb(24 179 155 / 18%), transparent 55%),
+    radial-gradient(ellipse at bottom left, rgb(79 133 219 / 17%), transparent 55%),
+    var(--sidebar-bg);
 }
 
 .login-panel {
-  width: min(420px, 100%);
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  padding: 28px;
-  box-shadow: var(--shadow-lg);
+  border-radius: 20px;
+  padding: clamp(22px, 6vw, 36px);
+  box-shadow: 0 24px 72px rgb(0 10 24 / 28%);
 }
 
-.login-panel img {
-  width: 72px;
-  height: 72px;
-  object-fit: contain;
+.login-panel .brand {
+  gap: 14px;
+  margin-bottom: 28px;
 }
 
-.login-panel h1 {
-  margin: 12px 0 24px;
-  font-size: 28px;
-  color: var(--ink);
-}
+.login-panel img { width: 46px; height: 46px; }
+.login-panel h1 { margin: 0; font-size: clamp(20px, 5.6vw, 25px); }
 
 .login-panel form,
-.compact-form {
-  display: grid;
-  gap: 14px;
-}
+.compact-form { display: grid; gap: 16px; }
+
+.login-panel input,
+.login-panel button { min-height: 44px; font-size: 15px; }
+.login-panel .primary-button { margin-top: 6px; }
 
 .sso-button {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  width: 100%;
-  min-height: 42px;
+  min-height: 44px;
+  padding: var(--space-2);
   border: 1px solid var(--accent-bg);
   border-radius: var(--radius-md);
   background: var(--accent-bg);
   color: var(--on-accent);
-  font-weight: 700;
+  font-weight: 650;
   text-decoration: none;
 }
 
-.login-divider {
-  height: 1px;
-  margin: 18px 0;
-  background: var(--line);
+.login-divider { height: 1px; margin: 22px 0; background: var(--line); }
+
+.login-panel .language-selector {
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
 }
+
+.login-panel select { width: auto; font-size: 13px; }
 
 .app-shell {
   min-height: 100vh;
   display: grid;
-  grid-template-columns: 280px 1fr;
-}
-
-/* Tablet rail: the 280px sidebar starves content in the ~861–1024px band.
-   Narrow it so the workspace breathes before the full mobile stack (@860). */
-@media (max-width: 1024px) {
-  .app-shell {
-    grid-template-columns: 220px 1fr;
-  }
+  align-items: start;
+  grid-template-columns: clamp(218px, 18vw, 252px) minmax(0, 1fr);
 }
 
 .sidebar {
   position: sticky;
   top: 0;
   height: 100vh;
-  display: grid;
-  grid-template-rows: auto 1fr auto auto;
-  gap: 18px;
-  padding: 18px;
-  background: var(--sidebar-bg);
-  color: #eef3f3;
-}
-
-.brand {
+  height: 100dvh;
   display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  min-width: 0;
+  flex-direction: column;
+  padding: 0 14px;
+  color: #dce6f2;
+  background: var(--sidebar-bg);
+  color-scheme: dark;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
-.brand img {
-  width: 44px;
-  height: 44px;
-  object-fit: contain;
-  border-radius: var(--radius-md);
-  background: #fff;
-}
-
-.brand strong,
-.brand span {
-  display: block;
-  overflow-wrap: anywhere;
-}
-
-.brand span {
-  margin-top: 2px;
-  color: #b7c5cc;
-  font-size: 12px;
-}
+.sidebar .brand { padding: 24px 6px; }
+.sidebar .brand h1 { margin: 0; color: inherit; font-size: inherit; letter-spacing: inherit; }
+.sidebar-panel { display: flex; flex: 1; flex-direction: column; }
+.sidebar-toggle { display: none; }
 
 .sidebar nav {
   display: grid;
-  align-content: start;
-  gap: var(--space-4);
+  gap: clamp(14px, 2.6vh, 26px);
+  padding: 8px 0 20px;
+  margin-bottom: auto;
 }
 
 .nav-group {
   display: grid;
-  gap: var(--space-1);
+  gap: 3px;
 }
 
 .nav-group-label {
-  padding: 0 var(--space-2);
-  font-size: var(--font-size-xs);
-  font-weight: 600;
-  letter-spacing: 0.04em;
+  padding: 0 12px 5px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .095em;
   text-transform: uppercase;
-  color: rgb(220 231 233 / 55%);
+  color: #92a8c2;
 }
 
-/* Sidebar entries are links (<a class="nav-link">, #424/#431); give them the
-   shared button box so they look exactly like the former nav buttons. */
-.sidebar nav .nav-link {
+.nav-link {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
-  min-height: 36px;
-  padding: 1px 6px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
+  gap: 12px;
+  min-height: clamp(36px, 4.75vh, 44px);
+  padding: 7px 12px;
+  border-radius: 9px;
+  color: #d0ddea;
+  line-height: 1.35;
   text-decoration: none;
+  font-weight: 500;
 }
 
-.sidebar nav .nav-link:focus-visible {
-  outline: 2px solid var(--info);
-  outline-offset: 2px;
+.nav-link svg { flex: none; color: #a7bad0; }
+.sidebar :focus-visible { outline-color: #58ebd4; }
+
+.ghost-button { background: transparent; border-color: transparent; color: var(--muted); }
+.sidebar .ghost-button { color: #d0ddea; padding: 8px; }
+.sidebar .ghost-button:hover, .nav-link:hover { background: rgb(255 255 255 / 8%); color: white; }
+
+.nav-link.active {
+  color: #eafffb;
+  background: #17504f;
+  font-weight: 650;
 }
 
-.sidebar nav button,
-.sidebar nav .nav-link,
-.ghost-button {
-  justify-content: flex-start;
-  width: 100%;
-  border-color: transparent;
+.nav-link.active svg { color: #69efd5; }
+
+.sidebar-preferences {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding-block: 12px;
+  border-top: 1px solid #ffffff20;
+}
+
+.sidebar .language-selector {
+  display: flex;
+  align-items: center;
+  position: relative;
+  color: #a7bad0;
+}
+
+.sidebar .language-selector span { display: none; }
+.sidebar .language-selector svg { position: absolute; left: 11px; pointer-events: none; }
+
+.sidebar .language-selector select {
+  min-height: 36px;
+  padding: 6px 5px 6px 40px;
   background: transparent;
-  color: #dce7e9;
+  border-color: transparent;
+  font-size: var(--font-size-sm);
+  color: #dce6f2;
+  text-overflow: ellipsis;
 }
 
-.sidebar nav button.active,
-.sidebar nav button:hover,
-.sidebar nav .nav-link.active,
-.sidebar nav .nav-link:hover,
-.ghost-button:hover {
-  background: rgb(255 255 255 / 9%);
+.sidebar select option { background: var(--sidebar-bg); }
+.sidebar .language-selector select:hover { background: #ffffff0d; }
+
+.sidebar-account {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 0 18px 8px;
+  border-top: 1px solid #ffffff20;
+  font-size: var(--font-size-sm);
 }
 
-/* Current-section affordance: a left accent rail so the active page reads at a
-   glance, not only by a faint background. box-sizing:border-box (global) means
-   the 2px border eats content width rather than shifting the row. */
-.sidebar nav button,
-.sidebar nav .nav-link {
-  border-left: 2px solid transparent;
-}
-.sidebar nav button.active,
-.sidebar nav .nav-link.active {
-  border-left-color: var(--teal);
+.sidebar-account > svg { color: #91cbca; }
+.sidebar-account strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
-/* Desktop: the collapsible panel is layout-transparent, so nav / language /
-   version / logout stay direct rows of the sidebar grid. It only becomes a
-   real, collapsible box on narrow screens (see @media 860px). */
-.sidebar-panel {
-  display: contents;
+.sidebar-version { color: #a7bad0; font-size: 11px; }
+
+@media (max-height: 790px) and (min-width: 861px) {
+  .sidebar .brand { padding-block: 14px; }
+  .sidebar nav { gap: 12px; padding-block: 2px 14px; }
+  .nav-group { gap: 1px; }
+  .nav-link { min-height: 34px; }
+  .sidebar-preferences, .sidebar-account { padding-block: 8px; }
 }
 
-.sidebar-toggle {
-  display: none;
-}
-
-/* Skip link (#431): first focusable element, visible only while focused. */
 .skip-link {
   position: absolute;
-  top: var(--space-2);
-  left: var(--space-2);
+  top: 8px;
+  left: 8px;
   z-index: 1000;
-  padding: var(--space-2) var(--space-3);
+  padding: 8px 12px;
   border-radius: var(--radius-md);
   background: var(--surface);
   color: var(--ink);
@@ -203,89 +228,12 @@
   transform: translateY(-200%);
 }
 
-.skip-link:focus,
-.skip-link:focus-visible {
-  transform: none;
-  outline: 2px solid var(--info);
-  outline-offset: 2px;
-}
-
-.workspace:focus {
-  outline: none;
-}
-
-.sidebar-version {
-  display: grid;
-  gap: 2px;
-  padding: 10px 12px 0;
-  border-top: 1px solid rgb(255 255 255 / 12%);
-  color: #b7c5cc;
-  font-size: 12px;
-}
-
-.sidebar-version span,
-.sidebar-version strong,
-.sidebar-version small {
-  display: block;
-}
-
-.sidebar-version span {
-  letter-spacing: 0;
-}
-
-.sidebar-version strong {
-  color: #eef3f3;
-  font-size: 13px;
-}
-
-.sidebar-version small {
-  color: #b7c5cc;
-  font-size: 11px;
-}
-
-.language-selector {
-  display: grid;
-  gap: 6px;
-  color: #b7c5cc;
-  font-size: 12px;
-}
-
-.language-selector select {
-  min-height: 34px;
-  border-color: rgb(255 255 255 / 18%);
-  background: rgb(255 255 255 / 8%);
-  color: #eef3f3;
-}
-
-.language-selector select option {
-  color: var(--ink);
-}
-
-.language-selector small {
-  color: #b7c5cc;
-  line-height: 1.35;
-}
-
-.language-selector.compact {
-  margin: 0 0 18px;
-  color: var(--muted);
-}
-
-.language-selector.compact select {
-  border-color: var(--line);
-  background: var(--surface);
-  color: var(--ink);
-}
-
-.settings-language-row {
-  max-width: 360px;
-  margin: 0 0 18px;
-}
+.skip-link:focus { transform: none; }
+.workspace:focus { outline: none; }
 
 .first-run-wizard {
   display: grid;
   gap: 14px;
-  margin-bottom: 18px;
   padding: var(--space-4);
   border: 1px solid var(--info-line);
   border-radius: var(--radius-md);
@@ -311,6 +259,8 @@
 }
 
 .first-run-wizard header span {
+  flex: none;
+  white-space: nowrap;
   padding: 5px 9px;
   border-radius: var(--radius-pill);
   background: var(--info-soft);
@@ -320,7 +270,7 @@
 
 .first-run-steps {
   display: grid;
-  grid-template-columns: repeat(3, minmax(180px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -343,31 +293,31 @@
   flex: 0 0 auto;
   margin-top: 2px;
 }
-
 .workspace {
   min-width: 0;
-  padding: var(--space-5);
-  overflow-x: hidden;
+  width: 100%;
+  max-width: 1740px;
+  margin-inline: auto;
+  padding: clamp(20px, 2.25vw, 40px);
 }
 
 .page {
-  /* Single-column page stack. The EXPLICIT track is load-bearing: a descendant
-     that declares `grid-column: span 2` (e.g. .chart-panel.wide on the dashboard
-     and statistics pages) would otherwise make this grid spawn an implicit 2nd
-     column, collapsing the whole page into a broken two-column layout (v1.15.2). */
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 18px;
+  gap: 20px;
 }
 
 .page-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
 }
 
 .page-header h2 {
   margin: 0;
-  font-size: 24px;
-  color: var(--ink);
+  font-size: clamp(23px, 2.2vw, 30px);
+  letter-spacing: -.035em;
+  font-weight: 720;
 }

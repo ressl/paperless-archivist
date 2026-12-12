@@ -87,7 +87,7 @@ type DiagnoseDrawerProps = {
 };
 
 export function DiagnoseDrawer({ documentId, trace, busy, missing, onClose }: DiagnoseDrawerProps) {
-  const { t, formatRelativeTime } = useI18n();
+  const { t, formatRelativeTime, formatDocumentDate } = useI18n();
   const drawerRef = useRef<HTMLElement>(null);
   const titleId = `diagnose-drawer-title-${documentId}`;
   useFocusTrap(true, drawerRef);
@@ -146,7 +146,7 @@ export function DiagnoseDrawer({ documentId, trace, busy, missing, onClose }: Di
                   </div>
                   <div>
                     <dt>{t('inventory.diagnose.field.document_date')}</dt>
-                    <dd>{trace.current_state.document_date ?? '—'}</dd>
+                    <dd>{formatDocumentDate(trace.current_state.document_date)}</dd>
                   </div>
                   <div className="diagnose-state-tags">
                     <dt>{t('inventory.diagnose.field.tags')}</dt>

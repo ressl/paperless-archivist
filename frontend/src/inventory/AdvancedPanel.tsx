@@ -1,6 +1,7 @@
 import type { PaperlessNamedOption } from '../api/client';
 import type { languageOptions } from '../data/worldLanguages';
 import { useI18n } from '../i18n/I18nProvider';
+import { statusLabel } from '../lib/format';
 import { CommaListInput, FormField } from '../lib/ui';
 import { RUN_STATUS_OPTIONS, STATUS_OPTIONS, type Filters } from './types';
 
@@ -60,65 +61,40 @@ export function AdvancedPanel({ filters, setFilters, languages, facets }: Advanc
       return { ...f, [group]: next };
     });
   };
+  const booleanFilter = (field: 'has_error' | 'needs_review') => (
+    <FormField label={t(`inventory.filter.${field}`)}>
+      <select
+        value={filters[field]?.toString() ?? ''}
+        onChange={(event) => {
+          const value = event.target.value;
+          setFilters((current) => ({ ...current, [field]: value === '' ? undefined : value === 'true' }));
+        }}
+      >
+        <option value="">{t('inventory.filter.any')}</option>
+        <option value="true">{t('generic.yes')}</option>
+        <option value="false">{t('generic.no')}</option>
+      </select>
+    </FormField>
+  );
   return (
     <div className="advanced-filter-panel">
-      <fieldset>
-        <legend>{t('inventory.filter.ocr_status')}</legend>
-        <div className="checkbox-row">
-          {STATUS_OPTIONS.map((status) => (
-            <label key={`ocr-${status}`} className="inline">
-              <input
-                type="checkbox"
-                checked={filters.ocr_status.includes(status)}
-                onChange={() => toggleStatus('ocr_status', status)}
-              />
-              <span>{status}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>{t('inventory.filter.metadata_status')}</legend>
-        <div className="checkbox-row">
-          {STATUS_OPTIONS.map((status) => (
-            <label key={`meta-${status}`} className="inline">
-              <input
-                type="checkbox"
-                checked={filters.metadata_status.includes(status)}
-                onChange={() => toggleStatus('metadata_status', status)}
-              />
-              <span>{status}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
-      <fieldset>
-        <legend>{t('inventory.filter.run_status')}</legend>
-        <div className="checkbox-row">
-          {RUN_STATUS_OPTIONS.map((status) => (
-            <label key={`run-${status}`} className="inline">
-              <input
-                type="checkbox"
-                checked={filters.run_status.includes(status)}
-                onChange={() => toggleStatus('run_status', status)}
-              />
-              <span>{status}</span>
-            </label>
-          ))}
-        </div>
-      </fieldset>
-      <FormField label={t('inventory.filter.tags_include')}>
-        <CommaListInput
-          values={filters.tags_include}
-          onCommit={(tags_include) => setFilters((f) => ({ ...f, tags_include }))}
-        />
-      </FormField>
-      <FormField label={t('inventory.filter.tags_exclude')}>
-        <CommaListInput
-          values={filters.tags_exclude}
-          onCommit={(tags_exclude) => setFilters((f) => ({ ...f, tags_exclude }))}
-        />
-      </FormField>
+      {(['ocr_status', 'metadata_status', 'run_status'] as const).map((group) => (
+        <fieldset key={group}>
+          <legend>{t(`inventory.filter.${group}`)}</legend>
+          <div className="checkbox-row">
+            {(group === 'run_status' ? RUN_STATUS_OPTIONS : STATUS_OPTIONS).map((status) => (
+              <label key={status} className="inline">
+                <input
+                  type="checkbox"
+                  checked={filters[group].includes(status)}
+                  onChange={() => toggleStatus(group, status)}
+                />
+                <span>{statusLabel(status, t)}</span>
+              </label>
+            ))}
+          </div>
+        </fieldset>
+      ))}
       <FacetSelect
         label={t('inventory.filter.correspondent')}
         value={filters.correspondent}
@@ -144,10 +120,24 @@ export function AdvancedPanel({ filters, setFilters, languages, facets }: Advanc
           ))}
         </select>
       </FormField>
+      <FormField label={t('inventory.filter.tags_include')}>
+        <CommaListInput
+          values={filters.tags_include}
+          onCommit={(tags_include) => setFilters((f) => ({ ...f, tags_include }))}
+        />
+      </FormField>
+      <FormField label={t('inventory.filter.tags_exclude')}>
+        <CommaListInput
+          values={filters.tags_exclude}
+          onCommit={(tags_exclude) => setFilters((f) => ({ ...f, tags_exclude }))}
+        />
+      </FormField>
+      {booleanFilter('has_error')}
       <FormField label={t('inventory.filter.date_from')}>
         <input
           type="date"
           value={filters.date_from ?? ''}
+          max={filters.date_to}
           onChange={(event) => setFilters((f) => ({ ...f, date_from: event.target.value || undefined }))}
         />
       </FormField>
@@ -155,29 +145,11 @@ export function AdvancedPanel({ filters, setFilters, languages, facets }: Advanc
         <input
           type="date"
           value={filters.date_to ?? ''}
+          min={filters.date_from}
           onChange={(event) => setFilters((f) => ({ ...f, date_to: event.target.value || undefined }))}
         />
       </FormField>
-      <label className="inline">
-        <input
-          type="checkbox"
-          checked={filters.has_error === true}
-          onChange={(event) =>
-            setFilters((f) => ({ ...f, has_error: event.target.checked ? true : undefined }))
-          }
-        />
-        <span>{t('inventory.filter.has_error')}</span>
-      </label>
-      <label className="inline">
-        <input
-          type="checkbox"
-          checked={filters.needs_review === true}
-          onChange={(event) =>
-            setFilters((f) => ({ ...f, needs_review: event.target.checked ? true : undefined }))
-          }
-        />
-        <span>{t('inventory.filter.needs_review')}</span>
-      </label>
+      {booleanFilter('needs_review')}
     </div>
   );
 }

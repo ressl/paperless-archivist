@@ -1,3 +1,4 @@
+import { statusLabel } from '../lib/format';
 import { useCallback, useRef, useState, type FormEvent } from 'react';
 import { Archive, Check, ChevronDown, FileText, Filter, Shield, X } from 'lucide-react';
 import { api, AuditEvent, AuditIntegrityReport, AuditQueryParams, RetentionResult } from '../api/client';
@@ -5,7 +6,7 @@ import { useI18n } from '../i18n/I18nProvider';
 import { ActionButton, Button, FormField, PageHeader, Status, localizedErrorMessage, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
 import { replaceLocation } from '../lib/router';
-import { EmptyState } from '../lib/states';
+import { EmptyState, ErrorState, LoadingState } from '../lib/states';
 import { useResource } from '../lib/useResource';
 import { AuditDiffDrawer } from './AuditDiffDrawer';
 
@@ -72,7 +73,6 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
   const query = (cursor?: string): AuditQueryParams => ({ ...filters, limit: AUDIT_PAGE_SIZE, cursor });
   // Two resources so "Verify chain" re-checks integrity without refetching the log (#444).
   const events = useResource((signal) => api.auditSearch(query(), { signal }), [filterKey], {
-    onError,
     onSuccess: (page) => {
       setOlderItems([]);
       setNextCursor(page.next_cursor ?? null);
@@ -150,22 +150,23 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
   const filtersActive = filterKey !== '';
 
   return (
-    <section className="page">
-      <PageHeader title={t('audit.title')} />
-      <div className="toolbar">
-        <a className="button-link" href="/api/audit/export.csv">
-          <FileText size={16} /> {t('audit.export_csv')}
-        </a>
-        <Button variant="secondary" icon={<Shield size={16} />} onClick={refreshIntegrity}>
-          {t('audit.verify_chain')}
-        </Button>
-        <ActionButton
-          icon={<Archive />}
-          label={t('audit.apply_retention')}
-          busy={busy}
-          onClick={applyRetention}
-        />
-      </div>
+    <section className="page audit-page">
+      <PageHeader title={t('audit.title')}>
+        <div className="toolbar">
+          <a className="button-link" href="/api/audit/export.csv">
+            <FileText size={16} /> {t('audit.export_csv')}
+          </a>
+          <Button variant="secondary" icon={<Shield size={16} />} onClick={refreshIntegrity}>
+            {t('audit.verify_chain')}
+          </Button>
+          <ActionButton
+            icon={<Archive />}
+            label={t('audit.apply_retention')}
+            busy={busy}
+            onClick={applyRetention}
+          />
+        </div>
+      </PageHeader>
       <form className="advanced-filter-panel audit-filters" role="search" aria-label={t('audit.filter.label')} onSubmit={submitFilters}>
         <FormField label={t('audit.filter.actor')}>
           <input type="text" value={draft.actor ?? ''} onChange={(event) => setDraftValue('actor', event.target.value)} />
@@ -192,7 +193,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
         <FormField label={t('audit.filter.outcome')}>
           <select value={draft.outcome ?? ''} onChange={(event) => setDraftValue('outcome', event.target.value)}>
             <option value="">{t('inventory.filter.any')}</option>
-            {OUTCOMES.map((outcome) => <option key={outcome} value={outcome}>{outcome}</option>)}
+            {OUTCOMES.map((outcome) => <option key={outcome} value={outcome}>{statusLabel(outcome, t)}</option>)}
           </select>
         </FormField>
         <FormField label={t('audit.filter.from')}>
@@ -250,7 +251,9 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
           </p>
         </div>
       )}
-      <div className="table-wrap">
+      {events.loading && items.length === 0 && <LoadingState compact />}
+      {events.error != null && <ErrorState title={localizedErrorMessage(events.error, t)} onRetry={() => void events.reload()} />}
+      <div className="table-wrap data-table" hidden={items.length === 0}>
         <table aria-busy={events.loading} aria-label={t('audit.title')}>
           <thead>
             <tr>
@@ -266,15 +269,14 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
           <tbody>
             {items.map((item) => (
               <tr key={item.id}>
-                <td>{formatDateTime(item.created_at)}</td>
-                <td>{item.event_type}</td>
-                <td>
-                  {item.actor_username ?? item.actor_id ?? '-'}
-                  <small className="inventory-row-meta">{item.actor_type}</small>
+                <td data-label={t('audit.col_time')}>{formatDateTime(item.created_at)}</td>
+                <td data-label={t('audit.col_event')}>{item.event_type}</td>
+                <td data-label={t('audit.col_actor')}>
+                  <span>{item.actor_username || item.actor_id || '–'}<small className="actor-type">{item.actor_type}</small></span>
                 </td>
-                <td>{item.paperless_document_id || '-'}</td>
-                <td><Status value={item.outcome} /></td>
-                <td>
+                <td data-label={t('audit.col_document')}>{item.paperless_document_id || '-'}</td>
+                <td data-label={t('audit.col_outcome')}><Status value={item.outcome} /></td>
+                <td data-label={t('audit.col_changes')}>
                   {item.has_changes ? (
                     <button
                       type="button"
@@ -286,7 +288,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
                     </button>
                   ) : '-'}
                 </td>
-                <td>{item.event_hash ? `v${item.hash_version ?? 1}:${item.event_hash.slice(0, 12)}...` : t('audit.hash_legacy')}</td>
+                <td data-label={t('audit.col_hash')}>{item.event_hash ? `v${item.hash_version ?? 1}:${item.event_hash.slice(0, 12)}...` : t('audit.hash_legacy')}</td>
               </tr>
             ))}
           </tbody>

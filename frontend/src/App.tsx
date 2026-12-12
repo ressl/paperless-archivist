@@ -1,6 +1,7 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
-  Activity,
+  CircleUserRound,
+  LayoutDashboard,
   Archive,
   BarChart3,
   Bug,
@@ -12,7 +13,7 @@ import {
   MessageSquare,
   Settings,
   Shield,
-  UserPlus,
+  UsersRound,
   X
 } from 'lucide-react';
 import { api, Me, OidcConfig, setUnauthorizedHandler, type Permissions } from './api/client';
@@ -107,6 +108,7 @@ function AppShell() {
     [toast]
   );
   const [debugConsoleEnabled, setDebugConsoleEnabled] = useState<boolean | null>(null);
+  const menuToggle = useRef<HTMLButtonElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
@@ -149,6 +151,24 @@ function AppShell() {
   const viewable = useMemo(() => (me ? viewableTabs(me.permissions, debugConsoleEnabled) : null), [me, debugConsoleEnabled]);
   const activeTab = viewable ? resolveActiveTab(route, viewable, debugConsoleEnabled) : null;
 
+  const tabLabels: Record<Tab, string> = {
+    dashboard: t('nav.dashboard'),
+    statistics: t('nav.statistics'),
+    inventory: t('nav.inventory'),
+    reviews: t('nav.review'),
+    chat: t('nav.chat'),
+    settings: t('nav.settings'),
+    prompts: t('nav.prompts'),
+    users: t('nav.users'),
+    audit: t('nav.audit'),
+    debug: t('nav.debug')
+  };
+  const title = activeTab ? `${tabLabels[activeTab]} · ${t('app.name')}` : t('app.name');
+
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
+
   // Canonicalise the URL once the gates are known: unknown paths and tabs the
   // user can't see fall back to the dashboard (#296), and `/inventory/<id>`
   // becomes the inventory page filtered to that document.
@@ -169,6 +189,7 @@ function AppShell() {
   useEffect(() => {
     toast.clear('page');
     setMenuOpen(false);
+    if (activeTab) document.scrollingElement?.scrollTo?.(0, 0);
   }, [activeTab, toast]);
 
   if (loading) return <div className="boot">{t('app.loading')}</div>;
@@ -214,8 +235,8 @@ function AppShell() {
       </ErrorBoundary>
     );
 
-  const navItem = (tab: Tab, icon: ReactNode, label: string) =>
-    viewable[tab] && <NavLink tab={tab} icon={icon} label={label} active={activeTab === tab} onSelect={selectTab} />;
+  const navItem = (tab: Tab, icon: ReactNode) =>
+    viewable[tab] && <NavLink tab={tab} icon={icon} label={tabLabels[tab]} active={activeTab === tab} onSelect={selectTab} />;
 
   return (
     <ErrorBoundary>
@@ -223,18 +244,25 @@ function AppShell() {
       <a className="skip-link" href={`#${MAIN_CONTENT_ID}`} onClick={focusMainContent}>
         {t('nav.skip_to_content')}
       </a>
-      <aside className={menuOpen ? 'sidebar sidebar--open' : 'sidebar'}>
+      <aside
+        aria-label={t('app.name')}
+        className={menuOpen ? 'sidebar sidebar--open' : 'sidebar'}
+        onKeyDown={(event) => {
+          if (menuOpen && event.key === 'Escape') {
+            setMenuOpen(false);
+            menuToggle.current?.focus();
+          }
+        }}
+      >
         <div className="brand">
-          <img src="/assets/brand/paperless-archivist-logo.png" alt="" />
-          <div>
-            <strong>{t('app.name')}</strong>
-            <span>{me.username}</span>
-          </div>
+          <img src="/assets/brand/archivist-mark.svg" alt="" />
+          <h1>{t('app.name')}</h1>
           {/* Only displayed on narrow screens, where the navigation collapses
               so the page content is reachable without scrolling past it (#431). */}
           <button
             type="button"
             className="ghost-button sidebar-toggle"
+            ref={menuToggle}
             aria-expanded={menuOpen}
             aria-controls={SIDEBAR_PANEL_ID}
             onClick={() => setMenuOpen((open) => !open)}
@@ -244,59 +272,68 @@ function AppShell() {
           </button>
         </div>
         <div className="sidebar-panel" id={SIDEBAR_PANEL_ID}>
-        <nav aria-label={t('nav.main_label')}>
-          {/* Fixed-order, labelled groups so nav positions never shift by role (#235). */}
-          <div className="nav-group" role="group" aria-label={t('nav.group.operations')}>
-            <span className="nav-group-label" aria-hidden="true">{t('nav.group.operations')}</span>
-            {navItem('dashboard', <Activity />, t('nav.dashboard'))}
-            {navItem('statistics', <BarChart3 />, t('nav.statistics'))}
-            {navItem('inventory', <Archive />, t('nav.inventory'))}
-            {navItem('reviews', <ListChecks />, t('nav.review'))}
-            {navItem('chat', <MessageSquare />, t('nav.chat'))}
+          <nav aria-label={t('nav.main_label')}>
+            {/* Fixed-order, labelled groups so nav positions never shift by role (#235). */}
+            <div className="nav-group" role="group" aria-label={t('nav.group.operations')}>
+              <span className="nav-group-label" aria-hidden="true">{t('nav.group.operations')}</span>
+              {navItem('dashboard', <LayoutDashboard />)}
+              {navItem('statistics', <BarChart3 />)}
+              {navItem('inventory', <Archive />)}
+              {navItem('reviews', <ListChecks />)}
+              {navItem('chat', <MessageSquare />)}
+            </div>
+            {(viewable.settings || viewable.users) && (
+              <div className="nav-group" role="group" aria-label={t('nav.group.configuration')}>
+                <span className="nav-group-label" aria-hidden="true">{t('nav.group.configuration')}</span>
+                {navItem('settings', <Settings />)}
+                {navItem('prompts', <ClipboardList />)}
+                {navItem('users', <UsersRound />)}
+              </div>
+            )}
+            {(viewable.audit || viewable.debug) && (
+              <div className="nav-group" role="group" aria-label={t('nav.group.system')}>
+                <span className="nav-group-label" aria-hidden="true">{t('nav.group.system')}</span>
+                {navItem('audit', <Shield />)}
+                {navItem('debug', <Bug />)}
+              </div>
+            )}
+          </nav>
+          <div className="sidebar-preferences">
+            <LanguageSelector />
+            <ThemeSelector />
           </div>
-          {(viewable.settings || viewable.users) && (
-            <div className="nav-group" role="group" aria-label={t('nav.group.configuration')}>
-              <span className="nav-group-label" aria-hidden="true">{t('nav.group.configuration')}</span>
-              {navItem('settings', <Settings />, t('nav.settings'))}
-              {navItem('prompts', <ClipboardList />, t('nav.prompts'))}
-              {navItem('users', <UserPlus />, t('nav.users'))}
+          <div className="sidebar-account">
+            <CircleUserRound size={26} aria-hidden="true" />
+            <div>
+              <strong title={me.username}>{me.username}</strong>
+              <div className="sidebar-version" title={buildInfoLabel}>
+                <span className="sr-only">{t('nav.version')} </span>
+                {buildInfo.version}
+                {buildInfo.buildNumber && <span> · {t('nav.build', { build: buildInfo.buildNumber })}</span>}
+              </div>
             </div>
-          )}
-          {(viewable.audit || viewable.debug) && (
-            <div className="nav-group" role="group" aria-label={t('nav.group.system')}>
-              <span className="nav-group-label" aria-hidden="true">{t('nav.group.system')}</span>
-              {navItem('audit', <Shield />, t('nav.audit'))}
-              {navItem('debug', <Bug />, t('nav.debug'))}
-            </div>
-          )}
-        </nav>
-        <LanguageSelector />
-        <ThemeSelector />
-        <div className="sidebar-version" aria-label={buildInfoLabel} title={buildInfoLabel}>
-          <span>{t('nav.version')}</span>
-          <strong>{buildInfo.version}</strong>
-          {buildInfo.buildNumber && <small>{t('nav.build', { build: buildInfo.buildNumber })}</small>}
-        </div>
-        <button
-          className="ghost-button"
-          title={t('nav.logout')}
-          onClick={async () => {
-            // Clear the session client-side regardless of the request outcome:
-            // cookie invalidation is server-side, and a failed logout call
-            // shouldn't strand the user in a logged-in UI. (#272)
-            try {
-              await api.logout();
-            } catch {
-              // Best-effort: the cookie is invalidated server-side and we clear
-              // client state below regardless. Swallow so a failed logout call
-              // doesn't surface as an unhandled promise rejection. (#296)
-            } finally {
-              setMe(null);
-            }
-          }}
-        >
-          <LogOut size={18} /> {t('nav.logout')}
-        </button>
+            <button
+              className="ghost-button"
+              title={t('nav.logout')}
+              aria-label={t('nav.logout')}
+              onClick={async () => {
+                // Clear the session client-side regardless of the request outcome:
+                // cookie invalidation is server-side, and a failed logout call
+                // shouldn't strand the user in a logged-in UI. (#272)
+                try {
+                  await api.logout();
+                } catch {
+                  // Best-effort: the cookie is invalidated server-side and we clear
+                  // client state below regardless. Swallow so a failed logout call
+                  // doesn't surface as an unhandled promise rejection. (#296)
+                } finally {
+                  setMe(null);
+                }
+              }}
+            >
+              <LogOut size={18} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -318,7 +355,7 @@ function AppShell() {
             }}
           />
         )}
-        {page('statistics', <Statistics setError={setError} />)}
+        {page('statistics', <Statistics />)}
         {page(
           'inventory',
           <Inventory
@@ -333,7 +370,7 @@ function AppShell() {
         {page('prompts', <Prompts setError={setError} />)}
         {page('audit', <Audit setError={setError} />)}
         {page('users', <Users setError={setError} />)}
-        {page('debug', <DebugConsole setError={setError} />)}
+        {page('debug', <DebugConsole />)}
       </main>
     </div>
     </ErrorBoundary>
@@ -378,15 +415,16 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
   return (
     <main className="login">
       <section className="login-panel">
-        <img src="/assets/brand/paperless-archivist-logo.png" alt="" />
-        <h1>{t('app.name')}</h1>
-        <LanguageSelector compact />
+        <header className="brand">
+          <img src="/assets/brand/archivist-mark.svg" alt="" />
+          <h1>{t('app.name')}</h1>
+        </header>
         {oidc?.enabled && oidc.login_url && (
           <a className="sso-button" href={oidc.login_url}>
             <KeyRound size={18} /> {t('auth.login_sso', { provider: oidc.provider ?? 'SSO' })}
           </a>
         )}
-        {oidc?.enabled && <div className="login-divider" />}
+        {oidc?.enabled && oidc.login_url && <div className="login-divider" />}
         <form
           onSubmit={async (event) => {
             event.preventDefault();
@@ -406,7 +444,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
               autoComplete="current-password"
             />
           </label>
-          {error && <p className="form-error">{error}</p>}
+          {error && <p role="alert" className="form-error">{error}</p>}
           <button className="primary-button" disabled={loginBusy}>
             <KeyRound size={18} /> {loginBusy ? t('auth.login_busy') : t('auth.login')}
           </button>
@@ -416,6 +454,7 @@ function Login({ onLogin }: { onLogin: (me: Me) => void }) {
             </button>
           )}
         </form>
+        <LanguageSelector compact />
       </section>
     </main>
   );

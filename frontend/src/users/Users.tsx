@@ -4,6 +4,7 @@ import { api, ApiToken, Role, SessionItem, UserItem } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
 import { Button, NumberField, PageHeader, localizedErrorMessage } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
+import { ErrorState, LoadingState } from '../lib/states';
 import { useResource } from '../lib/useResource';
 
 const ALL_ROLES: Role[] = ['viewer', 'reviewer', 'operator', 'auditor', 'admin'];
@@ -51,7 +52,7 @@ export function Users({ setError }: { setError: (error: string | null) => void }
 
   // Shared fetch state (#444): cancellable requests, and a slower earlier
   // reload can never overwrite a newer one.
-  const { reload: load } = useResource(
+  const { reload: load, loading, error } = useResource(
     (signal) => Promise.all([api.users({ signal }), api.sessions({ signal }), api.apiTokens({ signal })]),
     [],
     {
@@ -189,10 +190,17 @@ export function Users({ setError }: { setError: (error: string | null) => void }
   };
 
   return (
-    <section className="page">
+    <section className="page users-page">
       <PageHeader title={t('users.title')} />
+      {loading && users.length === 0 && <LoadingState compact />}
+      {error != null && (
+        <ErrorState title={t('generic.request_failed')} onRetry={() => {
+          setError(null);
+          void load();
+        }} />
+      )}
       <p className="inline-notice" role="status" aria-live="polite">{notice}</p>
-      <form className="compact-form" onSubmit={(event) => {
+      <form className="compact-form card" onSubmit={(event) => {
         event.preventDefault();
         void guarded('create-user', async () => {
           await api.createUser({ username, password, roles: [role] });
@@ -202,25 +210,36 @@ export function Users({ setError }: { setError: (error: string | null) => void }
           await load();
         });
       }}>
-        <input value={username} onChange={(event) => setUsername(event.target.value)} placeholder={t('auth.username')} aria-label={t('auth.username')} />
-        <input value={password} onChange={(event) => setPassword(event.target.value)} placeholder={t('auth.password')} type="password" aria-label={t('auth.password')} />
-        <select value={role} aria-label={t('users.new_user_role')} onChange={(event) => setRole(event.target.value as Role)}>
-          {ALL_ROLES.map((roleOption) => (
-            <option key={roleOption} value={roleOption}>{roleLabel(roleOption, t)}</option>
-          ))}
-        </select>
+        <label>
+          {t('auth.username')}
+          <input value={username} onChange={(event) => setUsername(event.target.value)} placeholder={t('auth.username')} aria-label={t('auth.username')} />
+        </label>
+        <label>
+          {t('auth.password')}
+          <input value={password} onChange={(event) => setPassword(event.target.value)} placeholder={t('auth.password')} type="password" aria-label={t('auth.password')} />
+        </label>
+        <label>
+          {t('users.new_user_role')}
+          <select value={role} aria-label={t('users.new_user_role')} onChange={(event) => setRole(event.target.value as Role)}>
+            {ALL_ROLES.map((roleOption) => (
+              <option key={roleOption} value={roleOption}>{roleLabel(roleOption, t)}</option>
+            ))}
+          </select>
+        </label>
         <Button variant="primary" icon={<UserPlus size={16} />} disabled={isPending('create-user')} aria-busy={isPending('create-user')}>
           {t('users.create')}
         </Button>
       </form>
-      <div className="table-wrap">
-        <table>
+      <div className="table-wrap data-table user-list">
+        <table aria-busy={loading}>
           <thead><tr><th>{t('users.col_user')}</th><th>{t('users.col_roles')}</th><th>{t('users.col_status')}</th><th>{t('users.col_password')}</th><th>{t('users.col_actions')}</th></tr></thead>
           <tbody>
             {users.map((user) => (
               <tr key={user.id}>
-                <td>{user.username}{isSelf(user) && <small className="field-hint"> {t('users.you')}</small>}</td>
-                <td>
+                <td data-label={t('users.col_user')}>
+                  <span>{user.username}{isSelf(user) && <small className="field-hint"> {t('users.you')}</small>}</span>
+                </td>
+                <td data-label={t('users.col_roles')}>
                   <fieldset className="role-checkboxes" aria-label={t('users.roles_for', { user: user.username })}>
                     {ALL_ROLES.map((roleOption) => {
                       const checked = user.roles.includes(roleOption);
@@ -243,33 +262,37 @@ export function Users({ setError }: { setError: (error: string | null) => void }
                     })}
                   </fieldset>
                 </td>
-                <td>{user.enabled ? t('users.status_enabled') : t('users.status_disabled')}</td>
-                <td className="inline-edit">
-                  <input
-                    value={resetPasswords[user.id] ?? ''}
-                    onChange={(event) => setResetPasswords((current) => ({ ...current, [user.id]: event.target.value }))}
-                    type="password"
-                    placeholder={t('users.new_password')}
-                    aria-label={t('users.new_password_for', { user: user.username })}
-                  />
-                  <Button
-                    variant="secondary"
-                    icon={<RotateCcw size={16} />}
-                    title={t('users.reset_password')}
-                    aria-label={t('users.reset_password_for', { user: user.username })}
-                    disabled={!resetPasswords[user.id] || isPending(`reset:${user.id}`)}
-                    aria-busy={isPending(`reset:${user.id}`)}
-                    onClick={() =>
-                      void guarded(`reset:${user.id}`, async () => {
-                        await api.resetPassword(user.id, resetPasswords[user.id] ?? '');
-                        setResetPasswords((current) => ({ ...current, [user.id]: '' }));
-                        setNotice(t('users.password_reset_done', { user: user.username }));
-                        await load();
-                      })
-                    }
-                  />
+                <td data-label={t('users.col_status')}>
+                  <span className={user.enabled ? 'status success' : 'status'}>{t(user.enabled ? 'users.status_enabled' : 'users.status_disabled')}</span>
                 </td>
-                <td>
+                <td data-label={t('users.col_password')}>
+                  <div className="inline-edit">
+                    <input
+                      value={resetPasswords[user.id] ?? ''}
+                      onChange={(event) => setResetPasswords((current) => ({ ...current, [user.id]: event.target.value }))}
+                      type="password"
+                      placeholder={t('users.new_password')}
+                      aria-label={t('users.new_password_for', { user: user.username })}
+                    />
+                    <Button
+                      variant="secondary"
+                      icon={<RotateCcw size={16} />}
+                      title={t('users.reset_password')}
+                      aria-label={t('users.reset_password_for', { user: user.username })}
+                      disabled={!resetPasswords[user.id] || isPending(`reset:${user.id}`)}
+                      aria-busy={isPending(`reset:${user.id}`)}
+                      onClick={() =>
+                        void guarded(`reset:${user.id}`, async () => {
+                          await api.resetPassword(user.id, resetPasswords[user.id] ?? '');
+                          setResetPasswords((current) => ({ ...current, [user.id]: '' }));
+                          setNotice(t('users.password_reset_done', { user: user.username }));
+                          await load();
+                        })
+                      }
+                    />
+                  </div>
+                </td>
+                <td data-label={t('users.col_actions')}>
                   {user.enabled ? (
                     <Button
                       variant="secondary"
@@ -305,18 +328,21 @@ export function Users({ setError }: { setError: (error: string | null) => void }
         </table>
       </div>
       <PageHeader title={t('users.sessions_title')} />
-      <div className="table-wrap">
-        <table>
+      <div className="table-wrap data-table">
+        <table aria-busy={loading}>
           <thead><tr><th>{t('users.col_user')}</th><th>{t('users.col_created')}</th><th>{t('users.col_last_seen')}</th><th>{t('users.col_expires')}</th><th>{t('users.col_status')}</th><th>{t('users.col_action')}</th></tr></thead>
           <tbody>
+            {!loading && !error && sessions.length === 0 && <tr><td className="empty-row" colSpan={6}>{t('users.no_sessions')}</td></tr>}
             {sessions.map((session) => (
               <tr key={session.id}>
-                <td>{session.username}</td>
-                <td>{formatDateTime(session.created_at)}</td>
-                <td>{session.last_seen_at ? formatDateTime(session.last_seen_at) : '-'}</td>
-                <td>{formatDateTime(session.expires_at)}</td>
-                <td>{session.revoked_at ? t('users.status_revoked') : t('users.status_active')}</td>
-                <td>
+                <td data-label={t('users.col_user')}>{session.username}</td>
+                <td data-label={t('users.col_created')}>{formatDateTime(session.created_at)}</td>
+                <td data-label={t('users.col_last_seen')}>{session.last_seen_at ? formatDateTime(session.last_seen_at) : '-'}</td>
+                <td data-label={t('users.col_expires')}>{formatDateTime(session.expires_at)}</td>
+                <td data-label={t('users.col_status')}>
+                  <span className={session.revoked_at ? 'status' : 'status success'}>{t(session.revoked_at ? 'users.status_revoked' : 'users.status_active')}</span>
+                </td>
+                <td data-label={t('users.col_action')}>
                   {!session.revoked_at && (
                     <Button
                       variant="secondary"
@@ -334,7 +360,7 @@ export function Users({ setError }: { setError: (error: string | null) => void }
         </table>
       </div>
       <PageHeader title={t('users.api_tokens_title')} />
-      <form className="compact-form" onSubmit={(event) => {
+      <form className="compact-form card" onSubmit={(event) => {
         event.preventDefault();
         void guarded('create-token', async () => {
           const created = await api.createApiToken({ name: tokenName, scopes: splitTags(tokenScopes), expires_in_days: tokenExpiresInDays });
@@ -343,15 +369,24 @@ export function Users({ setError }: { setError: (error: string | null) => void }
           await load();
         });
       }}>
-        <input value={tokenName} onChange={(event) => setTokenName(event.target.value)} placeholder={t('users.token_name')} aria-label={t('users.token_name')} />
-        <input value={tokenScopes} onChange={(event) => setTokenScopes(event.target.value)} placeholder={t('users.token_scopes_placeholder')} aria-label={t('users.token_scopes')} />
-        <NumberField
-          min={1}
-          max={3650}
-          value={tokenExpiresInDays}
-          onCommit={setTokenExpiresInDays}
-          ariaLabel={t('users.token_expiry_days')}
-        />
+        <label>
+          {t('users.token_name')}
+          <input value={tokenName} onChange={(event) => setTokenName(event.target.value)} placeholder={t('users.token_name')} aria-label={t('users.token_name')} />
+        </label>
+        <label>
+          {t('users.token_scopes')}
+          <input value={tokenScopes} onChange={(event) => setTokenScopes(event.target.value)} placeholder={t('users.token_scopes_placeholder')} aria-label={t('users.token_scopes')} />
+        </label>
+        <label>
+          {t('users.token_expiry_days')}
+          <NumberField
+            min={1}
+            max={3650}
+            value={tokenExpiresInDays}
+            onCommit={setTokenExpiresInDays}
+            ariaLabel={t('users.token_expiry_days')}
+          />
+        </label>
         <Button variant="primary" icon={<KeyRound size={16} />} disabled={isPending('create-token')} aria-busy={isPending('create-token')}>
           {t('users.create_token')}
         </Button>
@@ -385,20 +420,23 @@ export function Users({ setError }: { setError: (error: string | null) => void }
           </div>
         </div>
       )}
-      <div className="table-wrap">
-        <table>
+      <div className="table-wrap data-table">
+        <table aria-busy={loading}>
           <thead><tr><th>{t('users.col_name')}</th><th>{t('users.col_scopes')}</th><th>{t('users.col_expires')}</th><th>{t('users.col_last_used')}</th><th>{t('users.col_status')}</th><th>{t('users.col_action')}</th></tr></thead>
           <tbody>
+            {!loading && !error && tokens.length === 0 && <tr><td className="empty-row" colSpan={6}>{t('users.no_tokens')}</td></tr>}
             {tokens.map((token) => (
               <tr key={token.id}>
-                <td>{token.name}</td>
-                <td>{token.scopes.join(', ')}</td>
-                <td>{token.expires_at ? formatDateTime(token.expires_at) : '-'}</td>
-                <td>{token.last_used_at ? formatDateTime(token.last_used_at) : '-'}</td>
-                <td>{token.revoked_at ? t('users.status_revoked') : t('users.status_active')}</td>
-                <td>
+                <td data-label={t('users.col_name')}>{token.name}</td>
+                <td data-label={t('users.col_scopes')}>{token.scopes.join(', ')}</td>
+                <td data-label={t('users.col_expires')}>{token.expires_at ? formatDateTime(token.expires_at) : '-'}</td>
+                <td data-label={t('users.col_last_used')}>{token.last_used_at ? formatDateTime(token.last_used_at) : '-'}</td>
+                <td data-label={t('users.col_status')}>
+                  <span className={token.revoked_at ? 'status' : 'status success'}>{t(token.revoked_at ? 'users.status_revoked' : 'users.status_active')}</span>
+                </td>
+                <td data-label={t('users.col_action')}>
                   {!token.revoked_at && (
-                    <>
+                    <div className="row-actions">
                       <Button
                         variant="secondary"
                         icon={<RotateCcw size={16} />}
@@ -415,7 +453,7 @@ export function Users({ setError }: { setError: (error: string | null) => void }
                         disabled={isPending(`token:${token.id}`)}
                         onClick={() => void revokeToken(token)}
                       />
-                    </>
+                    </div>
                   )}
                 </td>
               </tr>

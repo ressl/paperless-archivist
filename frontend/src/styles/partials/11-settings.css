@@ -1,15 +1,87 @@
-/* Settings: provider cards, model selects, connection feedback, tuning disclosure, tooltips. */
-
-.settings-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(var(--tile-wide), 1fr));
-  gap: 14px;
+/* Settings. Filter by task without unmounting draft controls. */
+.settings-page { container: settings / inline-size; gap: 16px; }
+.settings-page .page-header .language-selector { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; color: var(--muted); }
+.settings-page .language-selector select { width: auto; }
+.settings-groups {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  width: fit-content;
+  padding: 5px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 12px;
+  box-shadow: var(--shadow-sm);
 }
 
-.provider-list {
+.settings-groups button { color: var(--muted); border: 0; min-height: 36px; }
+.settings-groups button[aria-pressed=true] { color: var(--teal-fg); background: var(--teal-soft); }
+
+.settings-body, .settings-column {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(var(--tile-wide), 1fr));
-  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.settings-body > [hidden] { display: none; }
+.settings-body .page-header h3 { margin: 0; font-size: 19px; }
+.settings-body .card {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 15px;
+  padding: clamp(16px, 1.8cqi, 24px);
+}
+
+.settings-body .card legend {
+  float: left;
+  grid-column: 1 / -1;
+  width: 100%;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -.02em;
+}
+
+.settings-body :is(.form-field-help, .field-hint, .settings-field small) {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.settings-body .form-field-help { margin: 2px 0 0; }
+.settings-body .form-field label { font-weight: 600; }
+.settings-body .inline { min-height: 24px; cursor: pointer; font-weight: 500; }
+.settings-body :is(input, select, textarea, button, summary) { scroll-margin-bottom: 100px; }
+.settings-body [aria-invalid=true] { border-color: var(--danger); }
+
+.settings-grid, .provider-list {
+  display: grid;
+  align-items: start;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.settings-grid.processing-settings, .settings-body .ai-defaults {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.settings-body .ai-defaults > :is(button, .connection-feedback) { grid-column: 1 / -1; }
+.settings-body .ai-defaults > button { justify-self: start; }
+
+@container settings (max-width: 970px) {
+  .settings-grid, .provider-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-grid:not(.processing-settings) > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+
+@container settings (max-width: 655px) {
+  .settings-groups { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-groups button { padding-inline: 5px; font-size: 12px; gap: 5px; }
+  .settings-groups button:first-child { grid-column: 1 / -1; }
+  .settings-grid, .provider-list, .settings-grid.processing-settings, .settings-body .ai-defaults { grid-template-columns: minmax(0, 1fr); }
+  .settings-page .page-header .language-selector { gap: 5px; }
 }
 
 .settings-field {
@@ -197,7 +269,7 @@
 
 .provider-tuning-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(var(--tile-default), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-default)), 1fr));
   gap: 10px;
   padding: 10px;
 }
@@ -291,33 +363,4 @@
   to {
     transform: rotate(360deg);
   }
-}
-
-.tooltip-shell {
-  position: relative;
-  display: inline-flex;
-  justify-content: center;
-}
-
-.hardware-tooltip {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 30;
-  display: grid;
-  gap: 6px;
-  width: min(300px, calc(100vw - 40px));
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: 0 14px 36px rgb(23 35 49 / 16%);
-  color: var(--ink);
-  font-size: 12px;
-  line-height: 1.4;
-}
-
-.hardware-tooltip code {
-  color: var(--teal);
-  font-weight: 700;
 }

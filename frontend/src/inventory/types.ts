@@ -5,8 +5,8 @@ export const PAGE_SIZE = 500;
 // Default stage set for a bulk re-run: the full business pipeline. Re-running a
 // "succeeded-but-wrong" document should regenerate OCR + metadata from scratch.
 export const RERUN_STAGES: Stage[] = ['ocr', 'metadata'];
-export const STATUS_OPTIONS = ['queued', 'running', 'succeeded', 'failed', 'waiting_review', 'unknown'] as const;
-export const RUN_STATUS_OPTIONS = ['queued', 'running', 'waiting_review', 'applying', 'succeeded', 'failed'] as const;
+export const STATUS_OPTIONS = ['queued', 'running', 'succeeded', 'failed', 'waiting_review', 'unknown', 'not_needed', 'skipped', 'stale'] as const;
+export const RUN_STATUS_OPTIONS = ['queued', 'running', 'waiting_review', 'applying', 'succeeded', 'failed', 'rejected', 'cancelled'] as const;
 
 export type Filters = {
   id?: number;

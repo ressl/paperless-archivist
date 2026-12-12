@@ -91,23 +91,6 @@ export type StageMatrixRow = {
   bottleneck_score: number;
 };
 
-// Recharts default tooltip displays raw numbers. For our composed charts the
-// `success_rate` / `completion_rate` series live on the right Y-axis as
-// percentages — surface the % suffix in the tooltip too so 100 reads as
-// 100% to match the axis label.
-const PERCENT_KEYS = new Set(['success_rate', 'completion_rate']);
-export const chartTooltipFormatter = (
-  value: unknown,
-  _name: unknown,
-  payload: { dataKey?: string | number | ((obj: unknown) => unknown) }
-) => {
-  const key = typeof payload?.dataKey === 'string' ? payload.dataKey : '';
-  if (PERCENT_KEYS.has(key) && typeof value === 'number') {
-    return `${value}%`;
-  }
-  return value as string | number;
-};
-
 export function buildStageMatrix(stats: DashboardStats | null): StageMatrixRow[] {
   const stages = stats?.stage_status?.length ? stats.stage_status : defaultStageStatus;
   const usageByStage = new Map<string, { total_avg: number; count: number }>();

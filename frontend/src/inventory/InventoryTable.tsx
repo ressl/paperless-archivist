@@ -5,7 +5,7 @@ import { useI18n } from '../i18n/I18nProvider';
 import { InventoryRow } from './InventoryRow';
 import { EmptyState, ErrorState, LoadingState } from '../lib/states';
 
-const COLUMN_COUNT = 11;
+const COLUMN_COUNT = 7;
 
 type InventoryTableProps = {
   items: InventoryItem[];
@@ -53,30 +53,29 @@ export function InventoryTable({
   }, [someSelected, allOnPageSelected]);
 
   return (
-    <div className="table-wrap">
+    <div className="table-wrap inventory-table">
       <table aria-busy={loading} aria-label={t('inventory.title')}>
         <thead>
           <tr>
             <th scope="col" className="select-col">
-              <input
-                ref={selectAllRef}
-                type="checkbox"
-                checked={allOnPageSelected}
-                disabled={items.length === 0}
-                onChange={onToggleSelectAll}
-                aria-label={t('inventory.select_all')}
-              />
+              <label className="inventory-select-all">
+                <input
+                  ref={selectAllRef}
+                  type="checkbox"
+                  checked={allOnPageSelected}
+                  disabled={items.length === 0}
+                  onChange={onToggleSelectAll}
+                  aria-label={t('inventory.select_all')}
+                />
+                <span>{t('inventory.select_all')}</span>
+              </label>
             </th>
-            <th scope="col">{t('inventory.id')}</th>
-            <th scope="col">{t('inventory.document_title')}</th>
-            <th scope="col">{t('inventory.ocr')}</th>
-            <th scope="col">{t('inventory.metadata')}</th>
-            <th scope="col">{t('inventory.language')}</th>
-            <th scope="col">{t('inventory.tags')}</th>
-            <th scope="col">{t('inventory.date')}</th>
-            <th scope="col">{t('inventory.run')}</th>
-            <th scope="col">{t('inventory.debug')}</th>
-            <th scope="col">{t('inventory.actions')}</th>
+            <th scope="col" className="document-col">{t('inventory.document_title')}</th>
+            <th scope="col" className="date-col">{t('inventory.date')} · {t('inventory.language')}</th>
+            <th scope="col" className="status-col">{t('inventory.ocr')}</th>
+            <th scope="col" className="status-col">{t('inventory.metadata')}</th>
+            <th scope="col" className="status-col">{t('inventory.run')}</th>
+            <th scope="col" className="actions-col">{t('inventory.actions')}</th>
           </tr>
         </thead>
         <tbody>

@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, GitCompare, History, Info, Play, RotateCcw, Save } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, GitCompare, History, Play, RotateCcw, Save } from 'lucide-react';
 import { api, Prompt, PromptExperiment, PromptTestResponse, PromptUsage, Stage } from '../api/client';
 import { promptStageOrder, resolvePromptStageHelp, type PromptStageHelp } from '../data/promptHelp';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
-import { Button, PageHeader, Status, localizedErrorMessage, run } from '../lib/ui';
+import { Button, InfoTooltip, PageHeader, Status, localizedErrorMessage, run } from '../lib/ui';
 import { ConfirmDialog, useConfirm } from '../lib/ConfirmDialog';
 import { useUnsavedChangesGuard } from '../lib/unsavedChanges';
-import { formatMs } from '../lib/format';
 import { lineDiffStats } from './lineDiff';
 import { diffOutputs } from './outputDiff';
+import { ErrorState, LoadingState } from '../lib/states';
 import { useResource } from '../lib/useResource';
 
 /** Provider choice for the prompt test runner (#446). */
@@ -27,7 +27,7 @@ const NO_USAGE: PromptUsage[] = [];
 const NO_EXPERIMENTS: PromptExperiment[] = [];
 
 export function Prompts({ setError }: { setError: (error: string | null) => void }) {
-  const { t, formatDateTime, formatPercent } = useI18n();
+  const { t, formatMs, formatDateTime, formatPercent } = useI18n();
   const resource = useResource(
     async (signal) => {
       const [promptData, usageData, experimentData] = await Promise.all([
@@ -38,8 +38,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
       ]);
       return { items: promptData.items, usage: usageData.items, experiments: experimentData.items };
     },
-    [],
-    { onError: (err) => setError(localizedErrorMessage(err, t, t('prompts.load_error'))) }
+    []
   );
   const load = resource.reload;
   const loading = resource.loading;
@@ -247,12 +246,29 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
     if (selection) applySelection(selection);
   };
 
+  const loadError = resource.error != null && (
+    <ErrorState
+      title={t('prompts.load_error')}
+      detail={localizedErrorMessage(resource.error, t)}
+      onRetry={() => void load()}
+    />
+  );
+  if (!resource.data) {
+    return (
+      <section className="page prompts-page">
+        <PageHeader title={t('prompts.workbench_title')} />
+        {loadError || <LoadingState label={t('prompts.loading')} />}
+      </section>
+    );
+  }
+
   return (
-    <section className="page">
+    <section className="page prompts-page">
       <div className="prompt-heading">
         <PageHeader title={t('prompts.workbench_title')} />
         <p>{t('prompts.workbench_intro')}</p>
       </div>
+      {loadError}
       <div className="prompt-workbench">
         <aside className="prompt-stage-rail" aria-label={t('prompts.stages_aria')}>
           <header>
@@ -269,6 +285,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                 type="button"
                 key={entry}
                 disabled={saving}
+                aria-pressed={selectedStage === entry}
                 className={selectedStage === entry ? 'active' : ''}
                 onClick={() => requestSelection({ kind: 'stage', stage: entry })}
               >
@@ -304,6 +321,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                   {t('prompts.version')}
                   <select
                     disabled={saving}
+                    title={selectedPrompt ? promptOptionLabel(selectedPrompt, t) : undefined}
                     value={selectedPrompt?.id ?? ''}
                     onChange={(event) =>
                       requestSelection({ kind: 'prompt', promptId: event.target.value || null })
@@ -413,7 +431,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
             </>
           )}
         </section>
-        <aside className="prompt-lab-card">
+        <aside className="prompt-lab-card" aria-label={t('prompts.stage_guide')}>
           <section>
             <div className="prompt-section-title">
               <strong>{t('prompts.stage_guide')}</strong>
@@ -626,36 +644,38 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
         {experiments.length === 0 ? (
           <p className="field-hint">{t('prompts.ab.empty')}</p>
         ) : (
-          <table className="prompt-experiment-table">
-            <thead>
-              <tr>
-                <th>{t('prompts.ab.group')}</th>
-                <th>{t('prompts.ab.total')}</th>
-                <th>{t('prompts.ab.approved')}</th>
-                <th>{t('prompts.ab.rejected')}</th>
-                <th>{t('prompts.ab.edited')}</th>
-                <th>{t('prompts.ab.applied')}</th>
-                <th>{t('prompts.ab.approval_rate')}</th>
-                <th>{t('prompts.ab.mean_confidence')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {experiments.map((row) => (
-                <tr key={row.group}>
-                  <td><strong>{row.group}</strong></td>
-                  <td>{row.total}</td>
-                  <td>{row.approved}</td>
-                  <td>{row.rejected}</td>
-                  <td>{row.edited}</td>
-                  <td>{row.applied}</td>
-                  <td>{row.approved + row.rejected + row.edited > 0
-                    ? formatPercent(row.approved / (row.approved + row.rejected + row.edited), 1)
-                    : '-'}</td>
-                  <td>{row.mean_confidence == null ? '-' : formatPercent(row.mean_confidence, 1)}</td>
+          <div className="table-wrap data-table">
+            <table className="prompt-experiment-table">
+              <thead>
+                <tr>
+                  <th>{t('prompts.ab.group')}</th>
+                  <th>{t('prompts.ab.total')}</th>
+                  <th>{t('prompts.ab.approved')}</th>
+                  <th>{t('prompts.ab.rejected')}</th>
+                  <th>{t('prompts.ab.edited')}</th>
+                  <th>{t('prompts.ab.applied')}</th>
+                  <th>{t('prompts.ab.approval_rate')}</th>
+                  <th>{t('prompts.ab.mean_confidence')}</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {experiments.map((row) => (
+                  <tr key={row.group}>
+                    <td data-label={t('prompts.ab.group')}><strong>{row.group}</strong></td>
+                    <td data-label={t('prompts.ab.total')}>{row.total}</td>
+                    <td data-label={t('prompts.ab.approved')}>{row.approved}</td>
+                    <td data-label={t('prompts.ab.rejected')}>{row.rejected}</td>
+                    <td data-label={t('prompts.ab.edited')}>{row.edited}</td>
+                    <td data-label={t('prompts.ab.applied')}>{row.applied}</td>
+                    <td data-label={t('prompts.ab.approval_rate')}>{row.approved + row.rejected + row.edited > 0
+                      ? formatPercent(row.approved / (row.approved + row.rejected + row.edited), 1)
+                      : '-'}</td>
+                    <td data-label={t('prompts.ab.mean_confidence')}>{row.mean_confidence == null ? '-' : formatPercent(row.mean_confidence, 1)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
       {pendingSelection && (
@@ -685,6 +705,7 @@ function PromptCompareResults({
   outcome: { left: CompareOutcome; right: CompareOutcome };
   t: TFunction;
 }) {
+  const { formatMs } = useI18n();
   const rows =
     outcome.left.ok && outcome.right.ok ? diffOutputs(outcome.left.result.parsed, outcome.right.result.parsed) : null;
   const side = (label: string, entry: CompareOutcome) => (
@@ -711,25 +732,27 @@ function PromptCompareResults({
       </div>
       {rows && rows.length === 0 && <p className="field-hint" role="status">{t('prompts.compare_identical')}</p>}
       {rows && rows.length > 0 && (
-        <table className="prompt-experiment-table">
-          <caption>{t('prompts.compare_differences', { count: rows.length })}</caption>
-          <thead>
-            <tr>
-              <th scope="col">{t('prompts.compare_field')}</th>
-              <th scope="col">{leftLabel}</th>
-              <th scope="col">{rightLabel}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((row) => (
-              <tr key={row.path}>
-                <td><code>{row.path}</code></td>
-                <td>{row.left ?? '—'}</td>
-                <td>{row.right ?? '—'}</td>
+        <div className="table-wrap data-table">
+          <table className="prompt-experiment-table">
+            <caption>{t('prompts.compare_differences', { count: rows.length })}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{t('prompts.compare_field')}</th>
+                <th scope="col">{leftLabel}</th>
+                <th scope="col">{rightLabel}</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.path}>
+                  <td data-label={t('prompts.compare_field')}><code>{row.path}</code></td>
+                  <td data-label={leftLabel}>{row.left ?? '—'}</td>
+                  <td data-label={rightLabel}>{row.right ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
     </section>
   );
@@ -771,62 +794,21 @@ function PromptInfoTooltip({
   help: PromptStageHelp;
   compact?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
-  const tooltipId = useId();
-  const shellRef = useRef<HTMLSpanElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setOpen(false);
-    };
-    const onPointerDown = (event: MouseEvent | TouchEvent) => {
-      if (shellRef.current && !shellRef.current.contains(event.target as Node)) setOpen(false);
-    };
-    document.addEventListener('keydown', onKeyDown);
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('touchstart', onPointerDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('touchstart', onPointerDown);
-    };
-  }, [open]);
-
   return (
-    <span
-      className="tooltip-shell prompt-tooltip-shell"
-      ref={shellRef}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-    >
-      <button
-        type="button"
-        className="info-button"
-        aria-label={label}
-        aria-describedby={open ? tooltipId : undefined}
-        onClick={() => setOpen((value) => !value)}
-        onFocus={() => setOpen(true)}
-      >
-        <Info size={16} />
-      </button>
-      {open && (
-        <span className={`prompt-info-tooltip${compact ? ' compact' : ''}`} id={tooltipId} role="tooltip">
-          <strong>{help.label}</strong>
-          <span>{help.purpose}</span>
-          {!compact && (
-            <>
-              <em>{help.expectedOutput}</em>
-              <ul>
-                {help.safety.map((item) => <li key={item}>{item}</li>)}
-              </ul>
-              <ul>
-                {help.examples.map((item) => <li key={item}>{item}</li>)}
-              </ul>
-            </>
-          )}
-        </span>
+    <InfoTooltip label={label} compact={compact}>
+      <strong>{help.label}</strong>
+      <span>{help.purpose}</span>
+      {!compact && (
+        <>
+          <em>{help.expectedOutput}</em>
+          <ul>
+            {help.safety.map((item) => <li key={item}>{item}</li>)}
+          </ul>
+          <ul>
+            {help.examples.map((item) => <li key={item}>{item}</li>)}
+          </ul>
+        </>
       )}
-    </span>
+    </InfoTooltip>
   );
 }

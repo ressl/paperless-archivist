@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -12,11 +12,14 @@ import {
   XAxis,
   YAxis
 } from 'recharts';
-import { api, StatisticsBreakdownRow, StatisticsBucket, StatisticsResponse } from '../api/client';
+import { api, StatisticsBreakdownRow, StatisticsBucket } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import type { MessageKey } from '../i18n/messages';
-import { formatCost, formatMs } from '../lib/format';
+import { stageLabel } from '../lib/format';
+import { ErrorState, LoadingState } from '../lib/states';
+import { useResource } from '../lib/useResource';
 import { KpiCard, PageHeader, localizedErrorMessage } from '../lib/ui';
+import { useChartFormatters } from '../dashboard/useChartFormatters';
 import { ChartPanel } from '../dashboard/Primitives';
 
 type RangePreset = '24h' | '7d' | '30d' | '90d' | 'all';
@@ -42,6 +45,7 @@ const PRESET_HOURS: Record<Exclude<RangePreset, 'all'>, number> = {
 };
 
 const BUCKETS: StatisticsBucket[] = ['day', 'week', 'month'];
+const SHORT_RANGE_BUCKETS: StatisticsBucket[] = ['hour', ...BUCKETS];
 
 const BUCKET_LABEL_KEYS: Record<StatisticsBucket, MessageKey> = {
   hour: 'stats.bucket.hour',
@@ -75,44 +79,22 @@ export function presetParams(preset: RangePreset, now: Date = new Date()): { fro
   return { from: new Date(now.getTime() - PRESET_HOURS[preset] * 60 * 60 * 1000).toISOString() };
 }
 
-export function Statistics({ setError }: { setError: (error: string | null) => void }) {
-  const { t, formatNumber, formatDateTime, locale } = useI18n();
+export function Statistics() {
+  const { t, formatMs, formatCost, formatNumber, formatDateTime, formatDocumentDate } = useI18n();
   const [range, setRange] = useState<RangeSelection>({ kind: 'preset', preset: '30d' });
-  const [bucket, setBucket] = useState<StatisticsBucket>('day');
-  const [data, setData] = useState<StatisticsResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-
-  // Out-of-order guard: a slow "all" response must not land after a fast
-  // "24h" one and overwrite it. (#272)
-  const requestIdRef = useRef(0);
-  const load = useCallback(() => {
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    // Custom ranges send bare dates; the backend reads `to` as the end of
-    // that day, so a single-day range (from == to) works too. (#301)
-    const params =
-      range.kind === 'preset'
-        ? presetParams(range.preset)
-        : { from: range.from || undefined, to: range.to || undefined };
-    return api
-      .statistics({ ...params, bucket })
-      .then((result) => {
-        if (requestId !== requestIdRef.current) return;
-        setData(result);
-        setError(null);
-      })
-      .catch((err) => {
-        if (requestId !== requestIdRef.current) return;
-        setError(localizedErrorMessage(err, t));
-      })
-      .finally(() => {
-        if (requestId === requestIdRef.current) setLoading(false);
-      });
-  }, [range, bucket, setError, t]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+  const [preferredBucket, setBucket] = useState<StatisticsBucket>('day');
+  const customDays = range.kind === 'custom' && Boolean(range.from && range.to);
+  const shortRange = range.kind === 'preset'
+    ? range.preset === '24h' || range.preset === '7d'
+    : customDays && range.from <= range.to && Date.parse(range.to) - Date.parse(range.from) < 7 * 86_400_000;
+  const bucket = preferredBucket === 'hour' && !shortRange ? 'day' : preferredBucket;
+  const buckets = shortRange ? SHORT_RANGE_BUCKETS : BUCKETS;
+  const { data, loading, error, reload } = useResource((signal) => {
+    const params = range.kind === 'preset'
+      ? presetParams(range.preset)
+      : { from: range.from || undefined, to: range.to || undefined };
+    return api.statistics({ ...params, bucket }, { signal });
+  }, [range, bucket]);
 
   // The date inputs always show the effective window: for presets that is the
   // local calendar day of each rolling bound.
@@ -124,55 +106,44 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
         : isoDay(new Date(Date.now() - PRESET_HOURS[range.preset] * 60 * 60 * 1000));
   const displayTo = range.kind === 'custom' ? range.to : isoDay(new Date());
 
-  const applyPreset = (next: RangePreset) => setRange({ kind: 'preset', preset: next });
+  const applyPreset = (next: RangePreset) => {
+    setRange({ kind: 'preset', preset: next });
+    if (next === '24h') setBucket('hour');
+    else if (preferredBucket === 'hour') setBucket('day');
+  };
 
   // A free-form date edit switches to a custom range seeded from the
   // displayed window, dropping the preset highlight.
   const onFromChange = (value: string) => setRange({ kind: 'custom', from: value, to: displayTo });
   const onToChange = (value: string) => setRange({ kind: 'custom', from: displayFrom, to: value });
 
-  // Short axis labels keyed off the bucket granularity, in the app locale
-  // (not the browser default) so they match the rest of the UI. (#434)
-  const formatAxis = useCallback(
-    (value: string) => {
-      const date = new Date(value);
-      if (!Number.isFinite(date.getTime())) return value;
-      if (bucket === 'month') {
-        return new Intl.DateTimeFormat(locale, { timeZone: 'UTC', month: 'short', year: '2-digit' }).format(date);
-      }
-      return new Intl.DateTimeFormat(locale, { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(date);
-    },
-    [bucket, locale]
-  );
-
-  const usageSeries = useMemo(
-    () => (data?.time_series ?? []).map((point) => ({ ...point, label: formatAxis(point.bucket) })),
-    [data?.time_series, formatAxis]
-  );
-  const throughputSeries = useMemo(
-    () => (data?.throughput_series ?? []).map((point) => ({ ...point, label: formatAxis(point.bucket) })),
-    [data?.throughput_series, formatAxis]
-  );
-
+  const { timeTick, timeLabel, countTick, countLabel } = useChartFormatters(data?.bucket ?? bucket, customDays);
+  const usageSeries = data?.time_series ?? [];
+  const throughputSeries = data?.throughput_series ?? [];
   const summary = data?.summary;
 
   return (
-    <section className="page">
+    <section className="page statistics-page">
       <PageHeader title={t('stats.title')} />
 
-      <div className="toolbar">
-        <div className="range-tabs" role="group" aria-label={t('stats.range_label')}>
-          {RANGE_PRESETS.map((option) => (
-            <button
-              key={option.key}
-              type="button"
-              className={range.kind === 'preset' && range.preset === option.key ? 'active' : ''}
-              aria-pressed={range.kind === 'preset' && range.preset === option.key}
-              onClick={() => applyPreset(option.key)}
-            >
-              {t(option.labelKey)}
-            </button>
-          ))}
+      <div className="statistics-filters card">
+        <div className="form-field">
+          <span className="form-field-label">{t('stats.range_label')}</span>
+          <div className="range-tabs" role="group" aria-label={t('stats.range_label')}>
+            {RANGE_PRESETS.map((option) => (
+              <button
+                key={option.key}
+                type="button"
+                className={range.kind === 'preset' && range.preset === option.key ? 'active' : ''}
+                aria-pressed={range.kind === 'preset' && range.preset === option.key}
+                aria-label={t(option.labelKey)}
+                title={t(option.labelKey)}
+                onClick={() => applyPreset(option.key)}
+              >
+                {t(`dashboard.range.${option.key}`)}
+              </button>
+            ))}
+          </div>
         </div>
         <label className="form-field">
           <span className="form-field-label">{t('stats.from')}</span>
@@ -192,32 +163,35 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
             onChange={(event) => onToChange(event.target.value)}
           />
         </label>
-        <div className="range-tabs" role="group" aria-label={t('stats.bucket_label')}>
-          {BUCKETS.map((option) => (
-            <button
-              key={option}
-              type="button"
-              className={bucket === option ? 'active' : ''}
-              aria-pressed={bucket === option}
-              onClick={() => setBucket(option)}
-            >
-              {t(BUCKET_LABEL_KEYS[option])}
-            </button>
-          ))}
+        <div className="form-field">
+          <span className="form-field-label">{t('stats.bucket_label')}</span>
+          <div className="range-tabs" role="group" aria-label={t('stats.bucket_label')}>
+            {buckets.map((option) => (
+              <button
+                key={option}
+                type="button"
+                className={bucket === option ? 'active' : ''}
+                aria-pressed={bucket === option}
+                onClick={() => setBucket(option)}
+              >
+                {t(BUCKET_LABEL_KEYS[option])}
+              </button>
+            ))}
+          </div>
         </div>
+        {data && (
+          <p className="statistics-summary" aria-live="polite">
+            {t('stats.range_summary', {
+              // The API returns an exclusive next-midnight end for custom UTC days.
+              from: customDays ? formatDocumentDate(range.from) : formatDateTime(data.from),
+              to: customDays ? `${formatDocumentDate(range.to)} UTC` : formatDateTime(data.to),
+              bucket: t(BUCKET_LABEL_KEYS[data.bucket])
+            })}
+          </p>
+        )}
       </div>
 
-      {data && (
-        <p className="chart-panel-subtitle" aria-live="polite">
-          {t('stats.range_summary', {
-            from: formatDateTime(data.from),
-            to: formatDateTime(data.to),
-            bucket: t(BUCKET_LABEL_KEYS[data.bucket])
-          })}
-        </p>
-      )}
-
-      <div className="card-grid card-grid--default">
+      <div className="statistics-kpis">
         <KpiCard label={t('stats.kpi.requests')} value={summary ? formatNumber(summary.request_count) : '—'} />
         <KpiCard label={t('stats.kpi.output_tokens')} value={summary ? formatNumber(summary.output_tokens) : '—'} />
         <KpiCard label={t('stats.kpi.avg_latency')} value={summary ? formatMs(summary.avg_duration_ms) : '—'} />
@@ -237,8 +211,10 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
         />
       </div>
 
-      {loading && !data ? (
-        <p className="empty-state">{t('stats.loading')}</p>
+      {loading ? (
+        <LoadingState label={t('stats.loading')} />
+      ) : error != null ? (
+        <ErrorState title={t('stats.load_error')} detail={localizedErrorMessage(error, t)} onRetry={() => void reload()} />
       ) : data && data.summary.request_count === 0 && data.summary.jobs_failed === 0 &&
           data.summary.jobs_succeeded === 0 && data.summary.jobs_cancelled === 0 ? (
         <p className="empty-state">{t('stats.empty')}</p>
@@ -248,10 +224,10 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
             <ResponsiveContainer width="100%" height={280}>
               <ComposedChart data={usageSeries}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                <XAxis dataKey="label" />
-                <YAxis yAxisId="requests" allowDecimals={false} width={56} />
-                <YAxis yAxisId="tokens" orientation="right" width={64} />
-                <Tooltip />
+                <XAxis dataKey="bucket" tickFormatter={timeTick} minTickGap={16} />
+                <YAxis yAxisId="requests" allowDecimals={false} tickFormatter={countTick} width={50} />
+                <YAxis yAxisId="tokens" orientation="right" tickFormatter={countTick} width={58} />
+                <Tooltip labelFormatter={timeLabel} formatter={countLabel} />
                 <Legend />
                 <Bar
                   yAxisId="requests"
@@ -267,7 +243,7 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
                   name={t('stats.series.output_tokens')}
                   stroke="var(--success)"
                   strokeWidth={2}
-                  dot={false}
+                  dot={usageSeries.length === 1}
                 />
               </ComposedChart>
             </ResponsiveContainer>
@@ -278,16 +254,16 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
               <ResponsiveContainer width="100%" height={240}>
                 <LineChart data={usageSeries}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" />
-                  <YAxis width={56} />
-                  <Tooltip formatter={(value) => formatMs(Number(value))} />
+                  <XAxis dataKey="bucket" tickFormatter={timeTick} minTickGap={16} />
+                  <YAxis tickFormatter={(value) => value === 0 ? '0 ms' : formatMs(value)} width={64} />
+                  <Tooltip labelFormatter={timeLabel} formatter={(value) => formatMs(Number(value))} />
                   <Line
                     type="monotone"
                     dataKey="avg_duration_ms"
                     name={t('stats.series.avg_latency')}
                     stroke="var(--warning)"
                     strokeWidth={2}
-                    dot={false}
+                    dot={usageSeries.length === 1}
                   />
                 </LineChart>
               </ResponsiveContainer>
@@ -297,9 +273,9 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
               <ResponsiveContainer width="100%" height={240}>
                 <BarChart data={throughputSeries}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} />
-                  <XAxis dataKey="label" />
-                  <YAxis allowDecimals={false} width={56} />
-                  <Tooltip />
+                  <XAxis dataKey="bucket" tickFormatter={timeTick} minTickGap={16} />
+                  <YAxis allowDecimals={false} tickFormatter={countTick} width={50} />
+                  <Tooltip labelFormatter={timeLabel} formatter={countLabel} />
                   <Legend />
                   <Bar dataKey="succeeded" name={t('stats.series.succeeded')} stackId="t" fill="var(--success)" />
                   <Bar dataKey="failed" name={t('stats.series.failed')} stackId="t" fill="var(--danger)" />
@@ -325,7 +301,7 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
             title={t('stats.breakdown.by_stage')}
             nameHeader={t('stats.col.stage')}
             rows={data.by_stage}
-            nameOf={(row) => row.stage ?? '—'}
+            nameOf={(row) => row.stage ? stageLabel(row.stage, t) : '—'}
           />
         </>
       ) : null}
@@ -344,7 +320,7 @@ function BreakdownTable({
   rows: StatisticsBreakdownRow[];
   nameOf: (row: StatisticsBreakdownRow) => string;
 }) {
-  const { t, formatNumber } = useI18n();
+  const { t, formatMs, formatCost, formatNumber } = useI18n();
   const sorted = useMemo(() => [...rows].sort((a, b) => b.request_count - a.request_count), [rows]);
   return (
     <section className="card chart-panel wide" aria-label={title}>
@@ -352,7 +328,7 @@ function BreakdownTable({
       {sorted.length === 0 ? (
         <p className="empty-state compact">{t('stats.empty')}</p>
       ) : (
-        <div className="table-wrap">
+        <div className="table-wrap data-table">
           <table>
             <thead>
               <tr>
@@ -366,11 +342,11 @@ function BreakdownTable({
             <tbody>
               {sorted.map((row, idx) => (
                 <tr key={`${nameOf(row)}-${idx}`}>
-                  <td>{nameOf(row)}</td>
-                  <td>{formatNumber(row.request_count)}</td>
-                  <td>{formatNumber(row.output_tokens)}</td>
-                  <td>{formatMs(row.avg_duration_ms)}</td>
-                  <td>{row.estimated_cost_usd != null ? formatCost(row.estimated_cost_usd) : '—'}</td>
+                  <td data-label={nameHeader}>{nameOf(row)}</td>
+                  <td data-label={t('stats.col.requests')}>{formatNumber(row.request_count)}</td>
+                  <td data-label={t('stats.col.output_tokens')}>{formatNumber(row.output_tokens)}</td>
+                  <td data-label={t('stats.col.avg_latency')}>{formatMs(row.avg_duration_ms)}</td>
+                  <td data-label={t('stats.col.cost')}>{row.estimated_cost_usd != null ? formatCost(row.estimated_cost_usd) : '—'}</td>
                 </tr>
               ))}
             </tbody>
