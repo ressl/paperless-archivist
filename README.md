@@ -1,4 +1,7 @@
 # Paperless Archivist - AI OCR, Tagging, RAG, and Secure Automation for Paperless-ngx
+<!-- ressl-badges -->
+![Rust](https://img.shields.io/badge/Rust-DEA584)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
 ![Paperless Archivist logo](assets/brand/paperless-archivist-logo.png)
 
@@ -626,3 +629,13 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) and keep changes focused.
 
 Paperless Archivist is licensed under
 [AGPL-3.0-or-later](LICENSE).
+
+---
+
+<!-- ressl-footer -->
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
+
+**Robert Ressl** · [ressl.ch](https://ressl.ch) · [@ressl](https://github.com/ressl)
+
+If this project is useful to you, consider supporting development: [Buy Me a Coffee](https://buymeacoffee.com/ressl).
