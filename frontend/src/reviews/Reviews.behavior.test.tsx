@@ -77,6 +77,13 @@ function card(documentId: number) {
   return screen.getByText(`Document ${documentId}`).closest('article') as HTMLElement;
 }
 
+function startBatch(action: RegExp) {
+  // Limit role queries to the queue controls, even with hundreds of review cards.
+  const controls = within(screen.getByRole('group', { name: 'Review Queue' }));
+  fireEvent.click(controls.getByRole('button', { name: /Select all/ }));
+  fireEvent.click(controls.getByRole('button', { name: action }));
+}
+
 describe('<Reviews> behaviour', () => {
   beforeEach(() => {
     cleanup();
@@ -89,9 +96,8 @@ describe('<Reviews> behaviour', () => {
     reviewsMock.mockResolvedValue(page(items));
     await renderReviews();
     await screen.findByText('Document 1000');
-    fireEvent.click(screen.getByRole('button', { name: /Select all/ }));
     const action = decision === 'approve' ? /Approve selected/ : /Reject selected/;
-    fireEvent.click(screen.getByRole('button', { name: action }));
+    startBatch(action);
     const dialog = await screen.findByRole('alertdialog');
     expect(dialog).toHaveTextContent('205');
     fireEvent.click(within(dialog).getByRole('button', { name: action }));
@@ -112,8 +118,7 @@ describe('<Reviews> behaviour', () => {
       .mockResolvedValueOnce({ ok: false, succeeded: [], failed: [{ id: items[100].id, error: 'missing' }] });
     const { setError } = await renderReviews();
     await screen.findByText('Document 2000');
-    fireEvent.click(screen.getByRole('button', { name: /Select all/ }));
-    fireEvent.click(screen.getByRole('button', { name: /Approve selected/ }));
+    startBatch(/Approve selected/);
     fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /Approve selected/ }));
 
     await waitFor(() => expect(api.batchReview).toHaveBeenCalledTimes(2));
@@ -129,8 +134,7 @@ describe('<Reviews> behaviour', () => {
       .mockRejectedValueOnce(new Error('network down'));
     const { setError } = await renderReviews();
     await screen.findByText('Document 3000');
-    fireEvent.click(screen.getByRole('button', { name: /Select all/ }));
-    fireEvent.click(screen.getByRole('button', { name: /Reject selected/ }));
+    startBatch(/Reject selected/);
     fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: /Reject selected/ }));
 
     await waitFor(() => expect(setError).toHaveBeenCalledWith('network down'));

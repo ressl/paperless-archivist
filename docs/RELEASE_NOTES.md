@@ -10,6 +10,20 @@
 
 _No changes yet._
 
+## v1.21.1 — Direct links and browser reloads
+
+- Opening a workspace page directly or reloading a tab now returns HTTP 200.
+  This includes inventory filters and links to individual documents or reviews.
+  Missing files and unknown paths still return HTTP 404.
+- Added a regression test for direct navigation, query strings, detail links
+  and HEAD requests through the application router.
+- The review queue now labels its bulk actions as a group. Batch tests can
+  locate those controls without searching every document card.
+
+Deploy the API and worker together. No database migration or settings change
+is required from v1.20.0 or v1.21.0. To roll back, redeploy both services at
+the previous version and reload open tabs.
+
 ## v1.21.0 — A clearer, responsive workspace
 
 - Reorganised navigation, dashboard metrics and service status. The new light

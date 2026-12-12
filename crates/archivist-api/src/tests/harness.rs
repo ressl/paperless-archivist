@@ -3,6 +3,56 @@
 use crate::test_support::*;
 use crate::*;
 
+#[tokio::test]
+async fn frontend_deep_links_serve_the_app_with_a_success_status() {
+    let mut state = api_text_test_state();
+    Arc::make_mut(&mut state.config).static_dir =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../frontend").to_owned();
+    let api = TestApi::new(state);
+    let index = api
+        .send(Method::GET, "/", &Principal::Anonymous, None)
+        .await;
+    assert_eq!(index.status, StatusCode::OK);
+    assert!(index.body.as_str().unwrap().contains("id=\"root\""));
+
+    for path in [
+        "/inventory?has_error=true",
+        "/inventory/42",
+        "/reviews",
+        "/reviews/item%201/",
+        "/statistics/",
+        "/chat",
+        "/settings",
+        "/prompts",
+        "/users",
+        "/audit",
+        "/debug",
+    ] {
+        let page = api
+            .send(Method::GET, path, &Principal::Anonymous, None)
+            .await;
+        assert_eq!(page.status, StatusCode::OK, "{path}");
+        assert_eq!(page.body, index.body, "{path}");
+        assert_eq!(page.headers[header::CONTENT_TYPE], "text/html", "{path}");
+    }
+    let head = api
+        .send(Method::HEAD, "/inventory", &Principal::Anonymous, None)
+        .await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert_eq!(head.body, "");
+    for path in [
+        "/unknown",
+        "/settings/extra",
+        "/reviews/a/b",
+        "/assets/missing.js",
+    ] {
+        let missing = api
+            .send(Method::GET, path, &Principal::Anonymous, None)
+            .await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
 fn policy_method(verb: route_policy::Verb) -> Method {
     match verb {
         route_policy::Verb::Get => Method::GET,

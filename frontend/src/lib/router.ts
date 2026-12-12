@@ -3,10 +3,10 @@ import { useEffect, useRef, useSyncExternalStore } from 'react';
 /**
  * Minimal History-API router (#424).
  *
- * The backend serves index.html for every unknown non-API path, so plain
- * pathnames work for reloads and deep links. The app only needs "which tab /
- * which detail item", so instead of a routing library this module maps
- * pathnames to tabs, keeps React in sync with `pushState` / `popstate`, and
+ * The API serves index.html with HTTP 200 for the paths below. Keep the
+ * tab and detail paths in sync with is_frontend_page in archivist-api.
+ * This module maps pathnames to tabs and optional detail items,
+ * keeps React in sync with `pushState` / `popstate`, and
  * offers a `beforeNavigate` registry so features (e.g. unsaved-changes guards)
  * can veto a navigation — including browser back/forward.
  */
