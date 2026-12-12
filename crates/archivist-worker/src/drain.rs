@@ -5,15 +5,14 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use archivist_apply::{
     ApplyExecution, ApplyRequest, ReviewApplyConflict, ReviewApplyPrecondition,
-    ReviewTagOperations, apply_document,
+    ReviewTagOperations, apply_document_with_objects,
 };
 use archivist_config::AppConfig;
 use archivist_core::{DocumentPatch, RuntimeSettings};
 use archivist_db::{
     DbPool, ReviewItemRecord, claim_pending_review_for_autopilot_drain, get_runtime_settings,
     get_workflow_safety_status, is_last_active_job, list_pending_review_items_for_autopilot_drain,
-    mark_review_apply_conflict, mark_review_auto_applied, revert_review_from_applying,
-    selector_document_budget,
+    mark_claim_conflict, mark_review_auto_applied, selector_document_budget,
 };
 use archivist_paperless::PaperlessClient;
 use serde_json::json;
@@ -102,14 +101,9 @@ async fn drain_pending_reviews_if_autopilot(
     let Some(budget) = autopilot_drain_budget(settings, &safety) else {
         return Ok(0);
     };
-    // Hard ceiling per tick. Bumped from 50 to 100 in v1.3.2, then to 500 in
-    // v1.5.4 after live debugging at 2515-pending backlog showed the 100 cap
-    // combined with the previous in-loop await (which blocked OCR processing
-    // for the duration of the drain) capped throughput at ~140 items/h. v1.5.4
-    // also moved the drain off the main tick loop into a spawned task, so a
-    // larger per-tick batch no longer starves OCR. Still safety-budget
-    // bounded — an operator hourly cap of e.g. 200/h still lands ~200/h
-    // regardless of this ceiling.
+    // The selector counts new documents. Draining existing reviews consumes
+    // no new run slots, so this is a per-tick ceiling only. Check the live
+    // controls and remaining selector capacity again before each claim.
     const PER_TICK_CEILING: i64 = 500;
     let limit = match budget {
         None => PER_TICK_CEILING,
@@ -133,15 +127,19 @@ async fn drain_pending_reviews_if_autopilot(
     // workflow tags we might need, and reuse them per item. New tags
     // created during the batch are appended to the local snapshot.
     let mut tag_cache = paperless.list_tags().await?;
-    let completion_full = ensure_tag_cached(
-        &paperless,
-        &mut tag_cache,
-        &settings.workflow.tags.completion_processed,
-    )
-    .await?;
+    let snapshot = serde_json::to_value(settings)?;
 
     let mut applied = 0usize;
     for review in pending {
+        // A drain can run for minutes. Do not claim another document after
+        // an operator has changed the archive, mode, dry-run or safety policy.
+        let live = get_runtime_settings(pool).await?;
+        if serde_json::to_value(&live)? != snapshot
+            || autopilot_drain_budget(&live, &get_workflow_safety_status(pool, &live).await?)
+                .is_none()
+        {
+            break;
+        }
         let review_id = review.id;
         let paperless_document_id = review.paperless_document_id;
         // Per-item timeout lives INSIDE apply_one_autopilot_drain_review,
@@ -152,15 +150,9 @@ async fn drain_pending_reviews_if_autopilot(
         // `approved` forever (never applied, never retried). With the timeout
         // around just the patch, a timeout becomes an `Err` and the existing
         // revert-to-pending path fires.
-        let result = apply_one_autopilot_drain_review(
-            pool,
-            &paperless,
-            settings,
-            review,
-            &mut tag_cache,
-            completion_full.clone(),
-        )
-        .await;
+        let result =
+            apply_one_autopilot_drain_review(pool, &paperless, settings, review, &mut tag_cache)
+                .await;
         match result {
             Ok(true) => {
                 applied += 1;
@@ -180,31 +172,12 @@ async fn drain_pending_reviews_if_autopilot(
                     %review_id,
                     paperless_document_id,
                     error = %error,
-                    "autopilot drain failed to apply review item; row returned to pending"
+                    "autopilot drain failed to apply review item"
                 );
             }
         }
     }
     Ok(applied)
-}
-
-/// Local cache helper for the drain: look up a workflow tag by name in the
-/// pre-fetched tag list, creating it on Paperless (and inserting into the
-/// cache) only if it really isn't there yet. Replaces the per-item
-/// `paperless.ensure_tag()` call that re-fetched the whole tag page.
-pub(crate) async fn ensure_tag_cached(
-    paperless: &PaperlessClient,
-    cache: &mut Vec<archivist_paperless::PaperlessTag>,
-    name: &str,
-) -> Result<archivist_paperless::PaperlessTag> {
-    if let Some(tag) = cache.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
-        return Ok(tag.clone());
-    }
-    let created = paperless.ensure_tag(name).await?;
-    if !cache.iter().any(|t| t.id == created.id) {
-        cache.push(created.clone());
-    }
-    Ok(created)
 }
 
 async fn apply_one_autopilot_drain_review(
@@ -213,7 +186,6 @@ async fn apply_one_autopilot_drain_review(
     settings: &RuntimeSettings,
     review: ReviewItemRecord,
     tag_cache: &mut Vec<archivist_paperless::PaperlessTag>,
-    completion_full: archivist_paperless::PaperlessTag,
 ) -> Result<bool> {
     let Some(claimed) = claim_pending_review_for_autopilot_drain(pool, review.id).await? else {
         // Raced — the row is no longer pending.
@@ -228,14 +200,7 @@ async fn apply_one_autopilot_drain_review(
     // to respond before we move on.
     let patch_result = timeout(
         Duration::from_secs(45),
-        apply_autopilot_drain_patch(
-            pool,
-            paperless,
-            settings,
-            &claimed,
-            tag_cache,
-            &completion_full,
-        ),
+        apply_autopilot_drain_patch(pool, paperless, settings, &claimed, tag_cache),
     )
     .await
     .unwrap_or_else(|_| Err(anyhow!("per-item drain patch timeout after 45s")));
@@ -243,13 +208,14 @@ async fn apply_one_autopilot_drain_review(
         Ok(execution) => execution,
         Err(error) => {
             if let Some(conflict) = error.downcast_ref::<ReviewApplyConflict>() {
-                mark_review_apply_conflict(
+                mark_claim_conflict(
                     pool,
                     claimed.id,
                     "pending",
                     conflict.fields(),
                     "worker",
                     Some("autopilot-drain".to_owned()),
+                    claimed.apply_claim_id,
                 )
                 .await?;
                 return Err(error);
@@ -257,28 +223,15 @@ async fn apply_one_autopilot_drain_review(
             // Revert only when no prepared/in-flight/confirmed intent exists.
             // An ambiguous timeout must remain fenced until recovery performs
             // GET reconciliation; reverting it would permit a duplicate PATCH.
-            match archivist_db::review_has_nonterminal_apply_intent(pool, claimed.id).await {
-                Ok(false) => {
-                    if let Err(revert_error) =
-                        revert_review_from_applying(pool, claimed.id, "pending").await
-                    {
-                        warn!(
-                            review_id = %claimed.id,
-                            error = %revert_error,
-                            "failed to revert review item after terminal drain failure"
-                        );
-                    }
-                }
-                Ok(true) => warn!(
-                    review_id = %claimed.id,
-                    "autopilot review remains fenced while its apply intent is recovered"
-                ),
-                Err(lookup_error) => warn!(
-                    review_id = %claimed.id,
-                    error = %lookup_error,
-                    "could not prove autopilot review safe to revert; leaving it fenced"
-                ),
-            }
+            archivist_db::release_review_claim(
+                pool,
+                claimed.id,
+                claimed.apply_claim_id,
+                "pending",
+                None,
+                None,
+            )
+            .await?;
             return Err(error);
         }
     };
@@ -293,7 +246,6 @@ async fn apply_autopilot_drain_patch(
     settings: &RuntimeSettings,
     review: &ReviewItemRecord,
     tag_cache: &mut Vec<archivist_paperless::PaperlessTag>,
-    completion_full: &archivist_paperless::PaperlessTag,
 ) -> Result<ApplyExecution> {
     archivist_apply::ensure_review_archive(&review.baseline, paperless)?;
     let patch_value = review
@@ -302,15 +254,7 @@ async fn apply_autopilot_drain_patch(
         .unwrap_or_else(|| review.suggested_patch.clone());
     let pending_new_objects =
         archivist_apply::PendingNewObjects::from_patch_value(&patch_value, &settings.workflow.tags);
-    let mut patch: DocumentPatch = serde_json::from_value(patch_value)?;
-    // #404: objects proposed by the model are created only now, at apply.
-    let new_tag_ids = archivist_apply::materialize_pending_new_objects(
-        paperless,
-        &pending_new_objects,
-        archivist_apply::NewObjectPolicy::from_settings(settings),
-        &mut patch,
-    )
-    .await?;
+    let patch: DocumentPatch = serde_json::from_value(patch_value)?;
     // run_id is None only for review items whose run was pruned by retention;
     // those never reach the drain (retention deletes terminal runs only, and
     // a pending review keeps its run in 'waiting_review').
@@ -319,45 +263,19 @@ async fn apply_autopilot_drain_patch(
     } else {
         false
     };
-    let mut additions = Vec::new();
-    let mut removals = Vec::new();
-    if let Some(completion_name) = settings
-        .workflow
-        .tags
-        .completion_tag_for_stage(review.stage)
-    {
-        let tag = ensure_tag_cached(paperless, tag_cache, completion_name).await?;
-        additions.push(tag.id);
-    }
-    if final_run_stage {
-        additions.push(completion_full.id);
-    }
-    additions.extend(new_tag_ids);
-    for trigger_name in settings
-        .workflow
-        .tags
-        .trigger_tags_requesting_stage(review.stage)
-    {
-        if let Some(tag) = tag_cache
-            .iter()
-            .find(|tag| tag.name.eq_ignore_ascii_case(trigger_name))
-        {
-            removals.push(tag.id);
-        }
-    }
-    if final_run_stage
-        && let Some(tag) = tag_cache.iter().find(|tag| {
-            tag.name
-                .eq_ignore_ascii_case(&settings.workflow.tags.trigger_process)
-        })
-    {
-        removals.push(tag.id);
-    }
-    additions.sort_unstable();
-    additions.dedup();
-    removals.sort_unstable();
-    removals.dedup();
-    let execution = apply_document(
+    let tag_operations = if archivist_db::review_has_siblings(pool, review).await? {
+        ReviewTagOperations::default()
+    } else {
+        archivist_apply::completion_tag_operations(
+            paperless,
+            tag_cache,
+            &settings.workflow.tags,
+            review.stage,
+            final_run_stage,
+        )
+        .await?
+    };
+    let execution = apply_document_with_objects(
         pool,
         paperless,
         ApplyRequest {
@@ -374,21 +292,23 @@ async fn apply_autopilot_drain_patch(
             metadata: json!({
                 "stage": review.stage,
                 "review_id": review.id,
-                "trigger": "autopilot_drain"
+                "trigger": "autopilot_drain",
+                "apply_claim_id": review.apply_claim_id
             }),
             review_revert_status: Some("pending".to_owned()),
             review_precondition: Some(ReviewApplyPrecondition {
                 baseline: review.baseline.clone(),
-                tag_operations: ReviewTagOperations {
-                    additions,
-                    removals,
-                },
+                tag_operations,
             }),
             // A review apply must have exactly one preconditioned PATCH body.
             // Retrying a reduced body after a 400 would create a second write
             // without another field-level concurrency decision.
             allow_custom_fields_fallback: false,
         },
+        Some((
+            &pending_new_objects,
+            archivist_apply::NewObjectPolicy::from_settings(settings),
+        )),
     )
     .await?;
     if execution.custom_fields_dropped() {

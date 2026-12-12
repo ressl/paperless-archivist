@@ -402,6 +402,15 @@ fn render_table(table: &Handle, output: &mut String) {
     let mut rows = Vec::new();
     collect_table_rows(table, &mut rows);
     push_line_break(output);
+    for caption in table
+        .children
+        .borrow()
+        .iter()
+        .filter(|child| element_name(child) == Some("caption"))
+    {
+        output.push_str(&render_table_cell(caption));
+        push_line_break(output);
+    }
 
     for row in rows {
         let cells = row
@@ -426,7 +435,7 @@ fn collect_table_rows(element: &Handle, rows: &mut Vec<Handle>) {
     for child in element.children.borrow().iter() {
         match element_name(child) {
             Some("tr") => rows.push(child.clone()),
-            Some("table") => {}
+            Some("table" | "caption") => {}
             _ => collect_table_rows(child, rows),
         }
     }

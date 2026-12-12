@@ -599,6 +599,13 @@ export interface paths {
                         "application/json": components["schemas"]["RuntimeSettings"];
                     };
                 };
+                /** @description Settings have changed since the supplied revision */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
             };
         };
         post?: never;
@@ -827,6 +834,8 @@ export interface paths {
                         name: string;
                         content: string;
                         output_schema?: unknown;
+                        /** @enum {string|null} */
+                        experiment_group?: "A" | "B" | null;
                         activate?: boolean;
                     };
                 };
@@ -839,6 +848,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                400: components["responses"]["BadRequest"];
             };
         };
         delete?: never;
@@ -2122,7 +2132,7 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        stages?: components["schemas"]["Stage"][];
+                        stages?: ("ocr" | "metadata")[];
                         mode?: components["schemas"]["ProcessingMode"];
                     };
                 };
@@ -2133,8 +2143,15 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": {
+                            /** Format: uuid */
+                            run_id: string;
+                            created: boolean;
+                        };
+                    };
                 };
+                400: components["responses"]["BadRequest"];
             };
         };
         delete?: never;
@@ -2421,7 +2438,7 @@ export interface paths {
             };
             requestBody: {
                 content: {
-                    "application/json": components["schemas"]["ReviewAutoFixRequest"];
+                    "application/json": components["schemas"]["ReviewAutoFixBulkRequest"];
                 };
             };
             responses: {
@@ -2437,6 +2454,13 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
+                /** @description Missing or stale preview token */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
                 413: components["responses"]["PayloadTooLarge"];
                 415: components["responses"]["UnsupportedMediaType"];
                 422: components["responses"]["UnprocessableEntity"];
@@ -4074,6 +4098,11 @@ export interface components {
             paperless_login_enabled?: boolean;
         };
         RuntimeSettings: {
+            /**
+             * Format: uuid
+             * @description Echo the current revision on PUT to reject stale settings.
+             */
+            revision?: string;
             paperless: components["schemas"]["PaperlessSettings"];
             ai: components["schemas"]["AiSettings"];
             security: components["schemas"]["SecuritySettings"];
@@ -4342,6 +4371,11 @@ export interface components {
         };
         /** @description Backward-compatible partial settings document accepted by Serde defaults. */
         RuntimeSettingsInput: {
+            /**
+             * Format: uuid
+             * @description Echo the current revision on PUT to reject stale settings.
+             */
+            revision?: string;
             paperless?: components["schemas"]["PaperlessSettingsInput"];
             ai?: components["schemas"]["AiSettingsInput"];
             security?: components["schemas"]["SecuritySettingsInput"];
@@ -4355,6 +4389,7 @@ export interface components {
         };
         UpdateSettingsRequest: {
             settings: components["schemas"]["RuntimeSettingsInput"];
+            paperless_token_for_active_archive?: boolean;
             paperless_token?: string | null;
             notification_webhook_url?: string | null;
             provider_secrets?: {
@@ -4467,6 +4502,8 @@ export interface components {
         };
         DashboardStageStatus: {
             stage: string;
+            /** Format: int64 */
+            p95_duration_ms?: number | null;
             /** Format: int64 */
             complete: number;
             /** Format: int64 */
@@ -4987,9 +5024,15 @@ export interface components {
             ai_artifacts_deleted: number;
             /** Format: int64 */
             ocr_page_cache_deleted: number;
+            /** Format: int64 */
+            provider_calls_deleted: number;
+            /** Format: int64 */
+            jobs_deleted: number;
+            /** Format: int64 */
+            dashboard_snapshots_deleted: number;
             /**
              * Format: int64
-             * @description Terminal pipeline runs pruned past runs_retention_days; their jobs and AI artifacts are deleted with them via CASCADE.
+             * @description Runs older than runs_retention_days that have reached a terminal state. The totals for jobs and AI artifacts include rows deleted with those runs.
              */
             pipeline_runs_deleted: number;
         };
@@ -5033,6 +5076,8 @@ export interface components {
             content: string;
             output_schema?: unknown;
             active: boolean;
+            /** @enum {string|null} */
+            experiment_group?: "A" | "B" | null;
             /** Format: date-time */
             created_at: string;
         };
@@ -5083,14 +5128,25 @@ export interface components {
             paperless_base: string;
         };
         QueueCountResponse: {
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Total unique documents including existing runs
+             */
             queued: number;
+            /** Format: int64 */
+            created: number;
+            /** Format: int64 */
+            reused: number;
         };
         RerunBatchRequest: {
             document_ids: number[];
-            stages: components["schemas"]["Stage"][];
+            stages: ("ocr" | "metadata")[];
         };
         RerunFailedBatchResponse: {
+            /** Format: int64 */
+            created: number;
+            /** Format: int64 */
+            reused: number;
             /** Format: int64 */
             queued: number;
             /** Format: int64 */
@@ -5103,6 +5159,12 @@ export interface components {
              */
             limit?: number | null;
         };
+        ReviewAutoFixBulkRequest: {
+            /** Format: int64 */
+            limit?: number | null;
+            /** @description Snapshot returned by auto-fix-preview */
+            preview_token: string;
+        };
         ReviewAutoFixPreviewSample: {
             /** Format: uuid */
             id: string;
@@ -5114,6 +5176,9 @@ export interface components {
             fields_dropped: string[];
         };
         ReviewAutoFixPreviewResponse: {
+            preview_token: string;
+            /** Format: int64 */
+            skipped: number;
             /** Format: int64 */
             total_pending: number;
             /** Format: int64 */

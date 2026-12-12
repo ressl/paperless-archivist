@@ -103,6 +103,13 @@ Settings updates require an interactive administrator cookie session and the
 matching `X-CSRF-Token` value. Bearer/API-token authentication is rejected
 regardless of token scope. A session-aware client must first read the current
 settings, preserve unrelated fields, and send the complete update document.
+Copy the `revision` from `GET /api/settings` into `settings.revision` on PUT.
+A stale revision returns `409`. Reload the settings and merge your changes
+before retrying. Older clients may omit the revision but cannot detect changes
+between loading and submitting the form. Set the top-level boolean
+`paperless_token_for_active_archive` to `true` to update the active profile's
+token when it has a separate connection. The default target is the global
+connection.
 
 Default provider records are created for:
 
@@ -143,13 +150,16 @@ The browser never contacts Ollama directly.
 | --- | --- | --- |
 | `GET` | `/api/prompts` | List prompt versions per stage. |
 | `GET` | `/api/prompts/usage` | Return read-only usage counts and last model/provider per prompt version. |
+| `GET` | `/api/prompts/experiments` | List metadata experiment results by group. |
 | `POST` | `/api/prompts` | Create a new immutable prompt version. |
 | `POST` | `/api/prompts/test` | Test a prompt against sample text or a Paperless document without applying changes. |
-| `POST` | `/api/prompts/{id}/activate` | Activate a prompt version for its stage. |
+| `POST` | `/api/prompts/{id}/activate` | Activate a prompt version for its stage and group. |
 
-Prompt stages are `ocr`, `ocr_fix`, `title`, `document_type`, `correspondent`,
-`document_date`, `tags`, and `fields`. Creating or activating prompts writes
-audit events.
+The pipeline uses prompts for `ocr` and `metadata`. When creating a metadata
+version, pass `experiment_group` as `"A"` or `"B"` to keep it in that group.
+An omitted or null group selects the default. Activating a version replaces
+the active version for the same stage and group across all prompt names.
+Creation and activation both write audit events.
 
 `POST /api/prompts/test` calls the configured text provider, parses the output
 for the selected stage, runs Rust-side validation, returns raw and parsed
@@ -188,8 +198,16 @@ with the existing inventory/review permissions.
 | `DELETE` | `/api/inventory/views/{id}` | Delete one of the caller's views. Session only; another user's view answers `404`. |
 | `POST` | `/api/documents/{paperless_document_id}/trigger` | Queue selected stages for one Paperless document. |
 | `POST` | `/api/batches/ocr` | Queue OCR for documents missing OCR. |
-| `POST` | `/api/batches/tags` | Queue tagging for documents missing tagging. |
 | `POST` | `/api/batches/full` | Queue the configured full pipeline for open documents. |
+| `POST` | `/api/batches/rerun` | Send `{document_ids, stages}` with 1–500 positive document IDs. |
+| `POST` | `/api/batches/rerun-failed` | Request both stages for failed documents. |
+
+The document trigger accepts optional `stages` and `mode`, defaulting to the
+current workflow settings. It returns `{run_id, created}`. Stage lists are
+deduplicated and run in dependency order (`ocr` before `metadata`). Supplying
+an empty list or the internal `apply` stage returns `400`. Both rerun endpoints
+report `created`, `reused` and their sum `queued`. Reusing an active run leaves
+its original stages unchanged.
 
 `correspondent` and `document_type` take comma-separated Paperless ids and/or
 `none` (object not set), e.g. `correspondent=12,none`; anything else (or more
@@ -214,13 +232,15 @@ user session for mutable actions. Request body:
 { "older_than_seconds": 600 }
 ```
 
-The value is clamped to 60 seconds through 24 hours.
+The value is clamped to 60 seconds through 24 hours. Manual recovery
+requeues expired leases with attempts remaining. An exhausted job with
+a confirmed or reconciled Paperless write can finish without another attempt.
 
-Single-document trigger body:
+A single-document trigger can request both stages.
 
 ```json
 {
-  "stages": ["ocr", "tags"],
+  "stages": ["ocr", "metadata"],
   "mode": "manual_review"
 }
 ```
@@ -410,7 +430,10 @@ data: {"session_id":"...","user_message_id":"...","assistant_message_id":"...","
 A failure after the stream started ends it with `event: error` and
 `data: {"error":"..."}`. The provider is called only by the API; the answer is
 generated in a background task and stored even when the client disconnects.
-The buffered endpoint stays available.
+The buffered endpoint stays available. Both endpoints commit the question,
+answer, cited sources and audit event together. A stream ending without a
+provider completion marker produces an error and leaves no partial exchange
+in the session.
 
 Chat requires an authenticated browser session with a role that has chat
 permission. Chat session creation, renames, deletions and messages write audit
@@ -427,10 +450,22 @@ events (`chat.session_created`, `chat.session_renamed`, `chat.session_deleted`,
 | `POST` | `/api/reviews/{id}/edit` | Apply a reviewer-edited `patch`; optional `resolution_token` acknowledges a conflict snapshot. |
 | `GET` | `/api/reviews/{id}/conflict-context` | Read current conflicting values and a ten-minute `resolution_token` bound to this review, conflict and user. Session only, `reviews:write`. |
 | `POST` | `/api/reviews/batch` | Approve/apply or reject up to 100 review items. |
+| `POST` | `/api/reviews/auto-fix-preview` | Preview cleanup, returning counts, a sample and a `preview_token`. |
+| `POST` | `/api/reviews/auto-fix` | Confirm the previewed batch with its `preview_token`. |
+| `POST` | `/api/reviews/{id}/auto-fix` | Clean up one eligible pending review. |
 | `GET` | `/api/reviews/{id}/thumbnail` | Proxied Paperless thumbnail of the review's document (WebP/PNG/JPEG, max 4 MiB). `reviews:read`. |
 | `GET` | `/api/reviews/{id}/preview` | Proxied Paperless preview (archive PDF or image, max 32 MiB), `Cache-Control: private, no-store`. `reviews:read`. |
 | `GET` | `/api/reviews/retry-options` | Enabled text providers with their metadata default model, the current metadata provider, and metadata prompt versions (without content). `reviews:write`. |
 | `POST` | `/api/reviews/{id}/retry` | Reject a pending metadata review and its pending siblings, then queue a manual-review metadata run using the given `provider_name`, `model` and `prompt_id` once. Session only. |
+
+For bulk cleanup, send `{limit}` to the preview endpoint (default 500, range
+1–2000), then `{limit, preview_token}` to the confirmation endpoint. The token
+covers the complete pending selection, including rows outside the 20-item
+sample. A missing or stale token returns `409` before any decisions. Preview
+again and inspect the new counts. Check the response's `errors` for individual
+failures during execution. Cleanup skips edited or conflicted items, unresolved
+references, proposals to create catalog objects and model disagreements.
+Single-item cleanup returns `409` for such items.
 
 The preview proxy is keyed by review id, so only documents in the review queue
 can be fetched with Archivist's Paperless token. The browser never contacts
@@ -483,7 +518,7 @@ Batch review returns per-item failures for partial failures and writes a
 | `GET` | `/api/audit/{id}` | One event with `before`/`after` snapshots (credential keys redacted) for the diff view. |
 | `GET` | `/api/audit/export.csv` | Export recent audit events as CSV. |
 | `GET` | `/api/audit/integrity` | Verify the audit hash chain. |
-| `POST` | `/api/audit/retention/apply` | Apply configured audit and AI-artifact retention. |
+| `POST` | `/api/audit/retention/apply` | Prune audit events, dashboard snapshots, OCR cache, AI artifacts, provider calls, terminal runs and their jobs. Return deleted counts by category. |
 | `GET` | `/api/users` | List local users. |
 | `POST` | `/api/users` | Create a user. Username and non-empty email share a trimmed, case-insensitive identity namespace; conflicts return `409`. |
 | `POST` | `/api/users/{id}/enable` | Enable a user. |

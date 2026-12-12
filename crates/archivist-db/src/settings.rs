@@ -21,6 +21,7 @@ pub struct PromptRecord {
     pub content: String,
     pub output_schema: Option<Value>,
     pub active: bool,
+    pub experiment_group: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -50,16 +51,40 @@ pub struct PromptExperimentRecord {
 }
 
 pub async fn get_runtime_settings(pool: &DbPool) -> Result<RuntimeSettings> {
+    get_runtime_settings_from(pool).await
+}
+
+/// Reuse a session that already holds a document lock, even with a one-slot pool.
+pub async fn get_runtime_settings_from<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+) -> Result<RuntimeSettings> {
     let row = sqlx::query("select value from settings where key = 'runtime'")
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
-    let Some(row) = row else {
-        return Ok(RuntimeSettings::default().normalized());
+    decode_runtime_settings(row)
+}
+
+fn decode_runtime_settings(row: Option<PgRow>) -> Result<RuntimeSettings> {
+    let mut settings = match row {
+        Some(row) => serde_json::from_value::<RuntimeSettings>(row.try_get::<Value, _>("value")?)
+            .context("decode runtime settings")?,
+        None => RuntimeSettings::default(),
     };
-    let value: Value = row.try_get("value")?;
-    serde_json::from_value::<RuntimeSettings>(value)
-        .map(RuntimeSettings::normalized)
-        .context("decode runtime settings")
+    settings.revision.get_or_insert(Uuid::nil());
+    Ok(settings.normalized())
+}
+
+/// Serialize read/modify/write operations, including the initial insert.
+pub async fn lock_runtime_settings_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<RuntimeSettings> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('settings:runtime', 0))")
+        .execute(&mut **tx)
+        .await?;
+    let row = sqlx::query("select value from settings where key = 'runtime' for update")
+        .fetch_optional(&mut **tx)
+        .await?;
+    decode_runtime_settings(row)
 }
 
 pub async fn update_runtime_settings(
@@ -67,12 +92,24 @@ pub async fn update_runtime_settings(
     settings: &RuntimeSettings,
     actor_id: Uuid,
 ) -> Result<()> {
-    let after = serde_json::to_value(settings)?;
     let mut tx = pool.begin().await?;
-    let before = sqlx::query("select value from settings where key = 'runtime'")
-        .fetch_optional(&mut *tx)
-        .await?
-        .and_then(|row| row.try_get::<Value, _>("value").ok());
+    let before = lock_runtime_settings_tx(&mut tx).await?;
+    let mut next = settings.clone();
+    update_runtime_settings_tx(&mut tx, &before, &mut next, actor_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// The caller holds the lock obtained by lock_runtime_settings_tx.
+pub async fn update_runtime_settings_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    before: &RuntimeSettings,
+    settings: &mut RuntimeSettings,
+    actor_id: Uuid,
+) -> Result<()> {
+    settings.revision = Some(Uuid::now_v7());
+    let after = serde_json::to_value(&*settings)?;
+    let before = Some(serde_json::to_value(before)?);
     sqlx::query(
         r#"
         insert into settings (key, value, updated_by, updated_at)
@@ -85,11 +122,11 @@ pub async fn update_runtime_settings(
     )
     .bind(&after)
     .bind(actor_id)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     append_audit_tx(
-        &mut tx,
+        tx,
         AuditEventInput {
             event_type: "settings.updated".to_owned(),
             actor_type: "user".to_owned(),
@@ -107,14 +144,13 @@ pub async fn update_runtime_settings(
         },
     )
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 pub async fn list_prompts(pool: &DbPool) -> Result<Vec<PromptRecord>> {
     let rows = sqlx::query(
         r#"
-        select id, stage, name, version, content, output_schema, active, created_at
+        select id, stage, name, version, content, output_schema, active, created_at, experiment_group
           from prompts
          order by stage, name, version desc
         "#,
@@ -128,7 +164,7 @@ pub async fn list_prompts(pool: &DbPool) -> Result<Vec<PromptRecord>> {
 pub async fn get_active_prompt(pool: &DbPool, stage: Stage) -> Result<Option<PromptRecord>> {
     let row = sqlx::query(
         r#"
-        select id, stage, name, version, content, output_schema, active, created_at
+        select id, stage, name, version, content, output_schema, active, created_at, experiment_group
           from prompts
          where stage = $1 and active = true and experiment_group is null
          order by created_at desc
@@ -143,7 +179,7 @@ pub async fn get_active_prompt(pool: &DbPool, stage: Stage) -> Result<Option<Pro
 
 /// A/B-experiment-aware variant of [`get_active_prompt`].
 ///
-/// When two active prompts exist for the same (stage, name) — one with
+/// When two active prompts exist for the same stage — one with
 /// `experiment_group='A'`, one with `experiment_group='B'` — picks the
 /// variant deterministically from `run_id`. Falls back to the
 /// experiment-group-less default (i.e. `get_active_prompt`'s row)
@@ -178,7 +214,7 @@ pub async fn get_active_prompt_with_experiment(
     let mut group_a: Option<PgRow> = None;
     let mut group_b: Option<PgRow> = None;
     for row in rows {
-        let group: Option<String> = row.try_get("experiment_group").ok();
+        let group: Option<String> = row.try_get("experiment_group")?;
         match group.as_deref() {
             None if default_row.is_none() => default_row = Some(row),
             Some("A") => group_a = Some(row),
@@ -284,9 +320,9 @@ pub async fn list_prompt_experiments(pool: &DbPool) -> Result<Vec<PromptExperime
         counts as (
             select ag.grp,
                    count(ri.id) as total,
-                   count(ri.id) filter (where ri.status = 'approved') as approved,
-                   count(ri.id) filter (where ri.status = 'rejected') as rejected,
-                   count(ri.id) filter (where ri.status = 'edited') as edited,
+                   count(ri.id) filter (where ri.initial_decision = 'approved') as approved,
+                   count(ri.id) filter (where coalesce(ri.initial_decision, ri.status) = 'rejected') as rejected,
+                   count(ri.id) filter (where ri.initial_decision = 'edited') as edited,
                    count(ri.id) filter (where ri.status = 'applied') as applied
               from art_groups ag
               left join review_items ri
@@ -328,6 +364,17 @@ pub async fn list_prompt_experiments(pool: &DbPool) -> Result<Vec<PromptExperime
         .collect()
 }
 
+async fn lock_prompt_stage(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    stage: &str,
+) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('prompt-stage:' || $1::text, 0))")
+        .bind(stage)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 pub async fn create_prompt(
     pool: &DbPool,
     stage: Stage,
@@ -336,7 +383,20 @@ pub async fn create_prompt(
     output_schema: Option<Value>,
     actor_id: Uuid,
 ) -> Result<Uuid> {
+    create_prompt_in_group(pool, stage, name, content, output_schema, None, actor_id).await
+}
+
+pub async fn create_prompt_in_group(
+    pool: &DbPool,
+    stage: Stage,
+    name: &str,
+    content: &str,
+    output_schema: Option<Value>,
+    experiment_group: Option<&str>,
+    actor_id: Uuid,
+) -> Result<Uuid> {
     let mut tx = pool.begin().await?;
+    lock_prompt_stage(&mut tx, &stage.to_string()).await?;
     let version: i32 = sqlx::query(
         "select coalesce(max(version), 0) + 1 as version from prompts where stage = $1 and name = $2",
     )
@@ -347,8 +407,8 @@ pub async fn create_prompt(
     .try_get("version")?;
     let id: Uuid = sqlx::query(
         r#"
-        insert into prompts (stage, name, version, content, output_schema, active, created_by)
-        values ($1, $2, $3, $4, $5, false, $6)
+        insert into prompts (stage, name, version, content, output_schema, active, created_by, experiment_group)
+        values ($1, $2, $3, $4, $5, false, $6, $7)
         returning id
         "#,
     )
@@ -358,6 +418,7 @@ pub async fn create_prompt(
     .bind(content)
     .bind(&output_schema)
     .bind(actor_id)
+    .bind(experiment_group)
     .fetch_one(&mut *tx)
     .await?
     .try_get("id")?;
@@ -372,7 +433,7 @@ pub async fn create_prompt(
             paperless_document_id: None,
             before: None,
             after: Some(
-                json!({ "prompt_id": id, "stage": stage, "name": name, "version": version }),
+                json!({ "prompt_id": id, "stage": stage, "name": name, "version": version, "experiment_group": experiment_group }),
             ),
             metadata: None,
             outcome: "success".to_owned(),
@@ -388,18 +449,21 @@ pub async fn create_prompt(
 
 pub async fn activate_prompt(pool: &DbPool, prompt_id: Uuid, actor_id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let row = sqlx::query("select stage, name, version from prompts where id = $1")
-        .bind(prompt_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(NotFoundError::Prompt)?;
+    let row =
+        sqlx::query("select stage, name, version, experiment_group from prompts where id = $1")
+            .bind(prompt_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(NotFoundError::Prompt)?;
     let stage: String = row.try_get("stage")?;
     let name: String = row.try_get("name")?;
     let version: i32 = row.try_get("version")?;
 
-    sqlx::query("update prompts set active = false where stage = $1 and name = $2")
+    let group: Option<String> = row.try_get("experiment_group")?;
+    lock_prompt_stage(&mut tx, &stage).await?;
+    sqlx::query("update prompts set active = false where active and stage = $1 and experiment_group is not distinct from $2")
         .bind(&stage)
-        .bind(&name)
+        .bind(&group)
         .execute(&mut *tx)
         .await?;
     sqlx::query("update prompts set active = true where id = $1")
@@ -417,7 +481,7 @@ pub async fn activate_prompt(pool: &DbPool, prompt_id: Uuid, actor_id: Uuid) -> 
             paperless_document_id: None,
             before: None,
             after: Some(
-                json!({ "prompt_id": prompt_id, "stage": stage, "name": name, "version": version }),
+                json!({ "prompt_id": prompt_id, "stage": stage, "name": name, "version": version, "experiment_group": group }),
             ),
             metadata: None,
             outcome: "success".to_owned(),
@@ -441,6 +505,7 @@ fn prompt_from_row(row: PgRow) -> Result<PromptRecord> {
         content: row.try_get("content")?,
         output_schema: row.try_get("output_schema")?,
         active: row.try_get("active")?,
+        experiment_group: row.try_get("experiment_group")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -478,9 +543,21 @@ pub async fn upsert_encrypted_secret(
     secret: &SecretString,
     actor_id: Uuid,
 ) -> Result<Uuid> {
+    let mut tx = pool.begin().await?;
+    let id = upsert_encrypted_secret_tx(&mut tx, secret_key, name, secret, actor_id).await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn upsert_encrypted_secret_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    secret_key: &SecretString,
+    name: &str,
+    secret: &SecretString,
+    actor_id: Uuid,
+) -> Result<Uuid> {
     let encrypted = encrypt_secret(secret_key, secret.expose_secret())?;
     let reference = json!({ "ciphertext": encrypted });
-    let mut tx = pool.begin().await?;
     let id: Uuid = sqlx::query(
         r#"
         insert into secret_references (name, kind, reference, created_by, updated_by)
@@ -496,12 +573,12 @@ pub async fn upsert_encrypted_secret(
     .bind(name)
     .bind(reference)
     .bind(actor_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?
     .try_get("id")?;
 
     append_audit_tx(
-        &mut tx,
+        tx,
         AuditEventInput {
             event_type: "secret.changed".to_owned(),
             actor_type: "user".to_owned(),
@@ -521,7 +598,6 @@ pub async fn upsert_encrypted_secret(
         },
     )
     .await?;
-    tx.commit().await?;
     Ok(id)
 }
 
@@ -607,7 +683,7 @@ pub(crate) fn decrypt_secret(secret_key: &SecretString, ciphertext: &str) -> Res
 pub async fn get_prompt_by_id(pool: &DbPool, prompt_id: Uuid) -> Result<Option<PromptRecord>> {
     let row = sqlx::query(
         r#"
-        select id, stage, name, version, content, output_schema, active, created_at
+        select id, stage, name, version, content, output_schema, active, created_at, experiment_group
           from prompts
          where id = $1
         "#,

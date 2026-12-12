@@ -31,6 +31,7 @@ import {
 
 /** The chat accepts at most this many document ids as a filter (#449). */
 const MAX_CHAT_DOCUMENTS = 50;
+const MAX_RERUN_DOCUMENTS = 500;
 
 export function Inventory({
   setError,
@@ -53,9 +54,8 @@ export function Inventory({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const [diagnoseDocumentId, setDiagnoseDocumentId] = useState<number | null>(null);
-  // Mirrors diagnoseDocumentId so the async trace fetch can detect that the
-  // user opened a different document while it was in flight. (#272)
-  const diagnoseDocumentIdRef = useRef<number | null>(null);
+  // Reopening the same document also invalidates the previous request.
+  const diagnoseRequest = useRef(0);
   const [diagnoseTrace, setDiagnoseTrace] = useState<MetadataTrace | null>(null);
   const [diagnoseBusy, setDiagnoseBusy] = useState(false);
   const [diagnoseMissing, setDiagnoseMissing] = useState(false);
@@ -218,8 +218,10 @@ export function Inventory({
       setPendingRows(new Set(rowActionsInFlight.current));
       setNotice(null);
       try {
-        await api.triggerDocument(documentId, stages, 'manual_review');
-        setNotice(t('inventory.trigger_queued', { id: documentId }));
+        const context = requestIdRef.current;
+        const result = await api.triggerDocument(documentId, stages);
+        if (context !== requestIdRef.current) return;
+        setNotice(t(result.created ? 'inventory.trigger_queued' : 'inventory.trigger_reused', { id: documentId }));
         await refreshRow(documentId);
       } catch (err) {
         setError(localizedErrorMessage(err, t));
@@ -268,26 +270,35 @@ export function Inventory({
 
   // Refresh the rows that are already loaded in place (same range), without
   // emptying the list first, so pages and scroll position survive (#426).
-  const refreshLoaded = useCallback(() => {
+  const refreshLoaded = useCallback(async (context: number) => {
+    if (requestIdRef.current !== context) return;
     const requestId = ++requestIdRef.current;
-    return api
-      .inventory({ ...filtersToParams(filters), offset: 0, limit: Math.max(items.length, PAGE_SIZE) })
-      .then((data) => {
+    const rows: InventoryItem[] = [];
+    const target = Math.max(items.length, PAGE_SIZE);
+    let count = target;
+    try {
+      while (rows.length < Math.min(count, target)) {
+        const data = await api.inventory({
+          ...filtersToParams(filters), offset: rows.length, limit: Math.min(PAGE_SIZE, target - rows.length)
+        });
         if (requestId !== requestIdRef.current) return;
-        setItems(data.items);
-        setTotal(data.total);
-      })
-      .catch((err) => {
-        if (requestId !== requestIdRef.current) return;
-        setError(localizedErrorMessage(err, t));
-      });
+        count = data.total;
+        if (data.items.length === 0) break;
+        rows.push(...data.items);
+      }
+      setItems(rows);
+      setTotal(count);
+    } catch (err) {
+      if (requestId === requestIdRef.current) setError(localizedErrorMessage(err, t));
+    }
   }, [filters, items.length, setError, t]);
 
   const rerunSelected = useCallback(async () => {
     // Only IDs in the rendered result may reach the bulk endpoint, even if a
     // future state-management regression leaves a hidden ID in `selected`.
     const ids = Array.from(visibleSelected);
-    if (ids.length === 0) return;
+    if (ids.length === 0 || ids.length > MAX_RERUN_DOCUMENTS) return;
+    const context = requestIdRef.current;
     // #417: bulk re-run queues AI work for every selected document.
     const confirmed = await confirm({
       title: t('inventory.rerun_confirm.title', { count: ids.length }),
@@ -295,19 +306,20 @@ export function Inventory({
       confirmLabel: t('inventory.rerun_selected'),
       tone: 'default'
     });
-    if (!confirmed) return;
+    if (!confirmed || requestIdRef.current !== context) return;
     setNotice(null);
     await run(setBusy, setError, async () => {
       const result = await api.bulkRerun(ids, RERUN_STAGES);
+      if (requestIdRef.current !== context) return;
       setSelected(new Set());
-      setNotice(t('inventory.rerun_done', { count: result.queued }));
-      await refreshLoaded();
+      setNotice(t('inventory.rerun_done', { count: result.created, reused: result.reused }));
+      await refreshLoaded(context);
     }, t);
   }, [visibleSelected, confirm, refreshLoaded, setError, t]);
 
   const openDiagnose = useCallback(
     async (documentId: number) => {
-      diagnoseDocumentIdRef.current = documentId;
+      const request = ++diagnoseRequest.current;
       setDiagnoseDocumentId(documentId);
       setDiagnoseTrace(null);
       setDiagnoseMissing(false);
@@ -316,10 +328,10 @@ export function Inventory({
         const trace = await api.inventoryMetadataTrace(documentId);
         // Opening diagnose for B while A's slower trace is still in flight must
         // not render A's trace under B's header. (#272)
-        if (diagnoseDocumentIdRef.current !== documentId) return;
+        if (diagnoseRequest.current !== request) return;
         setDiagnoseTrace(trace);
       } catch (err) {
-        if (diagnoseDocumentIdRef.current !== documentId) return;
+        if (diagnoseRequest.current !== request) return;
         // The trace endpoint answers 404 when the document has no metadata run yet. (#432)
         if (isApiError(err) && err.status === 404) {
           setDiagnoseMissing(true);
@@ -328,7 +340,7 @@ export function Inventory({
           setDiagnoseDocumentId(null);
         }
       } finally {
-        if (diagnoseDocumentIdRef.current === documentId) {
+        if (diagnoseRequest.current === request) {
           setDiagnoseBusy(false);
         }
       }
@@ -337,7 +349,7 @@ export function Inventory({
   );
 
   const closeDiagnose = useCallback(() => {
-    diagnoseDocumentIdRef.current = null;
+    ++diagnoseRequest.current;
     setDiagnoseDocumentId(null);
     setDiagnoseTrace(null);
     setDiagnoseMissing(false);
@@ -378,7 +390,7 @@ export function Inventory({
       <div className="toolbar inventory-selection-bar">
         <button
           className="primary-button"
-          disabled={busy || visibleSelected.size === 0}
+          disabled={busy || visibleSelected.size === 0 || visibleSelected.size > MAX_RERUN_DOCUMENTS}
           onClick={() => void rerunSelected()}
         >
           <RotateCcw size={16} /> {t('inventory.rerun_selected')}
@@ -394,6 +406,9 @@ export function Inventory({
           </button>
         )}
         <small className="field-hint">{t('inventory.selected_count', { count: visibleSelected.size })}</small>
+        {visibleSelected.size > MAX_RERUN_DOCUMENTS && (
+          <small role="status">{t('inventory.rerun_limit', { max: MAX_RERUN_DOCUMENTS })}</small>
+        )}
         {visibleSelected.size > 0 && (
           <button className="chip-button" onClick={() => setSelected(new Set())}>
             <X size={14} /> {t('inventory.clear_selection')}

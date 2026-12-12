@@ -37,7 +37,7 @@ change, update this doc first and link the commit from the PR.
     "created_at": "2026-05-17T13:42:11Z",
     "model": "qwen3-paperless:8b",       // null when no ai_artifact yet
     "provider": "ollama",                // null when no ai_artifact yet
-    "applied_at": "2026-05-17T13:42:14Z",// timestamp of the document.patch_applied audit row; null if not applied
+    "applied_at": "2026-05-17T13:42:14Z",// timestamp of the last confirmed metadata change; null if not applied
     "llm_suggestion": {                  // raw `normalized_output` from ai_artifacts; null if no artifact
       "title":         { "title": "Invoice 2026-04 Acme",      "confidence": 0.92 },
       "correspondent": { "name":  "Acme Corp",                 "confidence": 0.85, "evidence": "letterhead" },
@@ -112,8 +112,8 @@ change, update this doc first and link the commit from the PR.
 | `latest_run.*` (header fields)   | most-recent `pipeline_runs` row joined to its `jobs` row where `stage='metadata'` |
 | `latest_run.model/provider`      | `ai_artifacts` row matching `run_id` and `stage='metadata'`               |
 | `latest_run.llm_suggestion`      | `ai_artifacts.normalized_output` (same row)                                |
-| `latest_run.applied_at`          | `audit_events.created_at` where `event_type='document.patch_applied'` and `run_id` matches |
-| `per_field_outcomes[…].warnings` | `review_items.validation_warnings` filtered by `run_id` and standard_metadata.field |
+| `latest_run.applied_at`          | `audit_events.created_at` of the most recent successful metadata PATCH on this run |
+| `per_field_outcomes[…].warnings` | `review_items.validation_warnings` filtered by run and field (including composite patches) |
 | `per_field_outcomes[…].outcome`  | composition logic below                                                    |
 
 ### Outcome composition rules (backend)
@@ -121,12 +121,13 @@ change, update this doc first and link the commit from the PR.
 For each of the 6 fields, in order:
 
 1. If a `review_item` exists for this `run_id` with
-   `standard_metadata.field == <field>`:
-   - status `pending` → `review`
-   - status `approved` → `applied` (with the approved value)
+   `standard_metadata.field == <field>` or the matching key in a composite patch:
+   - status `pending`, `approved`, `edited` or `applying` → `review`
+   - status `applied` → `applied` (with the edited value when present)
    - status `rejected` → `rejected`
-2. Else if an `audit_events.document.patch_applied` row exists for this
-   `run_id` and its `after` payload contains the field → `applied`.
+2. A successful metadata write (`document.patch_confirmed`,
+   `document.patch_reconciled` or legacy `document.patch_applied`) with the
+   field in its `after` payload yields `applied`.
 3. Else if `current_state.<field>` is set AND the metadata setting
    `overwrite_existing_<field>` is `false` → `skipped`,
    reason=`overwrite_disabled`.

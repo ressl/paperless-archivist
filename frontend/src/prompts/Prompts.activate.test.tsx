@@ -44,6 +44,7 @@ vi.mock('../api/client', async () => {
       prompts: vi.fn(async () => ({ items: prompts.map((prompt) => ({ ...prompt })) })),
       promptUsage: vi.fn(async () => ({ items: [] })),
       promptExperiments: vi.fn(async () => ({ items: [] })),
+      createPrompt: vi.fn(),
       activatePrompt: vi.fn(async (id: string) => {
         prompts = prompts.map((prompt) => ({ ...prompt, active: prompt.id === id }));
         return {};
@@ -99,6 +100,41 @@ describe('<Prompts> activate keeps unsaved edits', () => {
     expect(versionSelect.value).toBe('p1');
     expect(contentField.value).toBe('edited draft content');
     expect(screen.getByText('unsaved edits')).toBeInTheDocument();
+  });
+
+  it('saves a metadata variant in its own experiment group and locks the draft while saving', async () => {
+    const { api } = await import('../api/client');
+    const { Prompts } = await import('./Prompts');
+    prompts.push({ ...prompts[1], id: 'meta-a', stage: 'metadata', experiment_group: 'A', content: 'Metadata A' });
+    let finish!: (result: { id: string }) => void;
+    vi.mocked(api.createPrompt).mockImplementationOnce(() => new Promise<{ id: string }>((resolve) => {
+      finish = resolve;
+    }));
+    render(
+      <I18nProvider>
+        <Prompts setError={() => undefined} />
+      </I18nProvider>
+    );
+    await screen.findByDisplayValue('original v2 content');
+    const stages = screen.getByRole('complementary', { name: 'Prompt stages' });
+    fireEvent.click(within(stages).getByRole('button', { name: /^Metadata/ }));
+    const editor = await screen.findByDisplayValue('Metadata A');
+    const versions = screen.getByRole('combobox', { name: 'Version' });
+    expect(within(versions).getByRole('option', { name: 'default v2 [A] (active)' })).toBeInTheDocument();
+    fireEvent.change(editor, { target: { value: 'Edited A' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save New Version' }));
+    expect(api.createPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'metadata', experiment_group: 'A', content: 'Edited A', activate: true
+    }));
+    expect(editor).toBeDisabled();
+    expect(versions).toBeDisabled();
+    prompts[2] = { ...prompts[2], active: false };
+    prompts.push({ ...prompts[2], id: 'new-a', version: 3, active: true, content: 'Edited A' });
+    finish({ id: 'new-a' });
+    await waitFor(() => expect(screen.getByRole('combobox', { name: 'Version' })).toHaveValue('new-a'));
+    expect(screen.getByRole('textbox', { name: 'Prompt content' })).toBeEnabled();
+    expect(screen.getByRole('textbox', { name: 'Prompt content' })).toHaveValue('Edited A');
+    expect(within(stages).getByRole('button', { name: /^Metadata/ })).toHaveTextContent('default v3 [A]');
   });
 
   it('does not activate when the confirmation is cancelled (#417)', async () => {

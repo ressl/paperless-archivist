@@ -142,6 +142,19 @@ pub struct VisionCrashRequeueSummary {
     pub jobs_requeued: i64,
 }
 
+// Both candidate scans and the recheck under the document lock must
+// leave a newer successful run authoritative, even if it is now terminal.
+macro_rules! no_later_success {
+    () => {
+        r#"not exists (
+               select 1 from pipeline_runs newer
+                where newer.paperless_document_id = pr.paperless_document_id
+                  and newer.status = 'succeeded'
+                  and (newer.created_at, newer.id) > (pr.created_at, pr.id)
+           )"#
+    };
+}
+
 /// One-shot, idempotent helper run on worker startup that lifts `failed` OCR-stage jobs
 /// whose error message matches the vision-runtime-crash signature back into the queue so
 /// they get one more attempt under the new fallback machinery. We bump `max_attempts` by
@@ -167,6 +180,9 @@ pub async fn requeue_vision_crashed_jobs(pool: &DbPool) -> Result<VisionCrashReq
          where j.status = 'failed'
            and j.stage = 'ocr'
            and pr.status = 'failed'
+           and "#,
+        no_later_success!(),
+        r#"
            and (
                 j.error_message ilike $1
              or j.error_message ilike $2
@@ -205,6 +221,9 @@ pub async fn requeue_vision_crashed_jobs(pool: &DbPool) -> Result<VisionCrashReq
            where j.status = 'failed'
              and j.stage = 'ocr'
              and pr.status = 'failed'
+             and "#,
+        no_later_success!(),
+        r#"
              and j.paperless_document_id = any($4)
              and (
                   j.error_message ilike $1
@@ -392,6 +411,9 @@ pub async fn backfill_metadata_stage_for_ocr_only_runs(
           from pipeline_runs pr
          where pr.stages @> '["ocr"]'::jsonb
            and not (pr.stages @> '["metadata"]'::jsonb)
+           and (pr.status <> 'succeeded' or "#,
+        no_later_success!(),
+        r#")
            and pr.status in ("#,
         sql_active_run_statuses!(),
         r#", 'succeeded')
@@ -440,6 +462,9 @@ pub async fn backfill_metadata_stage_for_ocr_only_runs(
            where pr.paperless_document_id = any($1)
              and pr.stages @> '["ocr"]'::jsonb
              and not (pr.stages @> '["metadata"]'::jsonb)
+             and (pr.status <> 'succeeded' or "#,
+        no_later_success!(),
+        r#")
              and pr.status in ("#,
         sql_active_run_statuses!(),
         r#", 'succeeded')
@@ -645,7 +670,7 @@ pub async fn bump_vision_num_ctx_if_too_small(pool: &DbPool) -> Result<VisionNum
                  value,
                  '{ai,ollama_vision_num_ctx}',
                  to_jsonb($1::bigint)
-               ),
+               ) || jsonb_build_object('revision', uuidv7()),
                updated_at = now()
          where key = 'runtime'
         "#,
@@ -734,7 +759,8 @@ pub async fn bump_text_num_ctx_if_too_small(pool: &DbPool) -> Result<TextNumCtxB
     sqlx::query(
         r#"
         update settings
-           set value = jsonb_set(value, '{ai,ollama_text_num_ctx}', to_jsonb($1::bigint)),
+           set value = jsonb_set(value, '{ai,ollama_text_num_ctx}', to_jsonb($1::bigint))
+                       || jsonb_build_object('revision', uuidv7()),
                updated_at = now()
          where key = 'runtime'
         "#,

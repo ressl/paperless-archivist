@@ -19,9 +19,12 @@ pub(crate) async fn update_workflow_mode(
     let actor_id = auth.session_user_id()?;
     Span::current().record("user_id", tracing::field::display(actor_id));
     Span::current().record("mode", tracing::field::debug(request.mode));
-    let mut settings = get_runtime_settings(&state.pool).await?;
+    let mut tx = state.pool.begin().await?;
+    let before = archivist_db::lock_runtime_settings_tx(&mut tx).await?;
+    let mut settings = before.clone();
     settings.workflow.mode = request.mode;
-    update_runtime_settings(&state.pool, &settings, actor_id).await?;
+    archivist_db::update_runtime_settings_tx(&mut tx, &before, &mut settings, actor_id).await?;
+    tx.commit().await?;
     info!(%actor_id, mode = ?request.mode, "workflow mode updated");
     Ok(Json(settings))
 }
@@ -53,7 +56,8 @@ pub(crate) async fn update_workflow_controls(
 ) -> ApiResult<Json<RuntimeSettings>> {
     let actor_id = auth.session_user_id()?;
     Span::current().record("user_id", tracing::field::display(actor_id));
-    let before = get_runtime_settings(&state.pool).await?;
+    let mut tx = state.pool.begin().await?;
+    let before = archivist_db::lock_runtime_settings_tx(&mut tx).await?;
     let mut settings = before.clone();
     if let Some(paused) = request.paused {
         settings.workflow.paused = paused;
@@ -68,15 +72,15 @@ pub(crate) async fn update_workflow_controls(
         settings.workflow.daily_document_limit = limit;
     }
     settings = settings.normalized();
-    update_runtime_settings(&state.pool, &settings, actor_id).await?;
+    archivist_db::update_runtime_settings_tx(&mut tx, &before, &mut settings, actor_id).await?;
 
     let event_type = match (before.workflow.paused, settings.workflow.paused) {
         (false, true) => "workflow.paused",
         (true, false) => "workflow.resumed",
         _ => "workflow.controls_updated",
     };
-    append_audit(
-        &state.pool,
+    archivist_db::append_audit_tx(
+        &mut tx,
         AuditEventInput {
             event_type: event_type.to_owned(),
             actor_type: "user".to_owned(),
@@ -104,6 +108,7 @@ pub(crate) async fn update_workflow_controls(
         },
     )
     .await?;
+    tx.commit().await?;
 
     info!(
         %actor_id,
@@ -229,6 +234,9 @@ pub(crate) async fn rerun_batch(
         })
         .collect::<Result<Vec<Stage>, _>>()?;
 
+    if stages.contains(&Stage::Apply) {
+        return Err(ApiError::bad_request("apply is not an executable stage"));
+    }
     // De-duplicate ids so a doubled id can't enqueue (or attempt) two runs.
     let mut document_ids: Vec<i32> = request.document_ids;
     document_ids.sort_unstable();
@@ -237,7 +245,7 @@ pub(crate) async fn rerun_batch(
     let settings = get_runtime_settings(&state.pool).await?;
     // Operator-initiated re-run jumps ahead of age-derived auto-selected runs (priority 0),
     // mirroring the manual single-document trigger.
-    let queued = create_runs_for_documents(
+    let (created, reused) = create_runs_counted(
         &state.pool,
         &document_ids,
         &stages,
@@ -247,9 +255,12 @@ pub(crate) async fn rerun_batch(
         Some(0),
     )
     .await?;
+    let queued = created + reused;
     Span::current().record("queued", queued);
     info!(queued, "queued bulk re-run batch");
-    Ok(Json(json!({ "queued": queued })))
+    Ok(Json(
+        json!({ "queued": queued, "created": created, "reused": reused }),
+    ))
 }
 
 /// Re-run every document the dashboard counts as failed (a failed `ocr` or
@@ -267,14 +278,16 @@ pub(crate) async fn rerun_failed_batch(
 
     let document_ids = failed_document_ids(&state.pool).await?;
     if document_ids.is_empty() {
-        return Ok(Json(json!({ "queued": 0, "candidates": 0 })));
+        return Ok(Json(
+            json!({ "queued": 0, "candidates": 0, "created": 0, "reused": 0 }),
+        ));
     }
 
     let settings = get_runtime_settings(&state.pool).await?;
     // Re-run both stages: OCR is page-cached so a still-good result is cheap to
     // revalidate and a failed OCR is redone. Priority 0 jumps ahead of
     // age-derived auto-selected runs, mirroring the hand-picked rerun.
-    let queued = create_runs_for_documents(
+    let (created, reused) = create_runs_counted(
         &state.pool,
         &document_ids,
         &[Stage::Ocr, Stage::Metadata],
@@ -284,6 +297,7 @@ pub(crate) async fn rerun_failed_batch(
         Some(0),
     )
     .await?;
+    let queued = created + reused;
     Span::current().record("queued", queued);
     info!(
         queued,
@@ -291,7 +305,7 @@ pub(crate) async fn rerun_failed_batch(
         "queued re-run of all failed documents"
     );
     Ok(Json(
-        json!({ "queued": queued, "candidates": document_ids.len() }),
+        json!({ "queued": queued, "candidates": document_ids.len(), "created": created, "reused": reused }),
     ))
 }
 

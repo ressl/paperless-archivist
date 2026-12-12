@@ -1146,10 +1146,22 @@ async fn audit_export_is_audited_and_its_deadline_frees_the_pool() {
     .await
     .expect("export must stop at its deadline");
     let mut delivered = 0;
-    while rx.recv().await.is_some() {
+    loop {
+        let chunk = rx
+            .recv()
+            .await
+            .expect("deadline must not end the stream silently");
+        if let Err(error) = chunk {
+            assert!(error.to_string().contains("time limit"));
+            assert!(
+                rx.recv().await.is_none(),
+                "error must terminate the download"
+            );
+            break;
+        }
         delivered += 1;
     }
-    assert!(delivered <= 5, "only the buffered chunks were produced");
+    assert!(delivered <= 3, "one slot is reserved for the error");
     // Keyset pages release their connection: the whole pool is available.
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let mut held = Vec::new();

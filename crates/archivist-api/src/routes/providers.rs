@@ -216,8 +216,7 @@ pub(crate) struct AiRuntimeHintsResponse {
 pub(crate) struct AiLoadedModelResponse {
     pub(crate) name: String,
     pub(crate) size_vram_bytes: Option<u64>,
-    /// Optional last-used timestamp; pass-through of Ollama's `expires_at`.
-    /// Always serialized so the frontend can show it when present.
+    /// Ollama reports an eviction deadline, not when the model was last used.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) last_used_at: Option<String>,
 }
@@ -391,7 +390,7 @@ impl From<OllamaLoadedModel> for AiLoadedModelResponse {
         Self {
             name: model.name,
             size_vram_bytes: model.size_vram,
-            last_used_at: model.expires_at,
+            last_used_at: None,
         }
     }
 }

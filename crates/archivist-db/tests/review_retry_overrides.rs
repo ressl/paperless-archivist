@@ -305,3 +305,141 @@ async fn metadata_options_prompt_lookup_and_review_document_resolve_from_local_t
         .await
         .expect("cleanup prompt");
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn activating_an_older_prompt_replaces_the_stage_default_and_preserves_the_experiment() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let pool = &fixture.pool;
+    let first = archivist_db::create_prompt(
+        pool,
+        Stage::Metadata,
+        "first",
+        "older",
+        None,
+        fixture.actor_id,
+    )
+    .await
+    .unwrap();
+    let second = archivist_db::create_prompt(
+        pool,
+        Stage::Metadata,
+        "second",
+        "newer",
+        None,
+        fixture.actor_id,
+    )
+    .await
+    .unwrap();
+    let experiment: Uuid = sqlx::query_scalar(
+        "insert into prompts (stage, name, version, content, active, experiment_group)
+         values ('metadata', 'variant', 1, 'experiment', true, 'A') returning id",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    for id in [second, first] {
+        archivist_db::activate_prompt(pool, id, fixture.actor_id)
+            .await
+            .unwrap();
+        let active = archivist_db::get_active_prompt(pool, Stage::Metadata)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.id, id);
+        let (selected, group) =
+            archivist_db::get_active_prompt_with_experiment(pool, Stage::Metadata, fixture.run_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!((selected.id, group), (id, None));
+    }
+    assert!(
+        !get_prompt_by_id(pool, second)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    let variant = get_prompt_by_id(pool, experiment).await.unwrap().unwrap();
+    assert!(variant.active);
+    assert_eq!(variant.experiment_group.as_deref(), Some("A"));
+    let edited = archivist_db::create_prompt_in_group(
+        pool,
+        Stage::Metadata,
+        &variant.name,
+        "revision",
+        None,
+        variant.experiment_group.as_deref(),
+        fixture.actor_id,
+    )
+    .await
+    .unwrap();
+    archivist_db::activate_prompt(pool, edited, fixture.actor_id)
+        .await
+        .unwrap();
+    assert!(
+        !get_prompt_by_id(pool, experiment)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert!(
+        get_prompt_by_id(pool, edited)
+            .await
+            .unwrap()
+            .unwrap()
+            .active
+    );
+    assert_eq!(
+        archivist_db::get_active_prompt(pool, Stage::Metadata)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        first
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn an_applied_review_keeps_its_original_experiment_decision() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let pool = &fixture.pool;
+    sqlx::query(
+        "insert into ai_artifacts (run_id, job_id, stage, provider, model, input_hash, normalized_output)
+         select run_id, id, stage, 'test', 'model', 'h', '{\"prompt_experiment_group\":\"B\"}'::jsonb
+         from jobs where run_id = $1",
+    ).bind(fixture.run_id).execute(pool).await.unwrap();
+    for (i, status) in ["approved", "edited"].into_iter().enumerate() {
+        let review = fixture.review_ids[i];
+        let edit = (status == "edited").then(|| json!({"document_type": 9}));
+        review_decision(pool, review, status, edit, fixture.actor_id)
+            .await
+            .unwrap();
+        archivist_db::claim_review_for_apply(pool, review)
+            .await
+            .unwrap()
+            .unwrap();
+        archivist_db::mark_review_applied(pool, review, fixture.actor_id)
+            .await
+            .unwrap();
+    }
+    let results = archivist_db::list_prompt_experiments(pool).await.unwrap();
+    let row = results.iter().find(|r| r.group == "B").unwrap();
+    assert_eq!(
+        (
+            row.total,
+            row.approved,
+            row.edited,
+            row.rejected,
+            row.applied
+        ),
+        (2, 1, 1, 0, 2)
+    );
+}

@@ -84,6 +84,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
   const refreshIntegrity = integrityResource.reload;
 
   const applyFilters = (next: AuditFilters) => {
+    if (filtersToSearch(next) === filterKey) return;
     setOlderItems([]);
     setNextCursor(null);
     setFilters(next);
@@ -131,6 +132,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
       details: security
         ? t('audit.retention_confirm.scope', {
             audit_days: formatNumber(security.audit_retention_days),
+            run_days: formatNumber(security.runs_retention_days),
             artifact_days: formatNumber(security.ai_artifact_retention_days)
           })
         : t('audit.retention_confirm.scope_unknown')
@@ -237,6 +239,10 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
           <header><Check size={16} /><strong>{t('audit.retention_applied')}</strong></header>
           <p>
             {t('audit.retention_summary', {
+              runs: formatNumber(retentionResult.pipeline_runs_deleted),
+              jobs: formatNumber(retentionResult.jobs_deleted),
+              calls: formatNumber(retentionResult.provider_calls_deleted),
+              snapshots: formatNumber(retentionResult.dashboard_snapshots_deleted),
               artifacts: formatNumber(retentionResult.ai_artifacts_deleted),
               events: formatNumber(retentionResult.audit_events_deleted),
               ocr_pages: formatNumber(retentionResult.ocr_page_cache_deleted)

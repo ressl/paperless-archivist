@@ -364,6 +364,14 @@ async fn inventory_upsert_does_not_erase_known_modified_timestamp() {
     apply_inventory(&pool, &complete_item).await;
     let before = row_version(&pool, "document_inventory", "paperless_document_id", 42).await;
 
+    let mut stale = inventory_item();
+    stale.paperless_modified_at = Some(known_modified - chrono::Duration::minutes(10));
+    stale.current_tags = vec!["outdated".to_owned()];
+    apply_inventory(&pool, &stale).await;
+    assert_eq!(
+        row_version(&pool, "document_inventory", "paperless_document_id", 42).await,
+        before
+    );
     let partial_item = inventory_item();
     apply_inventory(&pool, &partial_item).await;
 

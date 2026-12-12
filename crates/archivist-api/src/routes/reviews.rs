@@ -526,6 +526,45 @@ pub(crate) struct AutoFixRequest {
     /// Limit how many pending reviews to touch in this call.
     #[serde(default)]
     pub(crate) limit: Option<i64>,
+    #[serde(default)]
+    pub(crate) preview_token: Option<String>,
+}
+
+fn auto_fix_eligible(item: &archivist_db::ReviewItemRecord) -> bool {
+    // A cleanup cannot infer whether a reviewer intended a null/empty clear,
+    // or whether an uncreated catalog object should actually be created.
+    item.edited_patch.is_none()
+        && item.conflicted_at.is_none()
+        && item
+            .suggested_patch
+            .pointer("/standard_metadata/consensus_disagreed")
+            != Some(&Value::Bool(true))
+        && item
+            .suggested_patch
+            .get(archivist_apply::PENDING_NEW_OBJECTS_KEY)
+            .is_none()
+        && serde_json::from_value::<DocumentPatch>(item.suggested_patch.clone()).is_ok()
+}
+
+fn auto_fix_snapshot(items: &[archivist_db::ReviewItemRecord]) -> Result<String> {
+    // The preview only displays a sample. Bind confirmation to every row,
+    // including the baseline, not merely the number of pending reviews.
+    let rows: Vec<_> = items
+        .iter()
+        .map(|item| {
+            (
+                item.id,
+                item.paperless_document_id,
+                item.stage,
+                &item.suggested_patch,
+                &item.edited_patch,
+                &item.validation_warnings,
+                &item.baseline,
+                item.conflicted_at,
+            )
+        })
+        .collect();
+    Ok(hash_token(&serde_json::to_string(&rows)?))
 }
 
 pub(crate) async fn auto_fix_preview(
@@ -538,7 +577,7 @@ pub(crate) async fn auto_fix_preview(
     let mut apply_count = 0_i64;
     let mut reject_count = 0_i64;
     let mut sample: Vec<Value> = Vec::with_capacity(20);
-    for item in &items {
+    for item in items.iter().filter(|item| auto_fix_eligible(item)) {
         let decision =
             clean_review_patch_for_auto_fix(&item.suggested_patch, &item.validation_warnings);
         match decision.action {
@@ -556,7 +595,9 @@ pub(crate) async fn auto_fix_preview(
         }
     }
     Ok(Json(json!({
+        "preview_token": auto_fix_snapshot(&items)?,
         "total_pending": items.len(),
+        "skipped": items.len() as i64 - apply_count - reject_count,
         "would_apply": apply_count,
         "would_reject": reject_count,
         "sample": sample,
@@ -571,11 +612,16 @@ pub(crate) async fn auto_fix_bulk(
     let actor_id = auth.session_user_id()?;
     let limit = request.limit.unwrap_or(500).clamp(1, 2000);
     let items = archivist_db::list_reviews(&state.pool, Some("pending"), limit).await?;
+    if request.preview_token.as_deref() != Some(auto_fix_snapshot(&items)?.as_str()) {
+        return Err(ApiError::conflict(
+            "pending reviews changed; refresh the auto-fix preview",
+        ));
+    }
     let mut applied = 0_i64;
     let mut rejected = 0_i64;
     let mut errors: Vec<Value> = Vec::new();
 
-    for item in items {
+    for item in items.into_iter().filter(auto_fix_eligible) {
         let outcome = auto_fix_apply_one(&state, &item, actor_id).await;
         match outcome {
             Ok(AutoFixAction::Apply) => applied += 1,
@@ -609,6 +655,9 @@ pub(crate) async fn auto_fix_single(
             "review item not pending or not found",
         ));
     };
+    if !auto_fix_eligible(&item) {
+        return Err(ApiError::conflict("this item requires manual review"));
+    }
     let action = auto_fix_apply_one(&state, &item, actor_id).await?;
     Ok(Json(json!({
         "action": match action { AutoFixAction::Apply => "applied", AutoFixAction::Reject => "rejected" },
@@ -632,9 +681,9 @@ pub(crate) async fn auto_fix_apply_one(
             // `approved` decision is rejected because the row is no longer
             // `pending`, which used to strand every auto-fixed review in
             // `edited` without an apply. #388
-            review_decision(
+            archivist_db::auto_fix_review_decision(
                 &state.pool,
-                item.id,
+                item,
                 "edited",
                 Some(decision.cleaned_patch.clone()),
                 actor_id,
@@ -663,7 +712,8 @@ pub(crate) async fn auto_fix_apply_one(
             Ok(AutoFixAction::Apply)
         }
         AutoFixAction::Reject => {
-            review_decision(&state.pool, item.id, "rejected", None, actor_id).await?;
+            archivist_db::auto_fix_review_decision(&state.pool, item, "rejected", None, actor_id)
+                .await?;
             append_audit(
                 &state.pool,
                 AuditEventInput {
@@ -866,47 +916,28 @@ pub(crate) async fn apply_review_patch(
     if let Err(error) = &result
         && let Some(conflict) = error.downcast_ref::<ReviewApplyConflict>()
     {
-        archivist_db::mark_review_apply_conflict(
+        archivist_db::mark_claim_conflict(
             &state.pool,
             review_id,
             "pending",
             conflict.fields(),
             "user",
             Some(actor_id.to_string()),
+            review.apply_claim_id,
         )
         .await?;
         return result;
     }
     if result.is_err() {
-        match archivist_db::review_has_nonterminal_apply_intent(&state.pool, review_id).await {
-            Ok(false) => {
-                // Revert to `pending`, not the pre-claim `approved`/`edited`:
-                // nothing (drain, UI, review_decision) ever picks those up
-                // again, so a transient Paperless error used to strand the
-                // review forever. The edited patch is kept. Settling the
-                // failed intent right away lets a re-approval prepare a fresh
-                // attempt for the same patch (#389). #388
-                if let Err(error) =
-                    archivist_db::revert_review_from_applying(&state.pool, review_id, "pending")
-                        .await
-                {
-                    warn!(%review_id, error = %error, "failed to revert review after apply error");
-                } else if let Err(error) =
-                    archivist_db::finalize_failed_review_apply_intents(&state.pool, review_id).await
-                {
-                    warn!(%review_id, error = %error, "failed to settle failed apply intent");
-                }
-            }
-            Ok(true) => warn!(
-                %review_id,
-                "review apply remains fenced while its Paperless intent is recovered"
-            ),
-            Err(error) => warn!(
-                %review_id,
-                error = %error,
-                "could not prove review apply safe to revert; leaving it fenced"
-            ),
-        }
+        archivist_db::release_review_claim(
+            &state.pool,
+            review_id,
+            review.apply_claim_id,
+            "pending",
+            None,
+            None,
+        )
+        .await?;
     }
     result
 }
@@ -921,14 +952,33 @@ pub(crate) async fn apply_claimed_review(
         Span::current().record("run_id", tracing::field::display(run_id));
     }
     Span::current().record("paperless_document_id", review.paperless_document_id);
-    let patch_value = review
+    let mut patch_value = review
         .edited_patch
         .clone()
         .unwrap_or_else(|| review.suggested_patch.clone());
     let settings = get_runtime_settings(&state.pool).await?;
     let pending_new_objects =
         archivist_apply::PendingNewObjects::from_patch_value(&patch_value, &settings.workflow.tags);
-    let mut patch: DocumentPatch = serde_json::from_value(patch_value)?;
+    // Older low-confidence reviews used an empty string as an unresolved
+    // id. Resolve exact catalog matches, otherwise require an explicit pick.
+    for (field, table) in [
+        ("correspondent", "paperless_correspondents"),
+        ("document_type", "paperless_document_types"),
+    ] {
+        if patch_value.get(field).is_some_and(Value::is_string) {
+            let name = patch_value
+                .pointer("/standard_metadata/suggested_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .ok_or(UnresolvedReviewChoice(field))?;
+            let id = archivist_db::named_entity_id_for_name(&state.pool, table, name)
+                .await?
+                .ok_or(UnresolvedReviewChoice(field))?;
+            patch_value[field] = json!(id);
+        }
+    }
+    let patch: DocumentPatch = serde_json::from_value(patch_value)?;
     // run_id is None only for review items whose run was pruned by retention
     // (terminal runs only — a pending review keeps its run alive).
     let final_run_stage = if let (Some(run_id), Some(job_id)) = (review.run_id, review.job_id) {
@@ -938,22 +988,22 @@ pub(crate) async fn apply_claimed_review(
     };
     let client = paperless_client_from_settings(&state.pool, &state.config, &settings).await?;
     archivist_apply::ensure_review_archive(&review.baseline, &client)?;
-    let mut tag_operations =
-        review_workflow_tag_operations(&client, &settings, review.stage, final_run_stage).await?;
-    // #404: model-proposed tags/correspondent exist only as names until the
-    // review is approved; create them now and add them via the tag merge.
-    let new_tag_ids = archivist_apply::materialize_pending_new_objects(
-        &client,
-        &pending_new_objects,
-        archivist_apply::NewObjectPolicy::from_settings(&settings),
-        &mut patch,
-    )
-    .await?;
-    tag_operations.additions.extend(new_tag_ids);
-    tag_operations.additions.sort_unstable();
-    tag_operations.additions.dedup();
+    let tag_operations = if archivist_db::review_has_siblings(&state.pool, review).await? {
+        // The aggregate transaction queues workflow tags when the last sibling is decided.
+        ReviewTagOperations::default()
+    } else {
+        let mut catalog = client.list_tags().await?;
+        archivist_apply::completion_tag_operations(
+            &client,
+            &mut catalog,
+            &settings.workflow.tags,
+            review.stage,
+            final_run_stage,
+        )
+        .await?
+    };
     let apply_started = std::time::Instant::now();
-    let execution = apply_document(
+    let execution = apply_document_with_objects(
         &state.pool,
         &client,
         ApplyRequest {
@@ -969,6 +1019,7 @@ pub(crate) async fn apply_claimed_review(
             before: None,
             metadata: json!({
                 "stage": review.stage,
+                "apply_claim_id": review.apply_claim_id,
                 "review_id": review.id
             }),
             // Recovery settles a failed human intent back to this status;
@@ -980,6 +1031,10 @@ pub(crate) async fn apply_claimed_review(
             }),
             allow_custom_fields_fallback: false,
         },
+        Some((
+            &pending_new_objects,
+            archivist_apply::NewObjectPolicy::from_settings(&settings),
+        )),
     )
     .await?;
     let duration_ms = apply_started.elapsed().as_millis() as u64;
@@ -995,57 +1050,45 @@ pub(crate) async fn apply_claimed_review(
     Ok(())
 }
 
-pub(crate) async fn review_workflow_tag_operations(
-    client: &PaperlessClient,
-    settings: &RuntimeSettings,
-    stage: Stage,
-    final_run_stage: bool,
-) -> Result<ReviewTagOperations> {
-    let all_tags = client.list_tags().await?;
-    let completion = settings.workflow.tags.completion_tag_for_stage(stage);
-    // #400: all triggers that requested the stage, incl. per-field metadata ones.
-    let triggers = settings.workflow.tags.trigger_tags_requesting_stage(stage);
-    let mut additions = Vec::new();
-    let mut removals = Vec::new();
-    if let Some(completion_name) = completion {
-        let tag = client.ensure_tag(completion_name).await?;
-        additions.push(tag.id);
-    }
-    if final_run_stage {
-        let tag = client
-            .ensure_tag(&settings.workflow.tags.completion_processed)
-            .await?;
-        additions.push(tag.id);
-    }
-    for trigger_name in triggers {
-        if let Some(tag) = all_tags
-            .iter()
-            .find(|tag| tag.name.eq_ignore_ascii_case(trigger_name))
-        {
-            removals.push(tag.id);
-        }
-    }
-    if final_run_stage
-        && let Some(tag) = all_tags.iter().find(|tag| {
-            tag.name
-                .eq_ignore_ascii_case(&settings.workflow.tags.trigger_process)
-        })
-    {
-        removals.push(tag.id);
-    }
-    additions.sort_unstable();
-    additions.dedup();
-    removals.sort_unstable();
-    removals.dedup();
-    Ok(ReviewTagOperations {
-        additions,
-        removals,
-    })
-}
-
 #[cfg(test)]
 mod resolution_tests {
     use super::*;
+
+    #[test]
+    fn auto_fix_confirmation_binds_the_entire_queue_and_protects_manual_work() {
+        let mut item = ReviewItemRecord {
+            id: Uuid::now_v7(),
+            apply_claim_id: None,
+            run_id: None,
+            job_id: None,
+            paperless_document_id: 1,
+            stage: Stage::Metadata,
+            status: "pending".to_owned(),
+            suggested_patch: json!({"title": "First"}),
+            edited_patch: None,
+            baseline: json!({}),
+            conflict_fields: json!([]),
+            conflicted_at: None,
+            validation_warnings: json!([]),
+            debug_context: None,
+            paperless_title: None,
+            created_at: Utc::now(),
+        };
+        assert!(auto_fix_eligible(&item));
+        let token = |row: &ReviewItemRecord| auto_fix_snapshot(std::slice::from_ref(row)).unwrap();
+        let first = token(&item);
+        item.id = Uuid::now_v7();
+        assert_ne!(first, token(&item));
+        let next = token(&item);
+        item.edited_patch = Some(json!({"title": "Manual"}));
+        assert_ne!(next, token(&item));
+        assert!(!auto_fix_eligible(&item));
+        item.edited_patch = None;
+        item.suggested_patch = json!({"archivist_new_objects": {"new_tags": ["New"]}});
+        assert!(!auto_fix_eligible(&item));
+        item.suggested_patch = json!({"correspondent": ""});
+        assert!(!auto_fix_eligible(&item));
+    }
 
     #[tokio::test]
     async fn resolution_snapshot_rejects_expired_and_wrong_algorithm_tokens() {

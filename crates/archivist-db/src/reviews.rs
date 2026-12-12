@@ -15,6 +15,8 @@ pub enum ReviewDecisionError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewItemRecord {
     pub id: Uuid,
+    #[serde(skip)]
+    pub apply_claim_id: Option<Uuid>,
     /// None once the originating run has been pruned by the runs retention
     /// (review_items.run_id is ON DELETE SET NULL since migration 0041).
     /// Always present while the run is alive — retention only deletes
@@ -227,7 +229,7 @@ pub async fn list_reviews(
               left join document_inventory di
                 on di.paperless_document_id = ri.paperless_document_id
              where ri.status = $1
-             order by ri.created_at desc
+             order by ri.created_at desc, ri.id desc
              limit $2
             "#,
         )
@@ -254,7 +256,7 @@ pub async fn list_reviews(
               from review_items ri
               left join document_inventory di
                 on di.paperless_document_id = ri.paperless_document_id
-             order by ri.created_at desc
+             order by ri.created_at desc, ri.id desc
              limit $1
             "#,
         )
@@ -269,6 +271,7 @@ pub async fn list_reviews(
 fn review_list_item_from_row(row: PgRow) -> Result<ReviewItemRecord> {
     let stage: String = row.try_get("stage")?;
     Ok(ReviewItemRecord {
+        apply_claim_id: None,
         id: row.try_get("id")?,
         run_id: row.try_get("run_id")?,
         job_id: row.try_get("job_id")?,
@@ -450,6 +453,7 @@ pub async fn retry_review_with_overrides(
         r#"
         update review_items
            set status = 'rejected',
+               initial_decision = coalesce(initial_decision, 'rejected'),
                reviewed_by = $2,
                reviewed_at = now(),
                conflict_fields = '[]'::jsonb,
@@ -587,6 +591,48 @@ pub async fn review_decision_with_baseline(
     actor_id: Uuid,
     resolution: Option<ReviewBaselineResolution>,
 ) -> Result<()> {
+    review_decision_checked(
+        pool,
+        review_id,
+        status,
+        edited_patch,
+        actor_id,
+        resolution,
+        None,
+    )
+    .await
+}
+
+/// An auto-fix decision must still refer to the unedited snapshot the
+/// reviewer approved. The predicate is evaluated by the deciding UPDATE.
+pub async fn auto_fix_review_decision(
+    pool: &DbPool,
+    item: &ReviewItemRecord,
+    status: &str,
+    edited_patch: Option<Value>,
+    actor_id: Uuid,
+) -> Result<()> {
+    review_decision_checked(
+        pool,
+        item.id,
+        status,
+        edited_patch,
+        actor_id,
+        None,
+        Some(item),
+    )
+    .await
+}
+
+async fn review_decision_checked(
+    pool: &DbPool,
+    review_id: Uuid,
+    status: &str,
+    edited_patch: Option<Value>,
+    actor_id: Uuid,
+    resolution: Option<ReviewBaselineResolution>,
+    expected: Option<&ReviewItemRecord>,
+) -> Result<()> {
     // #439: legal decision targets come from the review transition table.
     if ReviewStatus::parse(status)
         .and_then(|to| ReviewTransition::Decided(to).to())
@@ -600,6 +646,7 @@ pub async fn review_decision_with_baseline(
         update review_items
            set status = $2,
                edited_patch = coalesce($3, edited_patch),
+               initial_decision = coalesce(initial_decision, $2),
                baseline = coalesce($5, baseline),
                reviewed_by = $4,
                reviewed_at = now(),
@@ -607,6 +654,11 @@ pub async fn review_decision_with_baseline(
                conflicted_at = null
          where id = $1 and status = 'pending'
            and ($5::jsonb is null or (baseline = $6 and conflicted_at = $7))
+           and ($8::jsonb is null or (
+             suggested_patch = $8 and edited_patch is null
+             and validation_warnings is not distinct from $9 and baseline = $10
+             and conflicted_at is null
+           ))
         returning run_id, job_id, paperless_document_id, stage, suggested_patch, edited_patch
         "#,
     )
@@ -621,6 +673,9 @@ pub async fn review_decision_with_baseline(
             .as_ref()
             .map(|value| value.expected_conflicted_at),
     )
+    .bind(expected.map(|item| &item.suggested_patch))
+    .bind(expected.map(|item| &item.validation_warnings))
+    .bind(expected.map(|item| &item.baseline))
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -830,7 +885,8 @@ pub async fn prepare_apply_intent<'a>(
             let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                 r#"
                 update paperless_apply_intents
-                   set state = 'prepared', owner_type = $2, owner_id = $3,
+                   set state = 'prepared', owner_type = $2, owner_id = $3, source = $9,
+                       last_error = null,
                        run_id = $4, job_id = $5, before_state = $6, metadata = $7,
                        review_revert_status = $8, response_state = null,
                        request_started_at = null, confirmed_at = null,
@@ -847,6 +903,7 @@ pub async fn prepare_apply_intent<'a>(
             .bind(&input.before)
             .bind(&input.metadata)
             .bind(&input.review_revert_status)
+            .bind(&input.source)
             .fetch_optional(&mut *tx)
             .await?;
             match row {
@@ -859,6 +916,25 @@ pub async fn prepare_apply_intent<'a>(
     };
 
     if was_inserted {
+        // An apply can spend a long time reading Paperless before preparing
+        // the intent. Renew only the claim we checked before those reads.
+        // The row update also fences a stale sweep already waiting to reset it.
+        if let Some(review_id) = input.review_id
+            && let Some(claim) = input.metadata.get("apply_claim_id").and_then(Value::as_str)
+        {
+            let renewed = sqlx::query(
+                "update review_items set reviewed_at = clock_timestamp()
+                  where id = $1 and status = 'applying' and apply_claim_id::text = $2",
+            )
+            .bind(review_id)
+            .bind(claim)
+            .execute(&mut *tx)
+            .await?;
+            anyhow::ensure!(
+                renewed.rows_affected() == 1,
+                "review apply claim is no longer current"
+            );
+        }
         append_audit_tx(
             &mut tx,
             AuditEventInput {
@@ -941,6 +1017,16 @@ pub async fn mark_apply_intent_in_flight<'a>(
            set state = 'in_flight', owner_id = $2,
                request_started_at = now(), updated_at = now()
          where attempt_id = $1 and state = 'prepared'
+           and (review_id is null or metadata->>'apply_claim_id' is null or exists (
+             select 1 from review_items r where r.id = paperless_apply_intents.review_id
+               and r.status = 'applying'
+               and r.apply_claim_id::text = paperless_apply_intents.metadata->>'apply_claim_id'
+           ))
+           and (source <> 'worker_auto' or job_id is null or exists (
+             select 1 from jobs j where j.id = paperless_apply_intents.job_id
+               and j.status = 'running' and j.lease_owner = $2 and j.lease_until > clock_timestamp()
+               for update
+           ))
         "#,
     )
     .bind(attempt_id)
@@ -1019,6 +1105,16 @@ pub async fn reconcile_apply_intent<'a>(
     reconciled_by: &str,
     response: Option<Value>,
 ) -> Result<bool> {
+    reconcile_apply_intent_with_duration(executor, attempt_id, reconciled_by, response, None).await
+}
+
+pub async fn reconcile_apply_intent_with_duration<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
+    attempt_id: Uuid,
+    reconciled_by: &str,
+    response: Option<Value>,
+    duration_ms: Option<i64>,
+) -> Result<bool> {
     let mut tx = executor.begin().await?;
     let row = sqlx::query(
         r#"
@@ -1055,6 +1151,7 @@ pub async fn reconcile_apply_intent<'a>(
                 "patch_hash": row.try_get::<String, _>("patch_hash")?,
                 "source": row.try_get::<String, _>("source")?,
                 "source_key": row.try_get::<String, _>("source_key")?,
+                "duration_ms": duration_ms,
                 "context": row.try_get::<Value, _>("metadata")?
             })),
             outcome: "success".to_owned(),
@@ -1074,6 +1171,16 @@ pub async fn fail_apply_intent<'a>(
     attempt_id: Uuid,
     failed_by: &str,
     error: &str,
+) -> Result<bool> {
+    fail_apply_intent_with_duration(executor, attempt_id, failed_by, error, None).await
+}
+
+pub async fn fail_apply_intent_with_duration<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
+    attempt_id: Uuid,
+    failed_by: &str,
+    error: &str,
+    duration_ms: Option<i64>,
 ) -> Result<bool> {
     let mut tx = executor.begin().await?;
     let row = sqlx::query(
@@ -1110,6 +1217,7 @@ pub async fn fail_apply_intent<'a>(
                 "patch_hash": row.try_get::<String, _>("patch_hash")?,
                 "source": row.try_get::<String, _>("source")?,
                 "source_key": row.try_get::<String, _>("source_key")?,
+                "duration_ms": duration_ms,
                 "context": row.try_get::<Value, _>("metadata")?
             })),
             outcome: "failed".to_owned(),
@@ -1327,6 +1435,103 @@ async fn list_review_apply_intents_for_archive(
     rows.into_iter().map(apply_intent_from_row).collect()
 }
 
+pub async fn ensure_review_claim(
+    connection: &mut DbConnection,
+    review_id: Uuid,
+    metadata: &Value,
+) -> Result<()> {
+    let current: bool = sqlx::query_scalar(
+        "select exists(select 1 from review_items
+          where id = $1 and status = 'applying'
+            and apply_claim_id::text is not distinct from $2)",
+    )
+    .bind(review_id)
+    .bind(metadata.get("apply_claim_id").and_then(Value::as_str))
+    .fetch_one(connection)
+    .await?;
+    anyhow::ensure!(current, "review apply claim is no longer current");
+    Ok(())
+}
+
+pub async fn review_has_siblings(pool: &DbPool, review: &ReviewItemRecord) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists(select 1 from review_items where job_id = $1 and id <> $2)",
+    )
+    .bind(review.job_id)
+    .bind(review.id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Release only this generation, after checking the durable intent in the same
+/// transaction. Recovery and the original caller can race to do this safely.
+pub async fn release_review_claim<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
+    review_id: Uuid,
+    claim: Option<Uuid>,
+    revert_to: &str,
+    failed_attempt: Option<Uuid>,
+    conflict_fields: Option<&[String]>,
+) -> Result<bool> {
+    let target = review_revert_target(revert_to)?;
+    let mut tx = executor.begin().await?;
+    let current =
+        sqlx::query("select status, apply_claim_id from review_items where id = $1 for update")
+            .bind(review_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(attempt) = failed_attempt {
+        // A failed row can be re-prepared in place under the same attempt id.
+        let changed = sqlx::query(
+            "update paperless_apply_intents set finalized_at = now(), updated_at = now()
+              where attempt_id = $1 and review_id = $2 and state = 'failed'
+                and finalized_at is null
+                and (metadata->>'apply_claim_id') is not distinct from $3",
+        )
+        .bind(attempt)
+        .bind(review_id)
+        .bind(claim.map(|id| id.to_string()))
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    }
+    if current.try_get::<String, _>("status")? != "applying"
+        || current.try_get::<Option<Uuid>, _>("apply_claim_id")? != claim
+    {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let active: bool = sqlx::query_scalar(
+        "select exists(select 1 from paperless_apply_intents
+          where review_id = $1 and state in ('prepared','in_flight','confirmed','reconciled')
+            and finalized_at is null)",
+    )
+    .bind(review_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    let fields = conflict_fields.map(|fields| json!(fields));
+    let changed =
+        revert_review_from_applying_tx(&mut tx, review_id, target, fields.as_ref()).await?;
+    sqlx::query(
+        "update paperless_apply_intents set finalized_at = now(), updated_at = now()
+          where review_id = $1 and state = 'failed' and finalized_at is null
+            and (metadata->>'apply_claim_id') is not distinct from $2",
+    )
+    .bind(review_id)
+    .bind(claim.map(|id| id.to_string()))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(changed.is_some())
+}
+
 /// Atomically claim an approved/edited review item for application by moving
 /// it to the intermediate `applying` status, returning the record with its
 /// *prior* status (so a failed apply can revert precisely). Returns `None`
@@ -1347,9 +1552,9 @@ pub async fn claim_review_for_apply(
            -- keys its 300s timer off reviewed_at) measures from the claim, not
            -- the original approval — otherwise a slow apply could be reverted
            -- mid-flight and double-applied. #295
-           set status = 'applying', reviewed_at = now()
+           set status = 'applying', reviewed_at = now(), apply_claim_id = uuidv7()
          where id = $1 and status in ('approved', 'edited')
-        returning id, run_id, job_id, paperless_document_id, stage,
+        returning id, apply_claim_id, run_id, job_id, paperless_document_id, stage,
                   (select status from prev) as status,
                   suggested_patch, edited_patch, baseline,
                   conflict_fields, conflicted_at, validation_warnings, created_at
@@ -1362,6 +1567,7 @@ pub async fn claim_review_for_apply(
     row.map(|row| {
         let stage: String = row.try_get("stage")?;
         Ok(ReviewItemRecord {
+            apply_claim_id: row.try_get("apply_claim_id")?,
             id: row.try_get("id")?,
             run_id: row.try_get("run_id")?,
             job_id: row.try_get("job_id")?,
@@ -1489,6 +1695,19 @@ async fn finalize_review_aggregate_tx(
         )
         .await?;
         settle_run_after_stage_tx(tx, run_id).await?;
+        if total > 1 {
+            // The last sibling can be a rejection. Only the aggregate knows
+            // whether this stage ever applied a patch.
+            sqlx::query(
+                "insert into workflow_tag_updates(job_id, outcome, archive_identity)
+                 select job_id, 'completed', baseline->>'archive_identity'
+                   from review_items where job_id = $1 and status = 'applied'
+                  order by id limit 1 on conflict (job_id) do nothing",
+            )
+            .bind(job_id)
+            .execute(&mut **tx)
+            .await?;
+        }
     }
 
     append_audit_tx(
@@ -1558,7 +1777,12 @@ async fn settle_review_applied<'a>(
     .fetch_optional(&mut *tx)
     .await?
     else {
+        let status = get_review_status(&mut *tx, review_id).await?;
         tx.rollback().await?;
+        anyhow::ensure!(
+            status.as_deref() == Some("applied"),
+            "review claim no longer active"
+        );
         return Ok(());
     };
 
@@ -1607,6 +1831,33 @@ async fn settle_review_applied<'a>(
     Ok(())
 }
 
+// Use the same predicate when listing and claiming: a person can act on the
+// review while the worker is still processing earlier rows in the batch.
+macro_rules! drain_eligibility {
+    () => {
+        r#"status = 'pending'
+           and edited_patch is null
+           and conflicted_at is null
+           and not exists (
+             select 1 from jobs j where j.id = review_items.job_id
+               and j.payload ? 'retry_overrides'
+           )
+           and case
+             when validation_warnings is null or jsonb_typeof(validation_warnings) = 'null' then true
+             when jsonb_typeof(validation_warnings) = 'array' then not exists (
+               select 1 from jsonb_array_elements(validation_warnings) as warning(value)
+                where jsonb_typeof(warning.value) = 'object'
+                   or warning.value #>> '{}' in ('EmptyOutput', 'InvalidTitle')
+             )
+             else false
+           end
+           and not exists (
+             select 1 from paperless_apply_intents pai
+              where pai.review_id = review_items.id and pai.state = 'failed'
+           )"#
+    };
+}
+
 /// List `pending` review_items for the autopilot drain.
 ///
 /// Oldest-first so the operator-visible backlog is whittled down from the
@@ -1624,39 +1875,15 @@ pub async fn list_pending_review_items_for_autopilot_drain(
     pool: &DbPool,
     limit: i64,
 ) -> Result<Vec<ReviewItemRecord>> {
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         r#"
         select id, run_id, job_id, paperless_document_id, stage, status,
                suggested_patch, edited_patch, baseline,
                conflict_fields, conflicted_at, validation_warnings, created_at
-          from review_items
-         where status = 'pending'
-           and (
-             validation_warnings is null
-             or jsonb_typeof(validation_warnings) = 'null'
-             or (
-               jsonb_typeof(validation_warnings) = 'array'
-               and not exists (
-                 select 1
-                   from jsonb_array_elements(validation_warnings) as warning(value)
-                  where jsonb_typeof(warning.value) = 'object'
-                     or warning.value #>> '{}' in ('EmptyOutput', 'InvalidTitle')
-               )
-             )
-           )
-           -- A terminally failed Paperless attempt is left for a human
-           -- decision; re-draining it every tick would loop forever on the
-           -- same failure. #389
-           and not exists (
-             select 1
-               from paperless_apply_intents pai
-              where pai.review_id = review_items.id
-                and pai.state = 'failed'
-           )
-         order by created_at asc
-         limit $1
-        "#,
-    )
+          from review_items where "#,
+        drain_eligibility!(),
+        " order by created_at asc, id asc limit $1",
+    ))
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -1665,6 +1892,7 @@ pub async fn list_pending_review_items_for_autopilot_drain(
         .map(|row| {
             let stage: String = row.try_get("stage")?;
             Ok(ReviewItemRecord {
+                apply_claim_id: None,
                 id: row.try_get("id")?,
                 run_id: row.try_get("run_id")?,
                 job_id: row.try_get("job_id")?,
@@ -1806,17 +2034,19 @@ pub async fn claim_pending_review_for_autopilot_drain(
     // Claim straight into `applying` (not `approved`): the drain is about to
     // PATCH Paperless, so the row must be in the owned state that blocks a
     // concurrent human apply from patching the same document. #253.
-    let Some(row) = sqlx::query(
+    let Some(row) = sqlx::query(concat!(
         r#"
         update review_items
-           set status = 'applying',
+           set status = 'applying', apply_claim_id = uuidv7(),
                reviewed_at = now()
-         where id = $1 and status = 'pending'
-        returning id, run_id, job_id, paperless_document_id, stage, status,
+         where id = $1 and "#,
+        drain_eligibility!(),
+        r#"
+        returning id, apply_claim_id, run_id, job_id, paperless_document_id, stage, status,
                   suggested_patch, edited_patch, baseline,
                   conflict_fields, conflicted_at, validation_warnings, created_at
         "#,
-    )
+    ))
     .bind(review_id)
     .fetch_optional(&mut *tx)
     .await?
@@ -1828,6 +2058,7 @@ pub async fn claim_pending_review_for_autopilot_drain(
     let stage_text: String = row.try_get("stage")?;
     let stage: Stage = stage_text.parse()?;
     let record = ReviewItemRecord {
+        apply_claim_id: row.try_get("apply_claim_id")?,
         id: row.try_get("id")?,
         run_id: row.try_get("run_id")?,
         job_id: row.try_get("job_id")?,
@@ -1893,11 +2124,39 @@ pub async fn mark_review_apply_conflict(
     actor_type: &str,
     actor_id: Option<String>,
 ) -> Result<bool> {
+    mark_claim_conflict(
+        pool, review_id, to_status, fields, actor_type, actor_id, None,
+    )
+    .await
+}
+
+pub async fn mark_claim_conflict(
+    pool: &DbPool,
+    review_id: Uuid,
+    to_status: &str,
+    fields: &[String],
+    actor_type: &str,
+    actor_id: Option<String>,
+    claim: Option<Uuid>,
+) -> Result<bool> {
     let to = review_revert_target(to_status)?;
     let mut fields = fields.to_vec();
     fields.sort();
     fields.dedup();
     let mut tx = pool.begin().await?;
+    if let Some(claim) = claim {
+        let found = sqlx::query_scalar::<_, Uuid>(
+            "select id from review_items where id = $1 and apply_claim_id = $2 for update",
+        )
+        .bind(review_id)
+        .bind(claim)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if found.is_none() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+    }
     let Some(row) =
         revert_review_from_applying_tx(&mut tx, review_id, to, Some(&json!(fields))).await?
     else {

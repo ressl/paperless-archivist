@@ -174,19 +174,22 @@ def upload_to_local(local_url: str, local_token: str, doc: ProdDoc, path: pathli
     data: Dict[str, Any] = {"title": doc.title}
     if doc.created:
         data["created"] = doc.created
-    files = {"document": (path.name, path.open("rb"), "application/octet-stream")}
-    r = requests.post(
-        f"{local_url}/api/documents/post_document/",
-        headers=headers,
-        data=data,
-        files=files,
-        timeout=300,
-    )
+    with path.open("rb") as source:
+        r = requests.post(
+            f"{local_url}/api/documents/post_document/",
+            headers=headers,
+            data=data,
+            files={"document": (path.name, source, "application/octet-stream")},
+            timeout=300,
+        )
     r.raise_for_status()
-    return r.text.strip().strip('"')
+    task_id = r.text.strip().strip('"')
+    if not task_id:
+        raise ValueError("upload returned no task ID")
+    return task_id
 
 
-def ensure_lookup(local_url: str, local_token: str, kind: str, name: str) -> Optional[int]:
+def ensure_lookup(local_url: str, local_token: str, kind: str, name: str) -> int:
     """Return the local id for a (correspondent|document_type|tag) name, creating it if needed."""
     headers = {"Authorization": f"Token {local_token}"}
     url = f"{local_url}/api/{kind}/?name__iexact={requests.utils.quote(name)}"
@@ -196,39 +199,25 @@ def ensure_lookup(local_url: str, local_token: str, kind: str, name: str) -> Opt
     if data.get("count"):
         return data["results"][0]["id"]
     r = requests.post(f"{local_url}/api/{kind}/", headers=headers, json={"name": name}, timeout=30)
-    if r.status_code in (200, 201):
-        return r.json()["id"]
-    return None
+    r.raise_for_status()
+    return r.json()["id"]
 
 
 def patch_local_metadata(
     local_url: str,
     local_token: str,
-    title_or_id: str | int,
+    local_id: int,
     doc: ProdDoc,
 ) -> None:
     """After ingest completes, patch the freshly-ingested local doc with original metadata."""
     headers = {"Authorization": f"Token {local_token}"}
-    if isinstance(title_or_id, int):
-        local_id = title_or_id
-    else:
-        return
     payload: Dict[str, Any] = {}
     if doc.correspondent:
-        cid = ensure_lookup(local_url, local_token, "correspondents", doc.correspondent)
-        if cid:
-            payload["correspondent"] = cid
+        payload["correspondent"] = ensure_lookup(local_url, local_token, "correspondents", doc.correspondent)
     if doc.document_type:
-        dtid = ensure_lookup(local_url, local_token, "document_types", doc.document_type)
-        if dtid:
-            payload["document_type"] = dtid
-    tag_ids = []
-    for t in doc.tags:
-        tid = ensure_lookup(local_url, local_token, "tags", t)
-        if tid:
-            tag_ids.append(tid)
-    if tag_ids:
-        payload["tags"] = tag_ids
+        payload["document_type"] = ensure_lookup(local_url, local_token, "document_types", doc.document_type)
+    if doc.tags:
+        payload["tags"] = [ensure_lookup(local_url, local_token, "tags", tag) for tag in doc.tags]
     if not payload:
         return
     r = requests.patch(
@@ -237,8 +226,7 @@ def patch_local_metadata(
         json=payload,
         timeout=30,
     )
-    if not r.ok:
-        log(f"warn: patch metadata for local doc {local_id} failed: {r.status_code} {r.text[:120]}")
+    r.raise_for_status()
 
 
 def wait_for_local_ingest(
@@ -251,8 +239,8 @@ def wait_for_local_ingest(
     headers = {"Authorization": f"Token {local_token}"}
     pending = set(task_uuids)
     out: Dict[str, Optional[int]] = {}
-    start = time.time()
-    while pending and time.time() - start < timeout:
+    start = time.monotonic()
+    while pending and time.monotonic() - start < timeout:
         r = requests.get(
             f"{local_url}/api/tasks/",
             headers=headers,
@@ -285,6 +273,8 @@ def main() -> int:
         help="upstream Paperless API token (env SOURCE_PAPERLESS_TOKEN)",
     )
     args = ap.parse_args()
+    if args.count <= 0:
+        ap.error("--count must be positive")
 
     env = load_env()
     source_url = (
@@ -307,8 +297,6 @@ def main() -> int:
     local_token = state["paperless_token"]
 
     source_token = args.source_token
-    masked = source_token[:6] + "…"
-    log(f"using upstream Paperless token (masked={masked})")
 
     # --- list & pick ---
     log("listing upstream documents ...")
@@ -325,30 +313,40 @@ def main() -> int:
     # --- download + upload ---
     task_uuid_to_doc: Dict[str, ProdDoc] = {}
     for doc in picked:
-        local_path = download(source_url, source_token, doc, DEV_SAMPLES)
-        log(f"downloaded #{doc.id} -> {local_path.relative_to(REPO_ROOT)} ({local_path.stat().st_size} bytes)")
         try:
+            local_path = download(source_url, source_token, doc, DEV_SAMPLES)
+            log(f"downloaded #{doc.id} -> {local_path.relative_to(REPO_ROOT)} ({local_path.stat().st_size} bytes)")
             task_uuid = upload_to_local(local_url, local_token, doc, local_path)
-        except requests.HTTPError as e:
-            log(f"upload failed for #{doc.id}: {e.response.text[:200]}")
+            if task_uuid in task_uuid_to_doc:
+                raise ValueError("upload returned a duplicate task ID")
+        except (requests.exceptions.RequestException, OSError, ValueError) as exc:
+            log(f"transfer failed for #{doc.id}: {exc}")
             continue
         log(f"  -> local Paperless task {task_uuid}")
         task_uuid_to_doc[task_uuid] = doc
 
     log("waiting for local Paperless to ingest all uploads ...")
-    mapping = wait_for_local_ingest(local_url, local_token, list(task_uuid_to_doc.keys()))
-    succeeded = [uuid for uuid, did in mapping.items() if did]
-    log(f"ingest complete: {len(succeeded)}/{len(task_uuid_to_doc)} succeeded")
-
+    try:
+        mapping = wait_for_local_ingest(local_url, local_token, list(task_uuid_to_doc))
+    except (requests.exceptions.RequestException, ValueError) as exc:
+        log(f"could not determine the final ingest status: {exc}")
+        return 1
     log("patching metadata (correspondent / document_type / tags) for ingested docs ...")
-    for uuid, local_id in mapping.items():
+    completed = 0
+    for uuid, doc in task_uuid_to_doc.items():
+        local_id = mapping.get(uuid)
         if not local_id:
+            log(f"ingest did not return a document ID for #{doc.id}")
             continue
-        doc = task_uuid_to_doc[uuid]
-        patch_local_metadata(local_url, local_token, local_id, doc)
+        try:
+            patch_local_metadata(local_url, local_token, local_id, doc)
+        except (requests.exceptions.RequestException, KeyError, IndexError, ValueError) as exc:
+            log(f"metadata update failed for local doc {local_id}: {exc}")
+            continue
+        completed += 1
 
-    log("done")
-    return 0
+    log(f"import complete: {completed}/{len(picked)} succeeded")
+    return 0 if completed == len(picked) else 1
 
 
 if __name__ == "__main__":

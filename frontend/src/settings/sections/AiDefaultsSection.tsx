@@ -106,6 +106,7 @@ export function AiDefaultsSection({
         <ProviderModelSelect
           capability="vision"
           provider={selectedProvider}
+          allowEmpty
           value={ai.fallback_vision_model ?? ''}
           catalog={catalog}
           ollamaState={ollamaState}

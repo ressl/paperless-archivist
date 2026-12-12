@@ -186,13 +186,6 @@ pub(crate) async fn reconcile_completion_tags(
     Span::current().record("dry_run", dry_run);
     let mut tags = client.list_tags().await?;
     let mut full_tag: Option<PaperlessTag> = None;
-    let stage_completion_tags = settings
-        .workflow
-        .enabled_stages
-        .iter()
-        .filter_map(|stage| settings.workflow.tags.completion_tag_for_stage(*stage))
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
     let inventory_complete_ids = archivist_db::completed_document_ids_missing_full_tag(
         &state.pool,
         &settings.workflow.enabled_stages,
@@ -224,19 +217,13 @@ pub(crate) async fn reconcile_completion_tags(
             .iter()
             .filter_map(|id| tag_names_by_id.get(id).cloned())
             .collect::<Vec<_>>();
-        let stage_tags_complete = !stage_completion_tags.is_empty()
-            && stage_completion_tags
-                .iter()
-                .all(|tag| tag_names.iter().any(|name| name.eq_ignore_ascii_case(tag)));
-        let inventory_stages_complete = inventory_complete_ids.contains(&document.id);
-        if !completion_tag_reconcile_needed(
+        let Some(evidence) = completion_tag_reconcile_needed(
             &tag_names,
-            &stage_completion_tags,
-            &settings.workflow.tags.completion_processed,
-            inventory_stages_complete,
-        ) {
+            &settings.workflow,
+            inventory_complete_ids.contains(&document.id),
+        ) else {
             continue;
-        }
+        };
         if dry_run {
             planned.push(json!({ "paperless_document_id": document.id, "add": [settings.workflow.tags.completion_processed.clone()] }));
             continue;
@@ -244,17 +231,18 @@ pub(crate) async fn reconcile_completion_tags(
         let result: anyhow::Result<bool> = async {
             // #410: short reservation transaction instead of holding the
             // advisory lock and a pooled connection across the Paperless PATCH.
-            let reserved = inventory_stages_complete && !stage_tags_complete;
-            if reserved
-                && !archivist_db::reserve_completion_tag_reconcile(
+            let reservation = if evidence == CompletionEvidence::Inventory {
+                let Some(claim) = archivist_db::reserve_completion_tag_reconcile(
                     &state.pool,
                     document.id,
                     &settings.workflow.enabled_stages,
-                )
-                .await?
-            {
-                return Ok(false);
-            }
+                ).await? else {
+                    return Ok(false);
+                };
+                Some(claim)
+            } else {
+                None
+            };
             let write = async {
                 let tag = match &full_tag {
                     Some(tag) => tag.clone(),
@@ -270,22 +258,22 @@ pub(crate) async fn reconcile_completion_tags(
                         tag
                     }
                 };
-                client
-                    .add_and_remove_tags(document.id, &[tag.id], &[])
-                    .await
+                archivist_apply::update_document_tags(
+                    &state.pool, &client, document.id, &[tag.id], &[],
+                ).await
             }
             .await;
             if let Err(error) = write {
-                if reserved
+                if let Some(claim) = reservation
                     && let Err(release_error) =
-                        archivist_db::release_completion_tag_reservation(&state.pool, document.id)
+                        archivist_db::release_completion_tag_reservation(&state.pool, document.id, claim)
                             .await
                 {
-                    warn!(error = %release_error, document_id = document.id, "failed to release completion-tag reservation; next sync repairs it");
+                    warn!(error = %release_error, document_id = document.id, "failed to release completion-tag reservation; lease will expire");
                 }
                 return Err(error);
             }
-            archivist_db::record_full_completion_tag(&state.pool, document.id).await?;
+            archivist_db::record_full_completion_tag(&state.pool, document.id, reservation).await?;
             Ok(true)
         }
         .await;
@@ -368,20 +356,35 @@ pub(crate) fn completion_tags_reconciled_audit(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CompletionEvidence {
+    StageTags,
+    Inventory,
+}
+
 pub(crate) fn completion_tag_reconcile_needed(
     tag_names: &[String],
-    stage_completion_tags: &[String],
-    full_completion_tag: &str,
+    workflow: &archivist_core::WorkflowSettings,
     inventory_stages_complete: bool,
-) -> bool {
-    !stage_completion_tags.is_empty()
-        && (inventory_stages_complete
-            || stage_completion_tags
-                .iter()
-                .all(|tag| tag_names.iter().any(|name| name.eq_ignore_ascii_case(tag))))
-        && !tag_names
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(full_completion_tag))
+) -> Option<CompletionEvidence> {
+    let tags = &workflow.tags;
+    if workflow.enabled_stages.is_empty()
+        || tags.completion_processed.trim().is_empty()
+        || tags.has_completion(tag_names, archivist_core::Stage::Apply)
+    {
+        return None;
+    }
+    // A disabled stage marker cannot prove that its stage is finished.
+    // Local stage status can still supply that evidence under a reservation.
+    if workflow
+        .enabled_stages
+        .iter()
+        .all(|stage| tags.has_completion(tag_names, *stage))
+    {
+        Some(CompletionEvidence::StageTags)
+    } else {
+        inventory_stages_complete.then_some(CompletionEvidence::Inventory)
+    }
 }
 
 pub(crate) async fn ensure_workflow_tag_cached(
@@ -389,7 +392,10 @@ pub(crate) async fn ensure_workflow_tag_cached(
     tags: &mut Vec<PaperlessTag>,
     name: &str,
 ) -> Result<PaperlessTag> {
-    if let Some(tag) = tags.iter().find(|tag| tag.name.eq_ignore_ascii_case(name)) {
+    if let Some(tag) = tags
+        .iter()
+        .find(|tag| archivist_core::catalog_names_equal(&tag.name, name))
+    {
         return Ok(tag.clone());
     }
     let tag = client.ensure_tag(name).await?;
@@ -452,7 +458,7 @@ pub(crate) async fn sync_paperless_inventory(
     for workflow_tag in settings.workflow.tags.all() {
         if !tags
             .iter()
-            .any(|existing| existing.name.eq_ignore_ascii_case(workflow_tag))
+            .any(|existing| archivist_core::catalog_names_equal(&existing.name, workflow_tag))
         {
             tags.push(client.ensure_tag(workflow_tag).await?);
         }
@@ -542,15 +548,18 @@ pub(crate) async fn sync_paperless_inventory(
                 paperless_modified_at: archivist_db::parse_paperless_modified_at(
                     document.modified.as_deref(),
                 ),
-                has_ocr_completion_tag: tag_names
-                    .iter()
-                    .any(|tag| tag.eq_ignore_ascii_case(&settings.workflow.tags.completion_ocr)),
-                has_tagging_completion_tag: tag_names.iter().any(|tag| {
-                    tag.eq_ignore_ascii_case(&settings.workflow.tags.completion_tagging)
-                }),
-                has_full_completion_tag: tag_names.iter().any(|tag| {
-                    tag.eq_ignore_ascii_case(&settings.workflow.tags.completion_processed)
-                }),
+                has_ocr_completion_tag: settings
+                    .workflow
+                    .tags
+                    .has_completion(&tag_names, archivist_core::Stage::Ocr),
+                has_tagging_completion_tag: settings
+                    .workflow
+                    .tags
+                    .has_completion(&tag_names, archivist_core::Stage::Metadata),
+                has_full_completion_tag: settings
+                    .workflow
+                    .tags
+                    .has_completion(&tag_names, archivist_core::Stage::Apply),
             },
         )
         .await?;

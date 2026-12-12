@@ -285,8 +285,9 @@ pub(crate) async fn persist_chat_exchange(
     let answer = response.text.clone();
     let provider_name = response.provider.clone();
     let model = response.model.clone();
+    let mut tx = state.pool.begin().await?;
     let user_message_id = insert_document_chat_message(
-        &state.pool,
+        &mut *tx,
         session_id,
         "user",
         &prepared.question,
@@ -296,7 +297,7 @@ pub(crate) async fn persist_chat_exchange(
     )
     .await?;
     let assistant_message_id = insert_document_chat_message(
-        &state.pool,
+        &mut *tx,
         session_id,
         "assistant",
         &answer,
@@ -310,9 +311,9 @@ pub(crate) async fn persist_chat_exchange(
         })),
     )
     .await?;
-    insert_document_chat_sources(&state.pool, assistant_message_id, sources).await?;
-    append_audit(
-        &state.pool,
+    insert_document_chat_sources(&mut *tx, assistant_message_id, sources).await?;
+    archivist_db::append_audit_tx(
+        &mut tx,
         AuditEventInput {
             event_type: "chat.message_created".to_owned(),
             actor_type: prepared.actor_type.clone(),
@@ -340,6 +341,7 @@ pub(crate) async fn persist_chat_exchange(
         },
     )
     .await?;
+    tx.commit().await?;
 
     Ok(json!({
         "session_id": session_id,

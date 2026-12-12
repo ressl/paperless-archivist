@@ -595,6 +595,53 @@ async fn bulk_resolves_every_active_run_conflict_before_taking_the_audit_lock() 
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn startup_repairs_leave_superseded_runs_terminal() {
+    let Some((_guard, _url, pool)) = fresh_pool().await else {
+        return;
+    };
+    for (doc, initial) in [(5814, "failed"), (5815, "succeeded")] {
+        for (stages, status) in [
+            (vec![Stage::Ocr], initial),
+            (vec![Stage::Ocr, Stage::Metadata], "succeeded"),
+        ] {
+            let run = create_run_with_jobs(
+                &pool,
+                doc,
+                &stages,
+                ProcessingMode::ManualReview,
+                "repair-test",
+                "test",
+            )
+            .await
+            .unwrap();
+            sqlx::query("update jobs set status = $2, error_message = case when $2 = 'failed' then 'GGML_ASSERT test' end where run_id = $1")
+                .bind(run).bind(status).execute(&pool).await.unwrap();
+            sqlx::query("update pipeline_runs set status = $2, finished_at = now() where id = $1")
+                .bind(run)
+                .bind(status)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        requeue_vision_crashed_jobs(&pool)
+            .await
+            .unwrap()
+            .jobs_requeued,
+        0
+    );
+    assert_eq!(
+        backfill_metadata_stage_for_ocr_only_runs(&pool)
+            .await
+            .unwrap()
+            .jobs_inserted,
+        0
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn vision_requeue_reactivates_only_the_newest_terminal_run_per_document() {
     let Some((_guard, _url, pool)) = fresh_pool().await else {
         return;

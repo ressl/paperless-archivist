@@ -224,7 +224,42 @@ pub(crate) fn ai_response_token_usage(response: Option<&Value>) -> (i64, i64) {
     (input, output)
 }
 
+/// Record each successful, non-cached pipeline call as it returns, even
+/// when a later page or validation step prevents artifact creation.
+pub async fn record_provider_call(
+    pool: &DbPool,
+    job: &JobRecord,
+    purpose: &str,
+    provider: &str,
+    model: &str,
+    duration_ms: i32,
+    response: &Value,
+) -> Result<()> {
+    let (input, output) = ai_response_token_usage(Some(response));
+    sqlx::query(
+        "insert into ai_provider_calls
+           (run_id, job_id, stage, purpose, provider, model, duration_ms, input_tokens, output_tokens)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(job.run_id).bind(job.id).bind(job.stage.to_string()).bind(purpose)
+    .bind(provider).bind(model).bind(duration_ms).bind(input).bind(output)
+    .execute(pool).await?;
+    Ok(())
+}
+
 pub async fn insert_ai_artifact(pool: &DbPool, input: AiArtifactInput<'_>) -> Result<Uuid> {
+    insert_artifact(pool, input, false).await
+}
+
+pub async fn insert_metered_ai_artifact(pool: &DbPool, input: AiArtifactInput<'_>) -> Result<Uuid> {
+    insert_artifact(pool, input, true).await
+}
+
+async fn insert_artifact(
+    pool: &DbPool,
+    input: AiArtifactInput<'_>,
+    metered_separately: bool,
+) -> Result<Uuid> {
     // Token counters are read off the raw response before the storage-mode
     // redaction/summarization so they reflect what the provider reported.
     let (input_tokens, output_tokens) = ai_response_token_usage(input.response.as_ref());
@@ -239,9 +274,9 @@ pub async fn insert_ai_artifact(pool: &DbPool, input: AiArtifactInput<'_>) -> Re
         r#"
         insert into ai_artifacts (
           run_id, job_id, stage, provider, model, prompt_id, input_hash, request, response, normalized_output, duration_ms,
-          input_tokens, output_tokens
+          input_tokens, output_tokens, metered_separately
         )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
         returning id
         "#,
     )
@@ -258,6 +293,7 @@ pub async fn insert_ai_artifact(pool: &DbPool, input: AiArtifactInput<'_>) -> Re
     .bind(input.duration_ms)
     .bind(input_tokens)
     .bind(output_tokens)
+    .bind(metered_separately)
     .fetch_one(pool)
     .await?
     .try_get("id")?;

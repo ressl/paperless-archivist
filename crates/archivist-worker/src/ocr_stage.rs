@@ -5,7 +5,7 @@ use archivist_ai::{DEFAULT_OCR_SYSTEM_PROMPT, ImageInput, VisionRequest};
 use archivist_config::AppConfig;
 use archivist_core::{DocumentPatch, RuntimeSettings, Stage, detect_document_language};
 use archivist_db::{
-    AiArtifactInput, DbPool, JobRecord, get_active_prompt, insert_ai_artifact,
+    AiArtifactInput, DbPool, JobRecord, get_active_prompt, insert_metered_ai_artifact,
     record_document_language,
 };
 use archivist_ocr::{normalize_and_validate_ocr_pages, render_document_pages, strip_code_fences};
@@ -18,9 +18,32 @@ use crate::hash_bytes;
 use crate::job_supervisor::with_lease_keepalive;
 use crate::lease::{job_lease_seconds, lease_keepalive_interval};
 use crate::providers::{
-    build_vision_client, ollama_vision_num_ctx_for_provider, provider_for_stage,
+    StageProvider, build_vision_client, ollama_vision_num_ctx_for_provider, provider_for_stage,
     run_vision_with_fallback,
 };
+
+/// Cache identity covers the actual rendered input and effective request.
+fn page_cache_key(
+    archive: &str,
+    provider: &StageProvider,
+    request: &VisionRequest,
+    settings: &RuntimeSettings,
+) -> String {
+    let images: Vec<_> = request
+        .images
+        .iter()
+        .map(|image| (&image.mime_type, hash_bytes(&image.bytes)))
+        .collect();
+    let key = json!({
+        "version": 2, "archive": archive, "images": images,
+        "provider": provider.name, "kind": provider.kind, "base_url": provider.base_url,
+        "model": request.model, "prompt": request.prompt, "temperature": request.temperature,
+        "reasoning": request.reasoning_effort, "tokens": request.max_output_tokens,
+        "context": request.num_ctx, "fallback": settings.ai.fallback_vision_model,
+        "min_chars": settings.ocr.min_chars,
+    });
+    hash_bytes(key.to_string().as_bytes())
+}
 
 /// Sum per-page vision token usage across raw provider responses into
 /// `(input_tokens, output_tokens)`. Handles both wire shapes: OpenAI/Anthropic
@@ -83,7 +106,7 @@ pub(crate) async fn process_ocr(
                     .ocr_page_limit,
             )
             .await?;
-            anyhow::Ok((original, pages))
+            anyhow::Ok((original, pages, document))
         },
         || archivist_db::bump_job_lease(pool, job.id, lease_owner, lease_seconds),
         lease_keepalive_interval(lease_seconds),
@@ -97,7 +120,7 @@ pub(crate) async fn process_ocr(
         );
         return Ok(());
     };
-    let (original, pages) = setup?;
+    let (original, pages, document) = setup?;
     // The original download bytes (up to the download cap) are only needed for
     // rendering and the artifact input hash. Compute the hash now and drop the
     // bytes so they aren't held in memory for the whole per-page vision loop —
@@ -128,36 +151,10 @@ pub(crate) async fn process_ocr(
     let mut models_used: Vec<String> = Vec::new();
     let mut any_fallback_used = false;
     let mut pages_from_cache: u32 = 0;
+    let mut cache_writes = Vec::new();
+    let archive = paperless.archive_identity();
     let started = std::time::Instant::now();
     for (index, page) in pages.iter().enumerate() {
-        // v1.5.14 (#116): try the OCR page cache before re-running the
-        // vision model. Hit key is (document_id, page_index,
-        // sha256-of-rendered-bytes). The hash captures both the
-        // rendering config and the document content, so re-renders with
-        // identical config produce identical hashes and cached text is
-        // safe to reuse. Re-renders with different config (e.g. higher
-        // DPI) get a new hash and the LLM runs as before.
-        let page_hash = hash_bytes(&page.bytes);
-        if let Some(cached_text) = archivist_db::lookup_ocr_page_cache(
-            pool,
-            job.paperless_document_id,
-            index as i32,
-            &page_hash,
-        )
-        .await?
-        {
-            pages_from_cache += 1;
-            info!(
-                document_id = job.paperless_document_id,
-                page_index = index,
-                "served OCR page from cache, skipped vision call"
-            );
-            models_used.push("(cache)".to_owned());
-            texts.push(cached_text);
-            raw_responses.push(json!({"cached": true}));
-            continue;
-        }
-
         let page_prompt = prompt
             .as_ref()
             .map(|prompt| {
@@ -200,6 +197,27 @@ pub(crate) async fn process_ocr(
                 bytes: page.bytes.clone(),
             }],
         };
+        let page_hash = page_cache_key(&archive, &provider, &request, settings);
+        if let Some(cached_text) = archivist_db::lookup_ocr_page_cache(
+            pool,
+            job.paperless_document_id,
+            index as i32,
+            &page_hash,
+        )
+        .await?
+        {
+            pages_from_cache += 1;
+            info!(
+                document_id = job.paperless_document_id,
+                page_index = index,
+                "served OCR page from cache, skipped vision call"
+            );
+            models_used.push(provider.model.clone());
+            texts.push(cached_text);
+            raw_responses.push(json!({"cached": true}));
+            continue;
+        }
+
         let page_started = std::time::Instant::now();
         let Some((response, model_used, fallback_used)) = run_vision_with_fallback(
             pool,
@@ -216,6 +234,16 @@ pub(crate) async fn process_ocr(
         else {
             return Ok(());
         };
+        archivist_db::record_provider_call(
+            pool,
+            job,
+            "ocr_page",
+            &provider.name,
+            &model_used,
+            response.duration_ms,
+            &response.raw_response,
+        )
+        .await?;
         // Progress breadcrumb for the slow per-page vision calls — without this
         // the worker went silent for the whole OCR duration (only cache hits
         // logged), so a document stuck mid-OCR was invisible.
@@ -234,26 +262,10 @@ pub(crate) async fn process_ocr(
         // parser fixes also apply to cached pages and entities are never decoded twice.
         let page_text = strip_code_fences(&response.text);
 
-        // Cache the successful page-level OCR so a future retry / re-trigger
-        // doesn't pay for the vision call again. Cache write is best-effort:
-        // a failure here is logged but does not fail the OCR job.
-        if let Err(cache_error) = archivist_db::upsert_ocr_page_cache(
-            pool,
-            job.paperless_document_id,
-            index as i32,
-            &page_hash,
-            &page_text,
-            Some(&provider.name),
-            Some(&model_used),
-        )
-        .await
-        {
-            warn!(
-                document_id = job.paperless_document_id,
-                page_index = index,
-                error = %cache_error,
-                "OCR page-cache write failed; not blocking the job"
-            );
+        // A fallback is not a primary-model result. Let the next run try
+        // the configured model again rather than pinning an outage forever.
+        if !fallback_used {
+            cache_writes.push((index, page_hash));
         }
 
         models_used.push(model_used);
@@ -279,6 +291,23 @@ pub(crate) async fn process_ocr(
         }
     }
     let text = normalize_and_validate_ocr_pages(&texts, settings.ocr.min_chars)?;
+    // A short or malformed document must not poison subsequent retries.
+    for (index, hash) in cache_writes {
+        if let Err(error) = archivist_db::upsert_ocr_page_cache(
+            pool,
+            job.paperless_document_id,
+            index as i32,
+            &hash,
+            &texts[index],
+            Some(&provider.name),
+            Some(&models_used[index]),
+        )
+        .await
+        {
+            warn!(document_id = job.paperless_document_id, page_index = index, %error,
+                "OCR page-cache write failed");
+        }
+    }
     let language_detection = detect_document_language(&text);
     record_document_language(
         pool,
@@ -290,7 +319,7 @@ pub(crate) async fn process_ocr(
     )
     .await?;
 
-    insert_ai_artifact(
+    insert_metered_ai_artifact(
         pool,
         AiArtifactInput {
             run_id: job.run_id,
@@ -382,6 +411,7 @@ pub(crate) async fn process_ocr(
         paperless,
         settings,
         job,
+        &document,
         patch,
         Vec::new(),
         None,
@@ -393,6 +423,34 @@ pub(crate) async fn process_ocr(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ocr_cache_varies_with_model_prompt_and_provider() {
+        let settings = RuntimeSettings::default().normalized();
+        let mut provider = provider_for_stage(&settings, Stage::Ocr, true).unwrap();
+        let mut request = VisionRequest {
+            model: provider.model.clone(),
+            prompt: "read".into(),
+            temperature: 0.0,
+            images: vec![ImageInput {
+                mime_type: "image/png".into(),
+                bytes: vec![1, 2],
+            }],
+            num_ctx: None,
+            reasoning_effort: None,
+            max_output_tokens: None,
+        };
+        let first = page_cache_key("a", &provider, &request, &settings);
+        assert_ne!(first, page_cache_key("b", &provider, &request, &settings));
+        request.model.push_str("-other");
+        let second = page_cache_key("a", &provider, &request, &settings);
+        assert_ne!(first, second);
+        request.prompt.push('!');
+        let third = page_cache_key("a", &provider, &request, &settings);
+        assert_ne!(second, third);
+        provider.name.push('2');
+        assert_ne!(third, page_cache_key("a", &provider, &request, &settings));
+    }
 
     #[test]
     fn sum_vision_usage_handles_both_wire_shapes() {

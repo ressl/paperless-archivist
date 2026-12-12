@@ -25,47 +25,45 @@ fn completion_tag_reconcile_audit_records_applied_documents_on_partial_failure()
 
 #[test]
 fn completion_tag_reconcile_requires_all_stage_tags_and_missing_full_tag() {
-    let stage_tags = vec!["archivist-ocr".to_owned(), "archivist-tags".to_owned()];
+    let mut workflow = archivist_core::WorkflowSettings::default();
     let document_tags = vec!["Archivist-OCR".to_owned(), "archivist-tags".to_owned()];
-    assert!(completion_tag_reconcile_needed(
-        &document_tags,
-        &stage_tags,
-        "ai-processed",
-        false,
-    ));
-
-    let already_complete = vec![
-        "archivist-ocr".to_owned(),
-        "archivist-tags".to_owned(),
-        "AI-PROCESSED".to_owned(),
-    ];
-    assert!(!completion_tag_reconcile_needed(
-        &already_complete,
-        &stage_tags,
-        "ai-processed",
-        true,
-    ));
-
+    for marker in ["archivist-tags", "archivist-metadata"] {
+        let tags = ["Archivist-OCR".to_owned(), marker.to_owned()];
+        assert_eq!(
+            completion_tag_reconcile_needed(&tags, &workflow, false),
+            Some(CompletionEvidence::StageTags)
+        );
+    }
+    let mut already_complete = document_tags.clone();
+    already_complete.push("AI-PROCESSED".to_owned());
+    assert_eq!(
+        completion_tag_reconcile_needed(&already_complete, &workflow, true),
+        None
+    );
     let missing_stage = vec!["archivist-ocr".to_owned()];
-    assert!(!completion_tag_reconcile_needed(
-        &missing_stage,
-        &stage_tags,
-        "ai-processed",
-        false,
-    ));
-    assert!(completion_tag_reconcile_needed(
-        &missing_stage,
-        &stage_tags,
-        "ai-processed",
-        true,
-    ));
-
-    assert!(!completion_tag_reconcile_needed(
-        &document_tags,
-        &[],
-        "ai-processed",
-        true,
-    ));
+    assert_eq!(
+        completion_tag_reconcile_needed(&missing_stage, &workflow, false),
+        None
+    );
+    assert_eq!(
+        completion_tag_reconcile_needed(&missing_stage, &workflow, true),
+        Some(CompletionEvidence::Inventory)
+    );
+    workflow.tags.completion_metadata.clear();
+    workflow.tags.completion_tagging.clear();
+    assert_eq!(
+        completion_tag_reconcile_needed(&missing_stage, &workflow, false),
+        None
+    );
+    assert_eq!(
+        completion_tag_reconcile_needed(&missing_stage, &workflow, true),
+        Some(CompletionEvidence::Inventory)
+    );
+    workflow.enabled_stages.clear();
+    assert_eq!(
+        completion_tag_reconcile_needed(&document_tags, &workflow, true),
+        None
+    );
 }
 
 #[tokio::test]

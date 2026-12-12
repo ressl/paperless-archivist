@@ -129,8 +129,15 @@ pub(crate) fn not_configured(message: impl Into<String>) -> anyhow::Error {
     NotConfiguredError(message.into()).into()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("select a valid {0} before approving this review")]
+pub(crate) struct UnresolvedReviewChoice(pub(crate) &'static str);
+
 impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
+        if let Some(choice) = error.downcast_ref::<UnresolvedReviewChoice>() {
+            return Self::bad_request(choice.to_string());
+        }
         if error
             .downcast_ref::<archivist_apply::ApplyArchiveMismatch>()
             .is_some()

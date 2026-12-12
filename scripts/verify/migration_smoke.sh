@@ -7,15 +7,15 @@ NAME="${POSTGRES_CONTAINER_NAME:-paperless-archivist-migration-smoke-$$}"
 PASSWORD="${POSTGRES_PASSWORD:-archivist}"
 DATABASE="${POSTGRES_DB:-archivist}"
 USER="${POSTGRES_USER:-archivist}"
-STARTED_CONTAINER=false
+CONTAINER_ID=""
 RESULTS_FILE=""
 
 cleanup() {
   if [[ -n "$RESULTS_FILE" ]]; then
     rm -f "$RESULTS_FILE"
   fi
-  if [[ "$STARTED_CONTAINER" == true ]]; then
-    docker rm -f "$NAME" >/dev/null 2>&1 || true
+  if [[ -n "$CONTAINER_ID" ]]; then
+    docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
@@ -26,28 +26,29 @@ if [[ -z "${DATABASE_URL:-}" ]]; then
     exit 1
   }
 
-  docker run --pull=missing -d \
+  created_id="$(docker run --pull=missing -d \
     --name "$NAME" \
     -p 127.0.0.1::5432 \
     -e POSTGRES_PASSWORD="$PASSWORD" \
     -e POSTGRES_USER="$USER" \
     -e POSTGRES_DB="$DATABASE" \
-    "$IMAGE" >/dev/null
-  STARTED_CONTAINER=true
+    "$IMAGE")"
+  [[ -n "$created_id" ]] || exit 1
+  CONTAINER_ID="$created_id"
 
   for _ in $(seq 1 60); do
-    if docker exec "$NAME" pg_isready -U "$USER" -d "$DATABASE" >/dev/null 2>&1; then
+    if docker exec "$CONTAINER_ID" pg_isready -h 127.0.0.1 -U "$USER" -d "$DATABASE" >/dev/null 2>&1; then
       break
     fi
     sleep 1
   done
 
-  if ! docker exec "$NAME" pg_isready -U "$USER" -d "$DATABASE" >/dev/null 2>&1; then
+  if ! docker exec "$CONTAINER_ID" pg_isready -h 127.0.0.1 -U "$USER" -d "$DATABASE" >/dev/null 2>&1; then
     echo "PostgreSQL test container did not become ready" >&2
     exit 1
   fi
 
-  PORT="$(docker port "$NAME" 5432/tcp | sed 's/.*://')"
+  PORT="$(docker port "$CONTAINER_ID" 5432/tcp | sed 's/.*://')"
   export DATABASE_URL="postgres://${USER}:${PASSWORD}@127.0.0.1:${PORT}/${DATABASE}"
   DATABASE_MODE="${IMAGE} Docker container"
 else

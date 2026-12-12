@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { api, type InventoryItem, type InventoryQueryParams } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
 
@@ -48,7 +48,7 @@ vi.mock('../api/client', async () => {
         }
         return { items: [firstDocument], total: 2, offset: 0, limit: 500 };
       }),
-      bulkRerun: vi.fn(async (documentIds: number[]) => ({ queued: documentIds.length }))
+      bulkRerun: vi.fn(async (documentIds: number[]) => ({ queued: documentIds.length, created: documentIds.length, reused: 0 }))
     }
   };
 });
@@ -164,6 +164,25 @@ describe('<Inventory> selection query context', () => {
 
     expect(screen.queryByRole('checkbox', { name: 'Select document #99' })).not.toBeInTheDocument();
     expect(await screen.findByRole('checkbox', { name: 'Select document #2' })).not.toBeChecked();
+  });
+
+  it('does not reload a previous query after a delayed bulk response', async () => {
+    const firstCheckbox = await renderInventory();
+    type Result = Awaited<ReturnType<typeof api.bulkRerun>>;
+    let finish!: (result: Result) => void;
+    bulkRerunMock.mockReturnValueOnce(new Promise<Result>((resolve) => { finish = resolve; }));
+    fireEvent.click(firstCheckbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Re-run selected' }));
+    await confirmRerun();
+    await waitFor(() => expect(bulkRerunMock).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Failed OCR' }));
+    const second = await screen.findByRole('checkbox', { name: 'Select document #2' });
+    fireEvent.click(second);
+    inventoryMock.mockClear();
+    await act(async () => finish({ queued: 1, created: 0, reused: 1 }));
+    expect(inventoryMock).not.toHaveBeenCalled();
+    expect(second).toBeChecked();
+    expect(screen.queryByRole('checkbox', { name: 'Select document #1' })).not.toBeInTheDocument();
   });
 
   it('preserves visible selections across load more without selecting appended rows', async () => {

@@ -202,7 +202,9 @@ pub async fn upsert_inventory_item(
                       complete = excluded.has_full_completion_tag,
                       last_seen_at = now(),
                       updated_at = now()
-        where (document_inventory.title,
+        where (document_inventory.paperless_modified_at is null
+               or excluded.paperless_modified_at >= document_inventory.paperless_modified_at)
+          and (document_inventory.title,
                document_inventory.original_file_name,
                document_inventory.current_tags,
                document_inventory.current_tag_ids,
@@ -279,9 +281,11 @@ pub async fn update_paperless_sync_cursor(
         values ($1, now(), $2, $3, now())
         on conflict (archive_name)
         do update set last_sync_at = excluded.last_sync_at,
-                      last_delta_cursor = excluded.last_delta_cursor,
+                      last_delta_cursor = greatest(paperless_sync_state.last_delta_cursor, excluded.last_delta_cursor),
                       last_mode = excluded.last_mode,
                       updated_at = now()
+        where paperless_sync_state.last_delta_cursor is null
+           or paperless_sync_state.last_delta_cursor <= excluded.last_delta_cursor
         "#,
     )
     .bind(archive_name)
@@ -528,7 +532,7 @@ pub async fn named_entity_id_for_name(
     };
     // SAFETY: `table` is matched to a closed allow-list of literal table names above.
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "select id from {table} where lower(name) = lower($1)"
+        "select id from {table} where lower(name collate pg_unicode_fast) = lower($1::text collate pg_unicode_fast) order by (name = $1) desc, id limit 1"
     )))
     .bind(name)
     .fetch_optional(pool)
@@ -641,7 +645,11 @@ fn push_inventory_filters(builder: &mut QueryBuilder<Postgres>, query: &Inventor
         builder.push(" and paperless_document_id = ").push_bind(id);
     }
     if let Some(text) = query.q.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        let like = format!("%{}%", text);
+        let literal = text
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like = format!("%{literal}%");
         builder
             .push(" and (title ilike ")
             .push_bind(like.clone())

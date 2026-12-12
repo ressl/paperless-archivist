@@ -112,8 +112,8 @@ pub async fn list_document_chat_sessions(
         .collect()
 }
 
-pub async fn insert_document_chat_message(
-    pool: &DbPool,
+pub async fn insert_document_chat_message<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
     session_id: Uuid,
     role: &str,
     content: &str,
@@ -121,11 +121,18 @@ pub async fn insert_document_chat_message(
     model: Option<&str>,
     metadata: Option<Value>,
 ) -> Result<Uuid> {
-    let mut tx = pool.begin().await?;
+    let mut tx = executor.begin().await?;
+    // Serialize exchanges on the session. now() is constant throughout
+    // a transaction, so assign strictly increasing timestamps under the lock.
     let id = sqlx::query(
         r#"
-        insert into document_chat_messages (session_id, role, content, provider, model, metadata)
-        values ($1, $2, $3, $4, $5, $6)
+        with stamp as (
+          update document_chat_sessions
+             set updated_at = greatest(clock_timestamp(), updated_at + interval '1 microsecond')
+           where id = $1 returning updated_at
+        )
+        insert into document_chat_messages (session_id, role, content, provider, model, metadata, created_at)
+        select $1, $2, $3, $4, $5, $6, updated_at from stamp
         returning id
         "#,
     )
@@ -139,21 +146,16 @@ pub async fn insert_document_chat_message(
     .await?
     .try_get("id")?;
 
-    sqlx::query("update document_chat_sessions set updated_at = now() where id = $1")
-        .bind(session_id)
-        .execute(&mut *tx)
-        .await?;
-
     tx.commit().await?;
     Ok(id)
 }
 
-pub async fn insert_document_chat_sources(
-    pool: &DbPool,
+pub async fn insert_document_chat_sources<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
     message_id: Uuid,
     sources: &[DocumentChatSource],
 ) -> Result<()> {
-    let mut tx = pool.begin().await?;
+    let mut tx = executor.begin().await?;
     for source in sources {
         sqlx::query(
             r#"
@@ -250,7 +252,7 @@ pub async fn list_document_chat_messages(
         select id, session_id, role, content, provider, model, metadata, created_at
           from document_chat_messages
          where session_id = $1
-         order by created_at
+         order by created_at, id
         "#,
     )
     .bind(session_id)

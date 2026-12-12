@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use archivist_config::AppConfig;
 use archivist_core::ProcessingMode;
 use archivist_db::{
-    DbPool, claim_notification_delivery, get_backlog_counts, get_dashboard_live_status,
+    DbPool, claim_notification_delivery, current_hard_failure_count, get_backlog_counts,
     get_runtime_settings, resolve_secret,
 };
 use reqwest::Client as HttpClient;
@@ -50,12 +50,7 @@ pub(crate) async fn send_operational_notifications(
         .await?;
     }
 
-    let live = get_dashboard_live_status(pool, &settings).await?;
-    let hard_failures = live
-        .recent_failures
-        .iter()
-        .filter(|failure| failure.status == "failed" || failure.failure_kind == "failed")
-        .count() as i64;
+    let hard_failures = current_hard_failure_count(pool).await?;
     if hard_failures >= settings.notifications.repeated_failure_threshold
         && claim_notification_delivery(pool, "repeated_processing_failures", cooldown).await?
     {

@@ -34,6 +34,7 @@ pub(crate) struct CreatePromptRequest {
     pub(crate) content: String,
     pub(crate) output_schema: Option<Value>,
     pub(crate) activate: Option<bool>,
+    pub(crate) experiment_group: Option<String>,
 }
 
 pub(crate) async fn create_prompt_endpoint(
@@ -42,12 +43,20 @@ pub(crate) async fn create_prompt_endpoint(
     Json(request): Json<CreatePromptRequest>,
 ) -> ApiResult<Json<Value>> {
     let actor_id = auth.session_user_id()?;
-    let id = archivist_db::create_prompt(
+    if let Some(group) = request.experiment_group.as_deref()
+        && (request.stage != Stage::Metadata || !matches!(group, "A" | "B"))
+    {
+        return Err(ApiError::bad_request(
+            "experiment_group must be A or B for metadata prompts",
+        ));
+    }
+    let id = archivist_db::create_prompt_in_group(
         &state.pool,
         request.stage,
         &request.name,
         &request.content,
         request.output_schema,
+        request.experiment_group.as_deref(),
         actor_id,
     )
     .await?;
@@ -330,6 +339,7 @@ pub(crate) fn build_metadata_prompt_test_chat_request(
         &tags,
         &fields,
         &enabled,
+        archivist_ai::MetadataCatalogPolicy::from(settings),
         &language,
         tuning.max_tags as usize,
         settings.fields.max_fields,
@@ -341,6 +351,7 @@ pub(crate) fn build_metadata_prompt_test_chat_request(
         &tags,
         &field_names,
         &enabled,
+        archivist_ai::MetadataCatalogPolicy::from(settings),
         tuning.max_tags as usize,
         settings.fields.max_fields,
     );

@@ -146,21 +146,6 @@ fn unrestricted_safety(dry_run: bool) -> WorkflowSafetyStatus {
     }
 }
 
-fn live_failure(failure_kind: &str) -> DashboardLiveFailure {
-    DashboardLiveFailure {
-        id: Uuid::nil(),
-        run_id: Uuid::nil(),
-        paperless_document_id: 0,
-        stage: Stage::Ocr,
-        status: "failed".to_owned(),
-        failure_kind: failure_kind.to_owned(),
-        attempts: 1,
-        error_message: String::new(),
-        next_attempt_at: None,
-        updated_at: Utc::now(),
-    }
-}
-
 #[test]
 fn dashboard_comparison_subtracts_previous_window_and_uses_snapshot_when_present() {
     let counts = empty_counts(120, 80);
@@ -261,20 +246,8 @@ fn needs_attention_items_emit_one_entry_per_kind() {
         hourly_remaining: Some(2),  // <= ceil(100 * 0.1) = 10
         daily_remaining: Some(900), // 900 > 100 -> not below threshold
     };
-    let failures = vec![
-        live_failure("failed"),
-        live_failure("failed"),
-        live_failure("failed"),
-        live_failure("retry_scheduled"),
-    ];
-    let items = compose_needs_attention_items(
-        2,
-        1,
-        &safety,
-        &failures,
-        &BlockedQueuedCounts::default(),
-        &[],
-    );
+    let items =
+        compose_needs_attention_items(2, 1, &safety, 3, &BlockedQueuedCounts::default(), &[]);
     let kinds: Vec<&str> = items.iter().map(|i| i.kind.as_str()).collect();
     assert!(kinds.contains(&"stuck_runs"));
     assert!(kinds.contains(&"stale_leases"));
@@ -289,11 +262,7 @@ fn needs_attention_items_sort_critical_before_warning_before_info() {
         5,
         5,
         &unrestricted_safety(true),
-        &[
-            live_failure("failed"),
-            live_failure("failed"),
-            live_failure("failed"),
-        ],
+        3,
         &BlockedQueuedCounts::default(),
         &[],
     );
@@ -335,7 +304,7 @@ fn needs_attention_items_skips_provider_error_when_failures_are_below_threshold(
         0,
         0,
         &unrestricted_safety(false),
-        &[live_failure("failed"), live_failure("failed")],
+        2,
         &BlockedQueuedCounts::default(),
         &[],
     );
@@ -349,7 +318,7 @@ fn needs_attention_items_emit_blocked_jobs_when_present() {
         0,
         0,
         &unrestricted_safety(false),
-        &[],
+        0,
         &BlockedQueuedCounts {
             blocked_by_failed: 69,
             blocked_by_review: 24,
@@ -381,7 +350,7 @@ fn needs_attention_items_emit_provider_cooldown_when_active() {
         0,
         0,
         &unrestricted_safety(false),
-        &[],
+        0,
         &BlockedQueuedCounts::default(),
         &[cooldown],
     );

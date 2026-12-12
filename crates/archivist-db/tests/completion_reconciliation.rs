@@ -106,15 +106,14 @@ async fn completion_reconcile_guard_rechecks_after_candidate_selection() {
         .await
         .expect("recheck candidate under lock");
     assert!(
-        !reserved,
+        reserved.is_none(),
         "an active run created after candidate selection must cancel the write"
     );
 }
 
 /// #410: the reservation commits immediately (no advisory lock or pooled
-/// connection held across the Paperless PATCH), records the tag in the
-/// inventory so neither reconciliation nor the auto-selector pick the
-/// document again, and can be released when the Paperless write fails.
+/// connection held across the Paperless PATCH). A temporary lease excludes
+/// the document until success, release or expiry.
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn completion_reconcile_reservation_does_not_hold_locks_across_http() {
@@ -138,19 +137,18 @@ async fn completion_reconcile_reservation_does_not_hold_locks_across_http() {
     .expect("seed lock candidate");
 
     let stages = [Stage::Ocr, Stage::Metadata];
-    assert!(
-        reserve_completion_tag_reconcile(&pool, 11, &stages)
-            .await
-            .expect("reserve")
-    );
+    let initial = reserve_completion_tag_reconcile(&pool, 11, &stages)
+        .await
+        .expect("reserve")
+        .expect("first lease");
     let row = sqlx::query(
         "select has_full_completion_tag, complete from document_inventory where paperless_document_id = 11",
     )
     .fetch_one(&pool)
     .await
     .expect("inventory");
-    assert!(row.get::<bool, _>("has_full_completion_tag"));
-    assert!(row.get::<bool, _>("complete"));
+    assert!(!row.get::<bool, _>("has_full_completion_tag"));
+    assert!(!row.get::<bool, _>("complete"));
     assert!(
         completed_document_ids_missing_full_tag(&pool, &stages)
             .await
@@ -159,9 +157,10 @@ async fn completion_reconcile_reservation_does_not_hold_locks_across_http() {
     );
     // A second reservation for the same document is refused.
     assert!(
-        !reserve_completion_tag_reconcile(&pool, 11, &stages)
+        reserve_completion_tag_reconcile(&pool, 11, &stages)
             .await
             .expect("second reserve")
+            .is_none()
     );
     let queued = queue_missing_pipeline(
         &pool,
@@ -175,6 +174,28 @@ async fn completion_reconcile_reservation_does_not_hold_locks_across_http() {
     .await
     .expect("auto-selector");
     assert_eq!(queued, 0, "reserved document is not auto-selected");
+
+    sqlx::query("update document_inventory set completion_claim_until = now() - interval '1 second' where paperless_document_id = 11")
+        .execute(&pool).await.expect("expire interrupted reservation");
+    assert_eq!(
+        completed_document_ids_missing_full_tag(&pool, &stages)
+            .await
+            .unwrap(),
+        vec![11]
+    );
+    let claim = reserve_completion_tag_reconcile(&pool, 11, &stages)
+        .await
+        .unwrap()
+        .unwrap();
+    release_completion_tag_reservation(&pool, 11, initial)
+        .await
+        .expect("late release");
+    assert!(
+        reserve_completion_tag_reconcile(&pool, 11, &stages)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // No lock is held while the Paperless write would run: run creation for
     // the same document is not blocked.
@@ -193,7 +214,7 @@ async fn completion_reconcile_reservation_does_not_hold_locks_across_http() {
     .expect("run creation is not blocked by the reservation")
     .expect("run created");
 
-    release_completion_tag_reservation(&pool, 11)
+    release_completion_tag_reservation(&pool, 11, claim)
         .await
         .expect("release");
     let row = sqlx::query(

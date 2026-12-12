@@ -138,9 +138,9 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
       const date = new Date(value);
       if (!Number.isFinite(date.getTime())) return value;
       if (bucket === 'month') {
-        return new Intl.DateTimeFormat(locale, { month: 'short', year: '2-digit' }).format(date);
+        return new Intl.DateTimeFormat(locale, { timeZone: 'UTC', month: 'short', year: '2-digit' }).format(date);
       }
-      return new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric' }).format(date);
+      return new Intl.DateTimeFormat(locale, { timeZone: 'UTC', month: 'short', day: 'numeric' }).format(date);
     },
     [bucket, locale]
   );
@@ -239,7 +239,8 @@ export function Statistics({ setError }: { setError: (error: string | null) => v
 
       {loading && !data ? (
         <p className="empty-state">{t('stats.loading')}</p>
-      ) : data && data.summary.request_count === 0 ? (
+      ) : data && data.summary.request_count === 0 && data.summary.jobs_failed === 0 &&
+          data.summary.jobs_succeeded === 0 && data.summary.jobs_cancelled === 0 ? (
         <p className="empty-state">{t('stats.empty')}</p>
       ) : data ? (
         <>

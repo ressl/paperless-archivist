@@ -88,10 +88,7 @@ fn is_ssrf_dangerous_ipv6(ip: Ipv6Addr) -> bool {
     }
     let segments = ip.segments();
     // Link-local fe80::/10 — same metadata/IMDS reasoning as v4.
-    if (segments[0] & 0xffc0) == 0xfe80 {
-        return true;
-    }
-    false
+    (segments[0] & 0xffc0) == 0xfe80
 }
 
 #[cfg(test)]

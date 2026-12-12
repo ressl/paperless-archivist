@@ -175,12 +175,7 @@ pub(crate) fn compute_field_outcome(
     settings: &RuntimeSettings,
     llm_suggestion: Option<&Value>,
 ) -> FieldOutcome {
-    // Filter review_items down to entries whose suggested_patch carries
-    // `standard_metadata.field == <field>`. Worker code always sets this
-    // attribute when creating per-field review items in the consolidated
-    // metadata stage; legacy v1.3 per-field review items don't, but those
-    // use a per-stage suggested_patch shape that the diagnostic frontend
-    // already cannot render — so dropping them here is the correct fallback.
+    // A validated manual review can hold several fields in a single patch.
     let matching: Vec<&MetadataReviewItem> = review_items
         .iter()
         .copied()
@@ -199,17 +194,12 @@ pub(crate) fn compute_field_outcome(
         .and_then(Value::as_f64);
 
     // ---- Branch 1: a review_item exists for this field. ------------------
-    // Order of statuses matters: when multiple review_items exist for the
-    // same field (the worker writes one per validation outcome plus an
-    // `auto_validated` companion for the operator-review path), prefer the
-    // most informative status: rejected > approved > applied > pending >
-    // edited. This keeps the diagnostic surfacing the operator's final
-    // decision even when the apply-time row lingers.
+    // Approval and editing are reversible decisions until the apply succeeds.
     if !matching.is_empty() {
         let chosen = pick_review_item(&matching);
         let warnings = warnings_from_value(&chosen.validation_warnings);
         return match chosen.status.as_str() {
-            "pending" => FieldOutcome {
+            "pending" | "approved" | "edited" | "applying" => FieldOutcome {
                 field,
                 outcome: "review",
                 value: review_item_value(field, chosen).unwrap_or_else(|| suggestion_value.clone()),
@@ -217,7 +207,7 @@ pub(crate) fn compute_field_outcome(
                 reason: classify_review_reason(&warnings),
                 warnings,
             },
-            "approved" | "applied" | "edited" => FieldOutcome {
+            "applied" => FieldOutcome {
                 field,
                 outcome: "applied",
                 value: review_item_value(field, chosen).unwrap_or_else(|| suggestion_value.clone()),
@@ -248,6 +238,7 @@ pub(crate) fn compute_field_outcome(
 
     // ---- Branch 2: audit `after` payload carries this field. -------------
     if let Some(audit) = audit
+        && audit.outcome == "success"
         && let Some(after) = audit.after.as_ref().and_then(Value::as_object)
         && after.contains_key(field.audit_key())
     {
@@ -309,16 +300,24 @@ pub(crate) fn compute_field_outcome(
     }
 }
 
-/// Returns whether the review_item's `suggested_patch.standard_metadata.field`
-/// matches the requested metadata field.
+/// An explicit field identifies a single-field review. Composite reviews
+/// instead carry Paperless keys and possibly deferred catalog additions.
 pub(crate) fn review_item_targets_field(item: &MetadataReviewItem, field: MetadataField) -> bool {
-    item.suggested_patch
-        .as_object()
-        .and_then(|object| object.get("standard_metadata"))
-        .and_then(Value::as_object)
-        .and_then(|object| object.get("field"))
+    if item.stage != "metadata" && item.stage != field.as_str() {
+        return false;
+    }
+    let patch = item.edited_patch.as_ref().unwrap_or(&item.suggested_patch);
+    if let Some(name) = patch
+        .pointer("/standard_metadata/field")
         .and_then(Value::as_str)
-        == Some(field.as_str())
+    {
+        return name == field.as_str();
+    }
+    patch.get(field.audit_key()).is_some()
+        || patch
+            .get(archivist_apply::PENDING_NEW_OBJECTS_KEY)
+            .and_then(|pending| pending.get(field.audit_key()))
+            .is_some()
 }
 
 /// Pick the most informative review_item from a set keyed to the same field.
@@ -327,10 +326,9 @@ pub(crate) fn pick_review_item<'a>(items: &[&'a MetadataReviewItem]) -> &'a Meta
     let priority = |status: &str| -> u8 {
         match status {
             "rejected" => 5,
-            "approved" => 4,
-            "applied" => 3,
+            "applied" => 4,
+            "applying" | "approved" | "edited" => 3,
             "pending" => 2,
-            "edited" => 1,
             _ => 0,
         }
     };
@@ -362,7 +360,17 @@ pub(crate) fn review_item_confidence(item: &MetadataReviewItem) -> Option<f64> {
 /// shape doesn't match what the worker writes; callers fall back to the LLM
 /// suggestion in that case.
 pub(crate) fn review_item_value(field: MetadataField, item: &MetadataReviewItem) -> Option<Value> {
-    let object = item.suggested_patch.as_object()?;
+    let object = item
+        .edited_patch
+        .as_ref()
+        .unwrap_or(&item.suggested_patch)
+        .as_object()?;
+    if item.edited_patch.is_some()
+        && let Some(value) = object.get(field.audit_key())
+    {
+        return Some(value.clone());
+    }
+    let pending = object.get(archivist_apply::PENDING_NEW_OBJECTS_KEY);
     // Prefer the human-readable `suggested_name` / `suggested_date` /
     // `suggested_names` from `standard_metadata` so the UI shows names
     // rather than ID integers. Falls back to the raw patch fields for
@@ -373,7 +381,8 @@ pub(crate) fn review_item_value(field: MetadataField, item: &MetadataReviewItem)
         MetadataField::Correspondent => standard
             .and_then(|s| s.get("suggested_name"))
             .cloned()
-            .or_else(|| object.get("correspondent").cloned()),
+            .or_else(|| object.get("correspondent").cloned())
+            .or_else(|| pending?.get("correspondent").cloned()),
         MetadataField::DocumentType => standard
             .and_then(|s| s.get("suggested_name"))
             .cloned()
@@ -385,7 +394,8 @@ pub(crate) fn review_item_value(field: MetadataField, item: &MetadataReviewItem)
         MetadataField::Tags => standard
             .and_then(|s| s.get("suggested_names"))
             .cloned()
-            .or_else(|| object.get("tags").cloned()),
+            .or_else(|| object.get("tags").cloned())
+            .or_else(|| pending?.get("tags").cloned()),
         MetadataField::Fields => standard
             .and_then(|s| s.get("suggested_names"))
             .cloned()
@@ -698,12 +708,54 @@ mod metadata_trace_tests {
         assert_eq!(outcome.warnings.len(), 1);
     }
 
-    // -------- Branch 1b: review_item status == approved → applied -------
     #[test]
-    fn approved_review_item_yields_applied_outcome_with_value() {
+    fn composite_review_tracks_each_field_and_the_edited_value_until_written() {
+        let mut item = review_item(MetadataField::Title, "approved", json!({}));
+        item.suggested_patch = json!({
+            "title": "Original", "created": "2026-04-15", "custom_fields": [],
+            "archivist_new_objects": {"correspondent": "New Co", "tags": ["new"]}
+        });
+        for field in MetadataField::all() {
+            assert_eq!(
+                review_item_targets_field(&item, field),
+                field != MetadataField::DocumentType
+            );
+        }
+        assert_eq!(
+            review_item_value(MetadataField::Correspondent, &item),
+            Some(json!("New Co"))
+        );
+        item.edited_patch = Some(json!({"title": "Updated"}));
+        for status in ["approved", "edited", "applying", "applied"] {
+            item.status = status.to_owned();
+            let outcome = compute_field_outcome(
+                MetadataField::Title,
+                &[&item],
+                None,
+                &empty_current_state(),
+                &baseline_settings(),
+                None,
+            );
+            assert_eq!(
+                outcome.outcome,
+                if status == "applied" {
+                    "applied"
+                } else {
+                    "review"
+                }
+            );
+            assert_eq!(outcome.value, json!("Updated"));
+        }
+        assert!(!review_item_targets_field(&item, MetadataField::Fields));
+        item.stage = "ocr".to_owned();
+        assert!(!review_item_targets_field(&item, MetadataField::Title));
+    }
+
+    #[test]
+    fn applied_review_item_yields_applied_outcome_with_value() {
         let item = review_item(
             MetadataField::Title,
-            "approved",
+            "applied",
             json!({
                 "title": "Invoice 2026-04 Acme",
                 "standard_metadata": { "field": "title", "auto_validated": true }

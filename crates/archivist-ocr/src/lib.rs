@@ -171,7 +171,11 @@ async fn render_pdf_with_pdftoppm(
 
     // Disk-fill guard: reject a pathological MediaBox before pdftoppm renders
     // it to a giant raster. #297
-    reject_oversized_pages(&input, page_limit).await?;
+    let total_pages = reject_oversized_pages(&input, page_limit).await?;
+    anyhow::ensure!(
+        total_pages <= usize::from(page_limit),
+        "PDF has {total_pages} pages, exceeding the OCR page limit of {page_limit}. Increase the limit to process the complete document"
+    );
 
     let render_budget =
         PDF_RENDER_BASE_BUDGET + PDF_RENDER_PER_PAGE_BUDGET.saturating_mul(u32::from(page_limit));
@@ -228,7 +232,18 @@ async fn render_pdf_with_pdftoppm(
             });
         }
     }
-    pages.sort_by(|a, b| a.path.cmp(&b.path));
+    anyhow::ensure!(
+        pages.len() == total_pages,
+        "incomplete PDF rendering: expected {total_pages} pages, got {}",
+        pages.len()
+    );
+    pages.sort_by_key(|page| {
+        page.path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.strip_prefix("page-"))
+            .and_then(|n| n.parse::<usize>().ok())
+    });
     debug!(
         pages = pages.len(),
         dpi = PDF_RENDER_DPI,
@@ -240,16 +255,16 @@ async fn render_pdf_with_pdftoppm(
 /// Probe page geometry with `pdfinfo` and reject the document if any page in
 /// the rendered range (`1..=page_limit`) would rasterize beyond
 /// [`MAX_RENDER_PIXELS_LONG_SIDE`] at [`PDF_RENDER_DPI`]. This stops a
-/// giant-MediaBox disk-fill bomb before pdftoppm writes the raster. If
-/// `pdfinfo` is unavailable or can't parse the file (e.g. encrypted/corrupt),
-/// we let pdftoppm surface the real error rather than blocking here. #297
-async fn reject_oversized_pages(input: &Path, page_limit: u16) -> Result<()> {
+/// giant-MediaBox disk-fill bomb before pdftoppm writes the raster.
+/// The total page count is required because OCR replaces the entire body.
+async fn reject_oversized_pages(input: &Path, page_limit: u16) -> Result<usize> {
     // Without -f/-l pdfinfo reports only page 1, so an oversized page 2..N
     // slipped past the cap even though pdftoppm still rendered it. Probe
     // exactly the range pdftoppm will rasterize; pdfinfo clamps -l beyond the
     // page count and the parser handles the per-page `Page N size:` lines. #309
     let probe = output_with_timeout(
         Command::new("pdfinfo")
+            .env("LC_ALL", "C")
             .arg("-f")
             .arg("1")
             .arg("-l")
@@ -266,19 +281,16 @@ async fn reject_oversized_pages(input: &Path, page_limit: u16) -> Result<()> {
                 "pdfinfo timed out after {PDFINFO_TIMEOUT:?} probing the PDF"
             ));
         }
-        // pdfinfo missing from the image: skip the pre-check rather than fail
-        // every render; the byte cap + /tmp sizeLimit still bound the blast.
-        Err(error) => {
-            warn!(%error, "pdfinfo unavailable; skipping render pixel pre-check");
-            return Ok(());
-        }
+        Err(error) => return Err(error).context("run pdfinfo to verify the full document"),
     };
-    if !output.status.success() {
-        return Ok(());
-    }
+    anyhow::ensure!(
+        output.status.success(),
+        "pdfinfo failed to inspect the complete PDF"
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let pages = pdfinfo_page_count(&stdout).context("pdfinfo did not return a valid page count")?;
     let Some(long_side_pts) = pdfinfo_max_page_long_side_pts(&stdout) else {
-        return Ok(());
+        return Ok(pages);
     };
     let long_side_px = (long_side_pts / 72.0 * f64::from(PDF_RENDER_DPI)) as u64;
     if long_side_px > MAX_RENDER_PIXELS_LONG_SIDE {
@@ -286,7 +298,13 @@ async fn reject_oversized_pages(input: &Path, page_limit: u16) -> Result<()> {
             "PDF page is {long_side_px}px on the long side at {PDF_RENDER_DPI} DPI, exceeding the {MAX_RENDER_PIXELS_LONG_SIDE}px render cap"
         ));
     }
-    Ok(())
+    Ok(pages)
+}
+
+fn pdfinfo_page_count(info: &str) -> Option<usize> {
+    let mut counts = info.lines().filter_map(|line| line.strip_prefix("Pages:"));
+    let count = counts.next()?.trim().parse::<usize>().ok()?;
+    (count > 0 && counts.next().is_none()).then_some(count)
 }
 
 /// Parse the largest page long-side (in PDF points) from `pdfinfo` output.
@@ -684,6 +702,27 @@ mod tests {
     }
 
     #[test]
+    fn whole_document_ocr_requires_a_unique_positive_page_count() {
+        assert_eq!(
+            pdfinfo_page_count("Pages:  10\nPage 1 size: 10 x 12 pts"),
+            Some(10)
+        );
+        for bad in ["", "Pages: 0", "Pages: unknown", "Pages: 1\nPages: 3"] {
+            assert_eq!(pdfinfo_page_count(bad), None);
+        }
+        let text = normalize_and_validate_ocr_pages(
+            &[
+                "<table><caption>Invoice 4711</caption><tr><td>Example</td></tr></table>"
+                    .to_owned(),
+            ],
+            1,
+        )
+        .unwrap();
+        assert!(text.contains("Invoice 4711"));
+        assert!(text.contains("Example"));
+    }
+
+    #[test]
     fn pdfinfo_page_size_parses_single_and_multi_page() {
         // Single "Page size:" line (uniform pages).
         let a4 =
@@ -732,8 +771,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_trailing_page_is_rejected_within_the_render_range() {
         // #309: the probe must cover every page pdftoppm will render, not just
-        // page 1. Skipped when poppler is not installed (the production guard
-        // itself degrades to a no-op in that case, so there is nothing to test).
+        // page 1. Skipped when poppler is not installed.
         if Command::new("pdfinfo").arg("-v").output().await.is_err() {
             eprintln!("pdfinfo not installed; skipping render-range probe test");
             return;
@@ -821,6 +859,10 @@ mod tests {
             return;
         }
         let pdf = two_page_pdf("0 0 595 842");
+        let err = render_document_pages(&pdf, Some("doc.pdf"), 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("OCR page limit"));
         for name in ["scan.jpg", "letter.docx", "fax.tiff"] {
             let pages = render_document_pages(&pdf, Some(name), 2)
                 .await

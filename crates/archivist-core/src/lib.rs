@@ -283,12 +283,17 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// Default stage sequence for NEW runs created after v1.4.0. Selectors and the
-    /// `create_run_with_jobs` callers should use this list. In-flight runs queued before v1.4.0
-    /// keep their stamped `pipeline_runs.stages` sequence and the worker continues to dispatch
-    /// the legacy per-field variants.
+    /// Stages that can be scheduled for a document, in dependency order.
     pub fn all_business_stages() -> Vec<Self> {
         vec![Self::Ocr, Self::Metadata]
+    }
+
+    /// Preserve dependency order regardless of the caller's order or duplicates.
+    pub fn business_sequence(stages: &[Self]) -> Vec<Self> {
+        Self::all_business_stages()
+            .into_iter()
+            .filter(|stage| stages.contains(stage))
+            .collect()
     }
 
     pub fn completion_key(self) -> &'static str {
@@ -666,7 +671,7 @@ fn default_completion_metadata_tag() -> String {
 
 impl WorkflowTags {
     pub fn all(&self) -> Vec<&str> {
-        vec![
+        let tags: Vec<&str> = vec![
             &self.trigger_process,
             &self.trigger_ocr,
             &self.trigger_tags,
@@ -688,7 +693,10 @@ impl WorkflowTags {
             &self.failed,
             &self.failed_ocr,
             &self.failed_tagging,
-        ]
+        ];
+        tags.into_iter()
+            .filter(|tag| !tag.trim().is_empty())
+            .collect()
     }
 
     pub fn is_workflow_tag(&self, tag_name: &str) -> bool {
@@ -699,10 +707,19 @@ impl WorkflowTags {
 
     pub fn completion_tag_for_stage(&self, stage: Stage) -> Option<&str> {
         match stage {
-            Stage::Ocr => Some(&self.completion_ocr),
-            Stage::Metadata => Some(&self.completion_metadata),
-            Stage::Apply => Some(&self.completion_processed),
+            Stage::Ocr => Some(self.completion_ocr.as_str()),
+            Stage::Metadata => Some(self.completion_metadata.as_str()),
+            Stage::Apply => Some(self.completion_processed.as_str()),
         }
+        .filter(|name| !name.trim().is_empty())
+    }
+
+    pub fn has_completion(&self, names: &[String], stage: Stage) -> bool {
+        let has = |tag: &str| {
+            !tag.trim().is_empty() && names.iter().any(|name| catalog_names_equal(name, tag))
+        };
+        self.completion_tag_for_stage(stage).is_some_and(has)
+            || (stage == Stage::Metadata && has(&self.completion_tagging))
     }
 
     pub fn trigger_tag_for_stage(&self, stage: Stage) -> Option<&str> {
@@ -753,14 +770,15 @@ impl WorkflowTags {
     pub fn stages_requested_by_tags(&self, tag_names: &[String]) -> Vec<Stage> {
         let normalized: HashSet<String> = tag_names
             .iter()
-            .map(|tag| tag.to_ascii_lowercase())
+            .filter(|tag| !tag.trim().is_empty())
+            .map(|tag| fold_catalog_name(tag))
             .collect();
         let mut stages = HashSet::new();
 
-        if normalized.contains(&self.trigger_process.to_ascii_lowercase()) {
+        if normalized.contains(&fold_catalog_name(&self.trigger_process)) {
             stages.extend(Stage::all_business_stages());
         }
-        if normalized.contains(&self.trigger_ocr.to_ascii_lowercase()) {
+        if normalized.contains(&fold_catalog_name(&self.trigger_ocr)) {
             stages.insert(Stage::Ocr);
         }
         // In v1.4.0+ any per-field trigger tag funnels into the consolidated metadata stage —
@@ -774,7 +792,7 @@ impl WorkflowTags {
             &self.trigger_document_date,
             &self.trigger_fields,
         ] {
-            if normalized.contains(&legacy_trigger.to_ascii_lowercase()) {
+            if normalized.contains(&fold_catalog_name(legacy_trigger)) {
                 stages.insert(Stage::Metadata);
             }
         }
@@ -788,6 +806,9 @@ impl WorkflowTags {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeSettings {
+    /// Returned by GET. Clients echo this version on a full settings save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<Uuid>,
     #[serde(default)]
     pub paperless: PaperlessSettings,
     #[serde(default)]
@@ -979,10 +1000,12 @@ impl RuntimeSettings {
                     .ai
                     .providers
                     .iter()
-                    .find(|provider| provider.name == name)
-                && let Some(override_pages) = provider.tuning.ocr_page_limit
+                    .find(|provider| provider.name.eq_ignore_ascii_case(name))
             {
-                resolved.ocr_page_limit = override_pages;
+                resolved.ocr_page_limit = provider
+                    .tuning
+                    .ocr_page_limit
+                    .unwrap_or(self.ocr.page_limit);
             }
         }
         resolved
@@ -990,6 +1013,9 @@ impl RuntimeSettings {
 
     fn resolve_tuning(&self, active: Option<&AiProviderSettings>) -> EffectiveTuning {
         let tuning = active.map(|provider| &provider.tuning);
+        let metadata_threshold = tuning
+            .and_then(|t| t.metadata_confidence_threshold)
+            .unwrap_or(self.metadata.confidence_threshold);
         let pick_string = |get: fn(&ProviderTuning) -> Option<&String>| -> Option<String> {
             tuning
                 .and_then(get)
@@ -1037,27 +1063,31 @@ impl RuntimeSettings {
             daily_document_limit: tuning
                 .and_then(|tuning| tuning.daily_document_limit)
                 .or(self.workflow.daily_document_limit),
-            metadata_confidence_threshold: tuning
-                .and_then(|tuning| tuning.metadata_confidence_threshold)
-                .unwrap_or(self.metadata.confidence_threshold),
+            metadata_confidence_threshold: metadata_threshold,
             title_confidence_threshold: tuning
                 .and_then(|tuning| tuning.title_confidence_threshold)
-                .unwrap_or_else(|| self.metadata.effective_title_threshold()),
+                .or(self.metadata.title_confidence_threshold)
+                .unwrap_or(metadata_threshold),
             correspondent_confidence_threshold: tuning
                 .and_then(|tuning| tuning.correspondent_confidence_threshold)
-                .unwrap_or_else(|| self.metadata.effective_correspondent_threshold()),
+                .or(self.metadata.correspondent_confidence_threshold)
+                .unwrap_or(metadata_threshold),
             document_type_confidence_threshold: tuning
                 .and_then(|tuning| tuning.document_type_confidence_threshold)
-                .unwrap_or_else(|| self.metadata.effective_document_type_threshold()),
+                .or(self.metadata.document_type_confidence_threshold)
+                .unwrap_or(metadata_threshold),
             document_date_confidence_threshold: tuning
                 .and_then(|tuning| tuning.document_date_confidence_threshold)
-                .unwrap_or_else(|| self.metadata.effective_document_date_threshold()),
+                .or(self.metadata.document_date_confidence_threshold)
+                .unwrap_or(metadata_threshold),
             tags_confidence_threshold: tuning
                 .and_then(|tuning| tuning.tags_confidence_threshold)
-                .unwrap_or_else(|| self.metadata.effective_tags_threshold()),
+                .or(self.metadata.tags_confidence_threshold)
+                .unwrap_or(metadata_threshold),
             fields_confidence_threshold: tuning
                 .and_then(|tuning| tuning.fields_confidence_threshold)
-                .unwrap_or_else(|| self.metadata.effective_fields_threshold()),
+                .or(self.metadata.fields_confidence_threshold)
+                .unwrap_or(metadata_threshold),
             max_tags: tuning
                 .and_then(|tuning| tuning.max_tags)
                 .unwrap_or(self.tagging.max_tags as u32),
@@ -1303,6 +1333,33 @@ impl PaperlessSettings {
         self.archive_profiles
             .dedup_by(|left, right| left.name.eq_ignore_ascii_case(&right.name));
         self
+    }
+
+    /// The single profile synthesized for installations that used the
+    /// original global URL and token follows edits to those defaults.
+    pub fn mirrors_global_connection(&self) -> bool {
+        self.archive_profiles.len() == 1
+            && self.active_profile().is_some_and(|profile| {
+                profile.base_url == self.base_url
+                    && (profile.token_secret_id.is_none()
+                        || profile.token_secret_id == self.token_secret_id)
+            })
+    }
+
+    pub fn sync_legacy_profile(&mut self, before: &Self) {
+        if before.mirrors_global_connection()
+            && self.archive_profiles.len() == 1
+            && self
+                .active_archive
+                .eq_ignore_ascii_case(&before.active_archive)
+            && self.active_profile().is_some_and(|p| {
+                p.base_url == before.base_url
+                    && p.token_secret_id == before.archive_profiles[0].token_secret_id
+            })
+        {
+            self.archive_profiles[0].base_url.clone_from(&self.base_url);
+            self.archive_profiles[0].token_secret_id = None;
+        }
     }
 
     /// The enabled profile named by `active_archive`, if any.
@@ -2205,8 +2262,8 @@ impl MetadataRetryOverrides {
     pub fn from_job_payload(payload: &Value) -> Option<Self> {
         let raw = payload.get(METADATA_RETRY_OVERRIDES_KEY)?;
         let parsed: Self = serde_json::from_value(raw.clone()).ok()?;
-        let parsed = parsed.normalized();
-        (!parsed.is_empty()).then_some(parsed)
+        // An empty override still identifies a human-requested retry.
+        Some(parsed.normalized())
     }
 
     /// Validate provider and model against the runtime settings: the provider
@@ -2258,11 +2315,15 @@ impl MetadataRetryOverrides {
         // A provider switch without an explicit model uses that provider's
         // default; keeping the old stage model would pair it with the wrong
         // provider.
-        let model = match (&self.model, &self.provider_name) {
-            (Some(model), _) => model.clone(),
-            (None, Some(_)) => String::new(),
-            (None, None) => current.map(|entry| entry.model).unwrap_or_default(),
-        };
+        let model = self
+            .model
+            .clone()
+            .or_else(|| {
+                current
+                    .filter(|entry| entry.provider.eq_ignore_ascii_case(&provider))
+                    .map(|entry| entry.model)
+            })
+            .unwrap_or_default();
         settings
             .ai
             .stage_models
@@ -2377,7 +2438,7 @@ mod metadata_retry_override_tests {
     }
 
     #[test]
-    fn payload_round_trip_ignores_blank_and_malformed_values() {
+    fn payload_round_trip_preserves_manual_retry_even_without_overrides() {
         assert_eq!(MetadataRetryOverrides::from_job_payload(&json!({})), None);
         assert_eq!(
             MetadataRetryOverrides::from_job_payload(&json!({ "retry_overrides": "nope" })),
@@ -2387,7 +2448,7 @@ mod metadata_retry_override_tests {
             MetadataRetryOverrides::from_job_payload(
                 &json!({ "retry_overrides": { "provider_name": " ", "model": "" } })
             ),
-            None
+            Some(MetadataRetryOverrides::default())
         );
         let parsed = MetadataRetryOverrides::from_job_payload(
             &json!({ "retry_overrides": { "provider_name": " cloud ", "model": "m1" } }),
@@ -2395,6 +2456,31 @@ mod metadata_retry_override_tests {
         .expect("overrides");
         assert_eq!(parsed.provider_name.as_deref(), Some("cloud"));
         assert_eq!(parsed.model.as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn retrying_same_provider_uses_advertised_stage_model() {
+        let mut base = settings();
+        base.ai.stage_models.push(StageModelOverride {
+            stage: Stage::Metadata,
+            provider: "cloud".into(),
+            model: "stage-model".into(),
+        });
+        for payload in [json!({}), json!({"provider_name":"cloud"})] {
+            let applied =
+                MetadataRetryOverrides::from_job_payload(&json!({"retry_overrides":payload}))
+                    .unwrap()
+                    .apply_to_settings(&base);
+            assert_eq!(applied.workflow.mode, ProcessingMode::ManualReview);
+            assert_eq!(
+                applied.ai.model_for_stage_provider(
+                    &applied.ai.providers[1],
+                    Stage::Metadata,
+                    false
+                ),
+                "stage-model"
+            );
+        }
     }
 
     #[test]
@@ -2864,6 +2950,7 @@ impl Default for WorkflowSettings {
 
 impl WorkflowSettings {
     pub fn normalized(mut self) -> Self {
+        self.enabled_stages = Stage::business_sequence(&self.enabled_stages);
         self.hourly_document_limit = normalized_optional_limit(self.hourly_document_limit);
         self.daily_document_limit = normalized_optional_limit(self.daily_document_limit);
         self
@@ -3230,16 +3317,16 @@ impl FieldSettings {
         self.mappings
             .retain(|mapping| !mapping.field_name.trim().is_empty());
         self.mappings
-            .sort_by_key(|mapping| mapping.field_name.to_ascii_lowercase());
+            .sort_by_key(|mapping| fold_catalog_name(&mapping.field_name));
         self.mappings
-            .dedup_by(|left, right| left.field_name.eq_ignore_ascii_case(&right.field_name));
+            .dedup_by(|left, right| catalog_names_equal(&left.field_name, &right.field_name));
         self
     }
 
     pub fn field_enabled(&self, field_name: &str) -> bool {
         self.mappings
             .iter()
-            .find(|mapping| mapping.field_name.eq_ignore_ascii_case(field_name))
+            .find(|mapping| catalog_names_equal(&mapping.field_name, field_name))
             .map(|mapping| mapping.enabled)
             .unwrap_or(true)
     }
@@ -3556,33 +3643,39 @@ pub fn document_date_has_anchor(date_iso: &str, ocr_text: &str) -> bool {
         parsed.format("%-d.%-m.%y").to_string(),
     ];
     let text_lower = ocr_text.to_lowercase();
-    for rendering in renderings.iter() {
-        let rendering_lower = rendering.to_lowercase();
-        let mut start = 0usize;
-        while let Some(pos) = text_lower[start..].find(&rendering_lower) {
-            let abs_pos = start + pos;
-            // DOCUMENT_DATE_ANCHOR_WINDOW is in *bytes*, not chars — naive
-            // arithmetic lands inside a UTF-8 sequence (e.g. `ä` = 2 bytes)
-            // on multilingual OCR text and the slice below panics. Snap
-            // both ends to char boundaries before indexing.
-            let window_start = previous_char_boundary(
-                &text_lower,
-                abs_pos.saturating_sub(DOCUMENT_DATE_ANCHOR_WINDOW),
-            );
-            let window_end = next_char_boundary(
-                &text_lower,
-                (abs_pos + rendering_lower.len() + DOCUMENT_DATE_ANCHOR_WINDOW)
-                    .min(text_lower.len()),
-            );
-            let window = &text_lower[window_start..window_end];
+    for rendering in &renderings {
+        for (start, matched) in text_lower.match_indices(rendering.as_str()) {
+            let end = start + matched.len();
+            if text_lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_numeric)
+                || text_lower[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_numeric)
+            {
+                continue;
+            }
+            let left = text_lower[..start]
+                .char_indices()
+                .rev()
+                .nth(DOCUMENT_DATE_ANCHOR_WINDOW - 1)
+                .map_or(0, |(i, _)| i);
+            let right = text_lower[end..]
+                .char_indices()
+                .nth(DOCUMENT_DATE_ANCHOR_WINDOW)
+                .map_or(text_lower.len(), |(i, _)| end + i);
+            let window = &text_lower[left..right];
             for anchor in DOCUMENT_DATE_ANCHOR_PHRASES {
-                if window.contains(anchor) {
+                if window.match_indices(*anchor).any(|(i, _)| {
+                    !text_lower[..left + i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_alphanumeric)
+                }) {
                     return true;
                 }
-            }
-            start = abs_pos + rendering_lower.len();
-            if start >= text_lower.len() {
-                break;
             }
         }
     }
@@ -4541,6 +4634,8 @@ pub struct DashboardComparison {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardStageStatus {
     pub stage: String,
+    #[serde(default)]
+    pub p95_duration_ms: Option<i64>,
     pub complete: i64,
     pub pending: i64,
     pub failed: i64,
@@ -5334,6 +5429,33 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_profile_follows_an_edit_to_the_global_url_only() {
+        let before = PaperlessSettings::default().normalized();
+        let mut next = before.clone();
+        next.base_url.push_str("/new");
+        next.sync_legacy_profile(&before);
+        assert_eq!(next.active_connection().0, next.base_url);
+        next.archive_profiles[0].base_url = "http://other".to_owned();
+        next.sync_legacy_profile(&before);
+        assert_eq!(next.active_connection().0, "http://other");
+    }
+
+    #[test]
+    fn date_anchors_require_whole_dates_and_labels() {
+        for text in [
+            "Rechnungsdatum: 21.3.2026",
+            "Issued on 2026-03-011",
+            "Lieferdatum: 1.3.2026",
+        ] {
+            assert!(!document_date_has_anchor("2026-03-01", text), "{text}");
+        }
+        assert!(document_date_has_anchor(
+            "2026-03-01",
+            "Datum: 21.3.2026, Datum: 1.3.2026"
+        ));
+    }
+
+    #[test]
     fn document_date_anchor_matches_iso_near_rechnungsdatum() {
         let text = "Rechnung Nr. 4091\nRechnungsdatum: 2003-02-12\nKundennummer: 38381";
         assert!(document_date_has_anchor("2003-02-12", text));
@@ -5412,6 +5534,29 @@ mod tests {
             tags.failed_tagging
         );
         assert!(tags.is_workflow_tag(tags.failed_tag_for_stage(Stage::Apply)));
+    }
+
+    #[test]
+    fn business_stage_order_is_canonical_and_unique() {
+        use Stage::{Apply, Metadata, Ocr};
+        assert_eq!(
+            Stage::business_sequence(&[Metadata, Ocr, Apply, Metadata]),
+            vec![Ocr, Metadata]
+        );
+        let mut tags = WorkflowTags {
+            trigger_ocr: "ärzte".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            tags.stages_requested_by_tags(&["Ärzte".to_owned()]),
+            vec![Ocr]
+        );
+        assert!(tags.has_completion(&["ARCHIVIST-METADATA".to_owned()], Metadata));
+        assert!(tags.has_completion(&["archivist-tags".to_owned()], Metadata));
+        tags.completion_metadata = " ".to_owned();
+        assert_eq!(tags.completion_tag_for_stage(Metadata), None);
+        assert!(!tags.has_completion(&[" ".to_owned()], Metadata));
+        assert!(tags.all().iter().all(|name| !name.trim().is_empty()));
     }
 
     #[test]
@@ -6119,6 +6264,23 @@ mod tests {
     }
 
     #[test]
+    fn unconfigured_fields_inherit_the_effective_provider_threshold() {
+        let mut settings = settings_with_two_providers();
+        settings.metadata.confidence_threshold = 0.30;
+        settings.metadata.title_confidence_threshold = None;
+        settings.metadata.document_type_confidence_threshold = Some(0.75);
+        let mut provider = settings.ai.providers[0].clone();
+        provider.tuning.metadata_confidence_threshold = Some(0.9);
+        provider.tuning.title_confidence_threshold = None;
+        provider.tuning.document_type_confidence_threshold = None;
+        provider.tuning.tags_confidence_threshold = Some(0.8);
+        let effective = settings.effective_tuning_for_provider(&provider);
+        assert_eq!(effective.title_confidence_threshold, 0.9);
+        assert_eq!(effective.document_type_confidence_threshold, 0.75);
+        assert_eq!(effective.tags_confidence_threshold, 0.8);
+    }
+
+    #[test]
     fn effective_tuning_uses_active_provider_tuning_when_present() {
         // State 1: tuning.<field>.is_some() → use it.
         let mut settings = settings_with_two_providers();
@@ -6282,6 +6444,20 @@ mod tests {
         assert_eq!(workflow_tuning.ocr_page_limit, 2);
         // OCR-stage exception → openai's 8 pages
         assert_eq!(ocr_tuning.ocr_page_limit, 8);
+        settings
+            .ai
+            .providers
+            .iter_mut()
+            .find(|p| p.name == "openai")
+            .unwrap()
+            .tuning
+            .ocr_page_limit = None;
+        assert_eq!(
+            settings
+                .effective_tuning_for_stage(Stage::Ocr)
+                .ocr_page_limit,
+            settings.ocr.page_limit
+        );
         // Every other field is identical (no OCR exception bleed):
         assert_eq!(
             workflow_tuning.worker_concurrency,

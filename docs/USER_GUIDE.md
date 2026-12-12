@@ -347,6 +347,10 @@ actual image input. See the
 [operations runbook](OPERATIONS.md#sglangminimax-m3-operations) for live
 validation, NetworkPolicy, capacity, and symptom-specific troubleshooting.
 
+A PDF must fit within the effective OCR page limit. The worker checks the
+total with `pdfinfo` and requires a complete render before replacing any text.
+For an over-limit PDF, increase the applicable page limit and retry OCR.
+
 ## Sync Inventory
 
 The inventory is Archivist's local view of Paperless documents and stage status.
@@ -484,6 +488,15 @@ always comes back to the review queue, even in full-auto mode.
 For high-volume queues, select multiple review items and use `Approve selected`
 or `Reject selected`. Batch review reports partial failures without hiding which
 items failed.
+
+Auto-Fix shows counts and up to 20 example decisions. The confirmation covers
+the entire selection. If the queue changes before confirmation, inspect a
+fresh preview. Items with saved edits, conflicts, unresolved catalog names,
+new catalog proposals or model disagreements need an individual decision.
+
+For a document with several suggestions, approving one can change that field
+immediately. Completion tags and removal of trigger tags wait until the stage
+has finished. The worker retries pending tag updates separately.
 
 Use review mode while tuning prompts, models, confidence thresholds, and tag
 rules.

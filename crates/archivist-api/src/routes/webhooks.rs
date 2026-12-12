@@ -29,10 +29,15 @@ pub(crate) async fn trigger_document(
     let stages = request
         .stages
         .unwrap_or_else(|| settings.workflow.enabled_stages.clone());
+    if stages.is_empty() || stages.contains(&Stage::Apply) {
+        return Err(ApiError::bad_request(
+            "expected one or more executable stages",
+        ));
+    }
     let mode = request.mode.unwrap_or(settings.workflow.mode);
     // v1.4.0 priority scheduling: manual triggers carry priority 0 so an operator-initiated
     // run jumps ahead of every queued auto-selected run regardless of document age.
-    let run_id = create_run_with_jobs_with_priority(
+    let (run_id, created) = create_run_with_disposition(
         &state.pool,
         document_id,
         &stages,
@@ -44,7 +49,7 @@ pub(crate) async fn trigger_document(
     .await?;
     Span::current().record("run_id", tracing::field::display(run_id));
     info!(%run_id, paperless_document_id = document_id, "manual run triggered");
-    Ok(Json(json!({ "run_id": run_id })))
+    Ok(Json(json!({ "run_id": run_id, "created": created })))
 }
 
 /// Inbound webhook body. Accepts either a batch (`document_ids`) or a single
@@ -118,21 +123,25 @@ pub(crate) async fn webhook_paperless_document_consumed(
     let mode = settings.workflow.mode;
     // Webhook-triggered runs carry priority 0 (same as manual triggers) so a
     // freshly consumed document jumps ahead of queued auto-selected work.
-    let mut queued: i64 = 0;
-    for document_id in normalized {
-        create_run_with_jobs_with_priority(
-            &state.pool,
-            document_id,
-            &stages,
-            mode,
-            "webhook",
-            "webhook",
-            Some(0),
-        )
-        .await?;
-        queued += 1;
+    if stages.is_empty() {
+        return Err(ApiError::bad_request("no workflow stages enabled"));
     }
+    let (created, reused) = create_runs_counted(
+        &state.pool,
+        &normalized,
+        &stages,
+        mode,
+        "webhook",
+        "webhook",
+        Some(0),
+    )
+    .await?;
+    let queued = created + reused;
     Span::current().record("queued", queued);
     info!(queued, "webhook enqueued documents");
-    Ok((StatusCode::ACCEPTED, Json(json!({ "queued": queued }))).into_response())
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({ "queued": queued, "created": created, "reused": reused })),
+    )
+        .into_response())
 }

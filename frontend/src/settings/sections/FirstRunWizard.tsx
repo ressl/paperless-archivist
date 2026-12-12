@@ -1,3 +1,4 @@
+import { activePaperless } from '../paperless';
 import { Check, Info } from 'lucide-react';
 import type { RuntimeSettings } from '../../api/client';
 import { useI18n, type TFunction } from '../../i18n/I18nProvider';
@@ -46,7 +47,7 @@ export function firstRunWizardSteps(
   provider: ModelProviderDescriptor,
   t: TFunction
 ): FirstRunStep[] {
-  const saved = savedSettings ?? settings;
+  const saved = activePaperless((savedSettings ?? settings).paperless);
   const providerNeedsSecret = provider.kind !== 'ollama' || isOllamaCloudProvider(provider);
   return [
     {
@@ -59,7 +60,7 @@ export function firstRunWizardSteps(
       key: 'paperless',
       label: t('settings.first_run.paperless.label'),
       description: t('settings.first_run.paperless.description'),
-      complete: Boolean(saved.paperless.token_secret_id && saved.paperless.base_url.trim())
+      complete: Boolean(saved.token_secret_id && saved.base_url.trim())
     },
     {
       key: 'provider',
@@ -86,7 +87,7 @@ export function firstRunWizardSteps(
       key: 'test',
       label: t('settings.first_run.test.label'),
       description: t('settings.first_run.test.description'),
-      complete: Boolean(saved.paperless.token_secret_id && provider.base_url.trim())
+      complete: Boolean(saved.token_secret_id && provider.base_url.trim())
     }
   ];
 }

@@ -71,7 +71,7 @@ async fn fixture() -> Option<Fixture> {
         (0..3)
             .map(|index| (json!({"content": format!("candidate-{index}")}), json!([])))
             .collect(),
-        json!({"content": "sha256:test", "tags": []}),
+        json!({"content": "sha256:test", "tags": [], "archive_identity": "test-archive"}),
         "aggregate-worker",
     )
     .await
@@ -129,6 +129,49 @@ async fn assert_aggregate_open(fixture: &Fixture) {
             .expect("try claim next stage")
             .is_empty(),
         "next stage must remain fenced by the review aggregate"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn final_rejection_schedules_one_tag_update_if_a_sibling_was_applied() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let pool = &fixture.pool;
+    apply_review(pool, fixture.review_ids[0], fixture.actor_id).await;
+    for &id in &fixture.review_ids[1..] {
+        assert!(
+            archivist_db::claim_workflow_tag_update(pool, "test-archive")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        review_decision(pool, id, "rejected", None, fixture.actor_id)
+            .await
+            .unwrap();
+    }
+    assert!(
+        archivist_db::claim_workflow_tag_update(pool, "different-archive")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let tags = archivist_db::claim_workflow_tag_update(pool, "test-archive")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tags.job_id, fixture.job_id);
+    assert_eq!(tags.outcome, "completed");
+    assert!(!tags.final_stage);
+    archivist_db::acknowledge_workflow_tag_update(pool, &tags)
+        .await
+        .unwrap();
+    assert!(
+        archivist_db::claim_workflow_tag_update(pool, "test-archive")
+            .await
+            .unwrap()
+            .is_none()
     );
 }
 
@@ -286,4 +329,96 @@ async fn concurrent_last_applies_finalize_the_aggregate_once() {
             .await
             .expect("review statuses");
     assert_eq!(statuses, vec!["applied", "applied", "applied"]);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn metadata_trace_collects_confirmed_writes_without_ocr_or_workflow_tags() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let pool = &fixture.pool;
+    let metadata_job: Uuid =
+        sqlx::query_scalar("select id from jobs where run_id = $1 and stage = 'metadata'")
+            .bind(fixture.run_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    for (job, event, patch, outcome) in [
+        (
+            metadata_job,
+            "document.patch_confirmed",
+            json!({"tags": [999]}),
+            "success",
+        ),
+        (
+            metadata_job,
+            "document.patch_confirmed",
+            json!({"title": "Confirmed", "tags": [999]}),
+            "success",
+        ),
+        (
+            metadata_job,
+            "document.patch_reconciled",
+            json!({"created": "2026-03-01"}),
+            "success",
+        ),
+        (
+            metadata_job,
+            "document.patch_failed",
+            json!({"title": "Failed"}),
+            "failed",
+        ),
+        (
+            fixture.job_id,
+            "document.patch_confirmed",
+            json!({"content": "OCR"}),
+            "success",
+        ),
+    ] {
+        if patch.get("title").is_some() && outcome == "success" {
+            // All previous PATCH events were workflow-only.
+            assert!(
+                archivist_db::latest_apply_audit_for_run(pool, fixture.run_id)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        archivist_db::append_audit(
+            pool,
+            archivist_core::AuditEventInput {
+                event_type: event.into(),
+                actor_type: "worker".into(),
+                actor_id: None,
+                run_id: Some(fixture.run_id),
+                job_id: Some(job),
+                paperless_document_id: Some(343),
+                before: None,
+                after: Some(patch),
+                metadata: Some(json!({"duration_ms": 10, "context": {"business_tags": false}})),
+                outcome: outcome.into(),
+                error_message: None,
+                source_ip: None,
+                user_agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let audit = archivist_db::latest_apply_audit_for_run(pool, fixture.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        audit.after,
+        Some(json!({"title": "Confirmed", "created": "2026-03-01"}))
+    );
+    pool.execute("update jobs set run_after = now() + interval '1 hour' where status = 'queued'")
+        .await
+        .unwrap();
+    let stats = archivist_db::metrics_snapshot(pool).await.unwrap();
+    assert_eq!(stats.apply_latency_ms_count, 5);
+    assert_eq!(stats.apply_latency_ms_sum, 50);
+    assert_eq!(stats.oldest_queued_age_seconds, 0);
 }

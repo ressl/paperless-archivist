@@ -78,6 +78,51 @@ async fn queue_missing_stage_respects_sql_limit() {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn simultaneous_selectors_share_one_budget_and_discard_a_stale_settings_snapshot() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    seed_inventory(&pool, 4, "unknown").await;
+    let previous: Option<serde_json::Value> =
+        sqlx::query_scalar("select value from settings where key = 'runtime'")
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    let mut settings = archivist_core::RuntimeSettings::default().normalized();
+    settings.workflow.mode = ProcessingMode::AutoSelectReview;
+    settings.workflow.hourly_document_limit = Some(1);
+    settings.revision = Some(uuid::Uuid::now_v7());
+    for provider in &mut settings.ai.providers {
+        provider.tuning.hourly_document_limit = Some(1);
+    }
+    sqlx::query("insert into settings (key, value) values ('runtime', $1) on conflict (key) do update set value = excluded.value")
+        .bind(serde_json::to_value(&settings).unwrap()).execute(&pool).await.unwrap();
+
+    let mut old = settings.clone();
+    old.revision = Some(uuid::Uuid::now_v7());
+    let stale = archivist_db::queue_auto_selection(&pool, &old, Some(1)).await;
+    let (first, second) = tokio::join!(
+        archivist_db::queue_auto_selection(&pool, &settings, Some(1)),
+        archivist_db::queue_auto_selection(&pool, &settings, Some(1))
+    );
+    if let Some(previous) = previous {
+        sqlx::query("update settings set value = $1 where key = 'runtime'")
+            .bind(previous)
+            .execute(&pool)
+            .await
+            .unwrap();
+    } else {
+        pool.execute("delete from settings where key = 'runtime'")
+            .await
+            .unwrap();
+    }
+    assert_eq!(stale.unwrap(), 0);
+    assert_eq!(first.unwrap() + second.unwrap(), 1);
+    assert_eq!(queued_document_ids(&pool).await, vec![1]);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn queue_missing_pipeline_respects_budget() {
     let Some((_db_lock, pool)) = fresh_pool().await else {
         return;

@@ -146,13 +146,13 @@ pub async fn get_dashboard_stats(
             p95_stage_duration_ms,
         },
         comparison,
-        stage_status: stage_status(pool).await?,
+        stage_status: stage_status(pool, start, now).await?,
         throughput_series: throughput_series(pool, start, now, range).await?,
         backlog_series: backlog_series(pool, start, now, range, counts).await?,
         job_status,
         run_status: status_counts(pool, StatusTable::PipelineRuns).await?,
         review_status: status_counts(pool, StatusTable::ReviewItems).await?,
-        provider_usage: provider_usage(pool, start).await?,
+        provider_usage: provider_usage_between(pool, start, now).await?,
         quality: quality_stats(pool, start).await?,
         cost_series,
         cost_breakdown_by_provider: Vec::new(),
@@ -178,7 +178,7 @@ pub async fn get_dashboard_live_status(
         && workflow_safety
             .daily_remaining
             .is_none_or(|remaining| remaining > 0);
-    let needs_attention = needs_attention_items(pool, &workflow_safety, &recent_failures).await?;
+    let needs_attention = needs_attention_items(pool, &workflow_safety).await?;
 
     Ok(DashboardLiveStatus {
         generated_at: now,
@@ -205,8 +205,19 @@ pub async fn get_workflow_safety_status(
     pool: &DbPool,
     settings: &RuntimeSettings,
 ) -> Result<WorkflowSafetyStatus> {
-    let hourly_used = auto_selector_runs_since(pool, "1 hour").await?;
-    let daily_used = auto_selector_runs_since(pool, "1 day").await?;
+    workflow_safety_status_on(pool, settings).await
+}
+
+pub(crate) async fn workflow_safety_status_on<'a>(
+    executor: impl sqlx::PgExecutor<'a>,
+    settings: &RuntimeSettings,
+) -> Result<WorkflowSafetyStatus> {
+    let (hourly_used, daily_used): (i64, i64) = sqlx::query_as(
+        "select count(distinct paperless_document_id) filter (where created_at >= now() - interval '1 hour'),
+                count(distinct paperless_document_id)
+           from pipeline_runs
+          where trigger_tag = 'auto-selector' and created_at >= now() - interval '1 day'",
+    ).fetch_one(executor).await.context("count auto-selector runs")?;
     // Throughput caps follow the active provider's tuning when set, falling
     // back to the global workflow.* values otherwise. See
     // `RuntimeSettings::effective_tuning`.
@@ -219,21 +230,6 @@ pub async fn get_workflow_safety_status(
         hourly_remaining: remaining_budget(tuning.hourly_document_limit, hourly_used),
         daily_remaining: remaining_budget(tuning.daily_document_limit, daily_used),
     })
-}
-
-async fn auto_selector_runs_since(pool: &DbPool, interval: &str) -> Result<i64> {
-    sqlx::query_scalar(
-        r#"
-        select count(distinct paperless_document_id)::bigint
-          from pipeline_runs
-         where trigger_tag = 'auto-selector'
-           and created_at >= now() - $1::interval
-        "#,
-    )
-    .bind(interval)
-    .fetch_one(pool)
-    .await
-    .context("count auto-selector runs")
 }
 
 fn remaining_budget(limit: Option<i64>, used: i64) -> Option<i64> {
@@ -377,7 +373,7 @@ async fn dashboard_live_llm_events(pool: &DbPool) -> Result<Vec<DashboardLiveLlm
     let rows = sqlx::query(
         r#"
         select id, run_id, job_id, stage, provider, model, duration_ms, created_at
-          from ai_artifacts
+          from pipeline_ai_usage
          order by created_at desc
          limit 8
         "#,
@@ -465,7 +461,8 @@ async fn latest_paperless_audit_event(pool: &DbPool) -> Result<Option<PaperlessA
         r#"
         select event_type, outcome, created_at, error_message
           from audit_events
-         where event_type in ('paperless.sync', 'document.patch_applied')
+         where event_type in ('paperless.sync', 'document.patch_applied', 'document.patch_apply_failed',
+                              'document.patch_confirmed', 'document.patch_reconciled', 'document.patch_failed')
          order by created_at desc
          limit 1
         "#,
@@ -597,12 +594,20 @@ pub async fn provider_usage(
     pool: &DbPool,
     start: DateTime<Utc>,
 ) -> Result<Vec<ProviderUsageStats>> {
+    provider_usage_between(pool, start, Utc::now()).await
+}
+
+pub async fn provider_usage_between(
+    pool: &DbPool,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<Vec<ProviderUsageStats>> {
     let rows = sqlx::query(
         r#"
         with artifacts as (
-          select provider, model, stage, job_id, duration_ms, input_tokens, output_tokens
-            from ai_artifacts
-           where created_at >= $1
+          select provider, model, stage, job_id, duration_ms, input_tokens, output_tokens, purpose
+            from pipeline_ai_usage
+           where created_at >= $1 and created_at < $2
         ),
         -- Aggregate artifacts WITHOUT joining feedback, so request/token/
         -- latency stats are not multiplied by the number of feedback events
@@ -634,11 +639,12 @@ pub async fn provider_usage(
                  count(distinct f.id) filter (
                    where f.event_type = 'review.rejected'
                  )::bigint as negative_feedback
-            from (select distinct provider, model, stage, job_id from artifacts) a
+            from (select distinct provider, model, stage, job_id from artifacts
+                   where purpose in ('artifact', 'metadata', 'ocr_page')) a
             join audit_events f
               on f.job_id = a.job_id
              and f.event_type in ('review.approved', 'review.edited', 'review.rejected')
-             and f.created_at >= $1
+             and f.created_at >= $1 and f.created_at < $2
            group by a.provider, a.model, a.stage
         )
         select u.provider,
@@ -656,10 +662,10 @@ pub async fn provider_usage(
           left join feedback fb
             on fb.provider = u.provider and fb.model = u.model and fb.stage = u.stage
          order by u.request_count desc, u.provider, u.model, u.stage
-         limit 50
         "#,
     )
     .bind(start)
+    .bind(end)
     .fetch_all(pool)
     .await?;
 
@@ -710,7 +716,7 @@ pub async fn provider_bucket_entries(
     let rows = sqlx::query(
         r#"
         select
-          date_trunc($4, ai.created_at) as bucket,
+          date_trunc($3, ai.created_at, 'UTC') as bucket,
           ai.provider,
           ai.model,
           ai.stage,
@@ -719,7 +725,7 @@ pub async fn provider_bucket_entries(
           coalesce(sum(ai.output_tokens), 0)::bigint as output_tokens,
           avg(duration_ms)::double precision as avg_duration_ms,
           count(*)::bigint as request_count
-        from ai_artifacts ai
+        from pipeline_ai_usage ai
         where ai.created_at >= $1
           and ai.created_at < $2
         group by 1, 2, 3, 4
@@ -728,7 +734,6 @@ pub async fn provider_bucket_entries(
     )
     .bind(start)
     .bind(now)
-    .bind(granularity.interval())
     .bind(granularity.date_trunc())
     .fetch_all(pool)
     .await
@@ -786,7 +791,7 @@ pub async fn statistics_usage_rows(
     let rows = sqlx::query(
         r#"
         select
-          date_trunc($3, ai.created_at) as bucket,
+          date_trunc($3, ai.created_at, 'UTC') as bucket,
           ai.provider,
           ai.model,
           ai.stage,
@@ -794,7 +799,7 @@ pub async fn statistics_usage_rows(
           coalesce(sum(ai.input_tokens), 0)::bigint as input_tokens,
           coalesce(sum(ai.output_tokens), 0)::bigint as output_tokens,
           avg(duration_ms)::double precision as avg_duration_ms
-        from ai_artifacts ai
+        from pipeline_ai_usage ai
         where ai.created_at >= $1
           and ai.created_at < $2
         group by 1, 2, 3, 4
@@ -844,7 +849,7 @@ pub async fn statistics_throughput_rows(
     let rows = sqlx::query(
         r#"
         select
-          date_trunc($3, updated_at) as bucket,
+          date_trunc($3, updated_at, 'UTC') as bucket,
           stage,
           status,
           count(*)::bigint as job_count
@@ -1007,6 +1012,7 @@ pub async fn dashboard_range_start(
     let row = sqlx::query(
         r#"
         select least(
+          coalesce((select min(created_at) from pipeline_ai_usage), now()),
           coalesce((select min(created_at) from jobs), now()),
           coalesce((select min(created_at) from pipeline_runs), now()),
           coalesce((select min(captured_at) from dashboard_snapshots), now())
@@ -1105,18 +1111,22 @@ pub(crate) fn compute_dashboard_comparison(
 /// tags/fields) were removed with their columns in migration 0039; they had
 /// reported the constant 'unknown' since v1.4.0 and were suppressed from the
 /// matrix by the old `touched > 0` clause anyway.
-async fn stage_status(pool: &DbPool) -> Result<Vec<DashboardStageStatus>> {
+async fn stage_status(
+    pool: &DbPool,
+    start: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Vec<DashboardStageStatus>> {
     let rows = sqlx::query(
         concat!(r#"
         with stage_rows as (
           select 'ocr' as stage,
                  case when has_full_completion_tag then 'succeeded' else ocr_status end as status,
-                 current_run_status
+                 last_run_id, current_run_status
             from document_inventory
           union all
           select 'metadata',
                  case when has_full_completion_tag then 'succeeded' else metadata_status end,
-                 current_run_status
+                 last_run_id, current_run_status
             from document_inventory
         ),
         counted as (
@@ -1127,25 +1137,41 @@ async fn stage_status(pool: &DbPool) -> Result<Vec<DashboardStageStatus>> {
 sql_terminal_stage_statuses!(),
 r#"))::bigint as complete,
             count(*) filter (where status = 'failed')::bigint as failed,
-            count(*) filter (where status = 'waiting_review' or current_run_status = 'waiting_review')::bigint as waiting_review,
+            count(*) filter (where status = 'waiting_review')::bigint as waiting_review,
             count(*) filter (where current_run_status in ('queued', 'running', 'applying') and status not in ("#,
 sql_terminal_stage_statuses!(),
-r#", 'failed'))::bigint as running
+r#", 'failed', 'waiting_review') and exists (
+                  select 1 from jobs j where j.run_id = stage_rows.last_run_id
+                    and j.stage = stage_rows.stage and j.status in ('queued', 'running')
+            ))::bigint as running
           from stage_rows
           group by stage
+        ),
+        timings as (
+          select stage, percentile_cont(0.95) within group (order by duration_ms)::bigint as p95_duration_ms
+            from pipeline_ai_usage
+           where created_at >= $1 and created_at < $2 and duration_ms is not null
+           group by stage
         )
-        select stage, complete, failed, waiting_review, running,
-               greatest(total - complete - failed - waiting_review - running, 0)::bigint as pending
-          from counted
+        select stage, coalesce(complete, 0) as complete, coalesce(failed, 0) as failed,
+               coalesce(waiting_review, 0) as waiting_review, coalesce(running, 0) as running,
+               coalesce(total - complete - failed - waiting_review - running, 0)::bigint as pending,
+               p95_duration_ms
+          from (values ('ocr'), ('metadata')) stages(stage)
+          left join counted using (stage)
+          left join timings using (stage)
          order by case stage when 'ocr' then 1 else 2 end
         "#),
     )
+    .bind(start)
+    .bind(now)
     .fetch_all(pool)
     .await?;
     rows.into_iter()
         .map(|row| {
             Ok(DashboardStageStatus {
                 stage: row.try_get("stage")?,
+                p95_duration_ms: row.try_get("p95_duration_ms")?,
                 complete: row.try_get("complete")?,
                 pending: row.try_get("pending")?,
                 failed: row.try_get("failed")?,
@@ -1156,6 +1182,24 @@ r#", 'failed'))::bigint as running
         .collect()
 }
 
+// Keep the UTC labels, but clip the first and last buckets to the same
+// half-open range as the KPIs. lead() also handles month boundaries.
+macro_rules! dashboard_buckets {
+    () => {
+        r#"
+        with buckets as (
+          select bucket, greatest(bucket, $1) as starts_at,
+                 lead(bucket, 1, $2) over (order by bucket) as ends_at
+            from generate_series(
+              date_trunc($4, $1::timestamptz, 'UTC'),
+              $2::timestamptz, $3::text::interval, 'UTC'
+            ) as t(bucket)
+           where bucket < $2
+        )
+        "#
+    };
+}
+
 async fn throughput_series(
     pool: &DbPool,
     start: DateTime<Utc>,
@@ -1164,21 +1208,18 @@ async fn throughput_series(
 ) -> Result<Vec<DashboardTimeBucket>> {
     let granularity = range.granularity();
     let rows = sqlx::query(
-        r#"
-        with buckets as (
-          select generate_series(date_trunc($4, $1), $2, $3::interval) as bucket
-        )
+        concat!(dashboard_buckets!(), r#"
         select
           b.bucket,
-          (select count(*)::bigint from jobs where created_at >= b.bucket and created_at < b.bucket + $3::interval) as jobs_created,
-          (select count(*)::bigint from jobs where status = 'succeeded' and updated_at >= b.bucket and updated_at < b.bucket + $3::interval) as jobs_succeeded,
-          (select count(*)::bigint from jobs where status = 'failed' and updated_at >= b.bucket and updated_at < b.bucket + $3::interval) as jobs_failed,
-          (select count(*)::bigint from pipeline_runs where created_at >= b.bucket and created_at < b.bucket + $3::interval) as runs_created,
-          (select count(*)::bigint from pipeline_runs where status = 'succeeded' and finished_at >= b.bucket and finished_at < b.bucket + $3::interval) as runs_succeeded,
-          (select count(*)::bigint from pipeline_runs where status = 'failed' and finished_at >= b.bucket and finished_at < b.bucket + $3::interval) as runs_failed
+          (select count(*)::bigint from jobs where created_at >= b.starts_at and created_at < b.ends_at) as jobs_created,
+          (select count(*)::bigint from jobs where status = 'succeeded' and updated_at >= b.starts_at and updated_at < b.ends_at) as jobs_succeeded,
+          (select count(*)::bigint from jobs where status = 'failed' and updated_at >= b.starts_at and updated_at < b.ends_at) as jobs_failed,
+          (select count(*)::bigint from pipeline_runs where created_at >= b.starts_at and created_at < b.ends_at) as runs_created,
+          (select count(*)::bigint from pipeline_runs where status = 'succeeded' and finished_at >= b.starts_at and finished_at < b.ends_at) as runs_succeeded,
+          (select count(*)::bigint from pipeline_runs where status = 'failed' and finished_at >= b.starts_at and finished_at < b.ends_at) as runs_failed
         from buckets b
         order by b.bucket
-        "#,
+        "#),
     )
     .bind(start)
     .bind(now)
@@ -1212,24 +1253,22 @@ async fn backlog_series(
     counts: &BacklogCounts,
 ) -> Result<Vec<DashboardBacklogPoint>> {
     let granularity = range.granularity();
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
+        dashboard_buckets!(),
         r#"
-        with buckets as (
-          select generate_series(date_trunc($4, $1), $2, $3::interval) as bucket
-        )
         select b.bucket, s.total_documents, s.complete, s.failed, s.waiting_review, s.running
           from buckets b
           join lateral (
             select total_documents, complete, failed, waiting_review, running
               from dashboard_snapshots
-             where captured_at >= b.bucket
-               and captured_at < b.bucket + $3::interval
+             where captured_at >= b.starts_at
+               and captured_at < b.ends_at
              order by captured_at desc
              limit 1
           ) s on true
          order by b.bucket
-        "#,
-    )
+        "#
+    ))
     .bind(start)
     .bind(now)
     .bind(granularity.interval())
@@ -1343,7 +1382,7 @@ async fn mttc_seconds_value(
     // wall clock, useless as a processing-time KPI.
     //
     // The honest measurement is the AI compute time per run: sum of
-    // `ai_artifacts.duration_ms` across the run, averaged across runs that
+    // `pipeline_ai_usage.duration_ms` across the run, averaged across runs that
     // finished in the window. This is what the user means by "how long
     // does processing a document take" — it ignores human-paced gaps and
     // tracks the actual work.
@@ -1351,7 +1390,7 @@ async fn mttc_seconds_value(
         r#"
         with per_run as (
           select a.run_id, sum(a.duration_ms)::double precision / 1000.0 as seconds
-            from ai_artifacts a
+            from pipeline_ai_usage a
             join pipeline_runs r on r.id = a.run_id
            where r.status = 'succeeded'
              and r.finished_at is not null
@@ -1379,7 +1418,7 @@ async fn p95_stage_duration_value(
     let row = sqlx::query(
         r#"
         select percentile_cont(0.95) within group (order by duration_ms)::bigint as p95
-          from ai_artifacts
+          from pipeline_ai_usage
          where duration_ms is not null
            and created_at >= $1
            and created_at < $2
@@ -1400,33 +1439,31 @@ async fn cost_series_tokens(
     range: DashboardRange,
 ) -> Result<Vec<DashboardCostBucket>> {
     let granularity = range.granularity();
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
+        dashboard_buckets!(),
         r#"
-        with buckets as (
-          select generate_series(date_trunc($4, $1), $2, $3::interval) as bucket
-        )
         select
           b.bucket,
           -- Typed counters (insert-time + 0040 backfill); no jsonb parsing.
           coalesce((
             select sum(input_tokens)::bigint
-              from ai_artifacts
-             where created_at >= b.bucket and created_at < b.bucket + $3::interval
+              from pipeline_ai_usage
+             where created_at >= b.starts_at and created_at < b.ends_at
           ), 0)::bigint as input_tokens,
           coalesce((
             select sum(output_tokens)::bigint
-              from ai_artifacts
-             where created_at >= b.bucket and created_at < b.bucket + $3::interval
+              from pipeline_ai_usage
+             where created_at >= b.starts_at and created_at < b.ends_at
           ), 0)::bigint as output_tokens,
           coalesce((
             select count(*)::bigint
-              from ai_artifacts
-             where created_at >= b.bucket and created_at < b.bucket + $3::interval
+              from pipeline_ai_usage
+             where created_at >= b.starts_at and created_at < b.ends_at
           ), 0)::bigint as request_count
         from buckets b
         order by b.bucket
-        "#,
-    )
+        "#
+    ))
     .bind(start)
     .bind(now)
     .bind(granularity.interval())
@@ -1450,12 +1487,27 @@ async fn cost_series_tokens(
         .collect()
 }
 
+/// Count all failed jobs on each document's current run. The live panel
+/// deliberately samples only eight rows and includes queued retries.
+pub async fn current_hard_failure_count(pool: &DbPool) -> Result<i64> {
+    sqlx::query_scalar(
+        r#"
+        select count(*)::bigint from jobs j
+          join document_inventory di
+            on di.paperless_document_id = j.paperless_document_id and di.last_run_id = j.run_id
+         where j.status = 'failed'
+        "#,
+    )
+    .fetch_one(pool)
+    .await
+    .context("count failed jobs on current runs")
+}
+
 async fn needs_attention_items(
     pool: &DbPool,
     safety: &WorkflowSafetyStatus,
-    recent_failures: &[DashboardLiveFailure],
 ) -> Result<Vec<NeedsAttentionItem>> {
-    // Pull the two pool-dependent counts first; the rest of the composition
+    // Pull the pool-dependent counts first; the rest of the composition
     // is pure and lives in `compose_needs_attention_items` so it can be
     // unit-tested without a database. See the tests module.
     let stuck_runs: i64 = sqlx::query_scalar(
@@ -1488,7 +1540,7 @@ async fn needs_attention_items(
         stuck_runs,
         stale_leases,
         safety,
-        recent_failures,
+        current_hard_failure_count(pool).await?,
         &blocked,
         &active_cooldowns,
     ))
@@ -1501,7 +1553,7 @@ pub(crate) fn compose_needs_attention_items(
     stuck_runs: i64,
     stale_leases: i64,
     safety: &WorkflowSafetyStatus,
-    recent_failures: &[DashboardLiveFailure],
+    hard_failure_count: i64,
     blocked: &BlockedQueuedCounts,
     active_cooldowns: &[AiProviderCooldown],
 ) -> Vec<NeedsAttentionItem> {
@@ -1602,17 +1654,14 @@ pub(crate) fn compose_needs_attention_items(
         });
     }
 
-    let hard_failure_count = recent_failures
-        .iter()
-        .filter(|item| item.failure_kind == "failed")
-        .count() as i64;
     if hard_failure_count >= 3 {
         items.push(NeedsAttentionItem {
             kind: "provider_error".to_owned(),
             severity: "warning".to_owned(),
-            title: format!("{hard_failure_count} recent failure(s)"),
-            description: "Multiple jobs failed recently. Inspect logs or provider availability."
-                .to_owned(),
+            title: format!("{hard_failure_count} failed job(s) on current runs"),
+            description:
+                "Multiple jobs failed on current runs. Inspect logs or provider availability."
+                    .to_owned(),
             action_key: Some("dashboard.alerts.action.inspect_failures".to_owned()),
             count: Some(hard_failure_count),
         });
@@ -1725,6 +1774,14 @@ pub async fn read_metric_counters(pool: &DbPool) -> Result<HashMap<String, i64>>
 pub async fn metrics_snapshot(pool: &DbPool) -> Result<MetricsSnapshot> {
     let row = sqlx::query(
         concat!(r#"
+        with apply_samples as (
+          select (metadata ->> 'duration_ms')::bigint as duration_ms
+            from audit_events
+           where event_type in ('document.patch_applied', 'document.patch_apply_failed',
+                                'document.patch_confirmed', 'document.patch_reconciled', 'document.patch_failed')
+             and created_at > now() - interval '24 hours'
+             and metadata ->> 'duration_ms' is not null
+        )
         select
           (select count(*)::bigint from jobs where status = 'queued') as jobs_queued,
           (select count(*)::bigint from jobs where status = 'running') as jobs_running,
@@ -1755,59 +1812,39 @@ r#")) as runs_active,
             where error_message is not null
               and stage in ('ocr', 'metadata')
           ) as model_errors_total,
-          (select count(*)::bigint from audit_events where event_type = 'document.patch_applied' and outcome = 'success') as apply_success_total,
-          (select count(*)::bigint from audit_events where event_type = 'document.patch_apply_failed' and outcome = 'failed') as apply_failure_total,
-          -- Latency aggregates are scoped to a recent window so they no longer
-          -- scan the entire unbounded audit_events table; the
-          -- (event_type, created_at) index covers this access path.
-          coalesce((
-            select count(*)::bigint
-              from audit_events
-             where event_type in ('document.patch_applied', 'document.patch_apply_failed')
-               and created_at > now() - interval '24 hours'
-               and metadata ? 'duration_ms'
-          ), 0) as apply_latency_ms_count,
-          coalesce((
-            select sum((metadata ->> 'duration_ms')::bigint)::bigint
-              from audit_events
-             where event_type in ('document.patch_applied', 'document.patch_apply_failed')
-               and created_at > now() - interval '24 hours'
-               and metadata ? 'duration_ms'
-          ), 0) as apply_latency_ms_sum,
-          coalesce((
-            select (percentile_disc(0.95) within group (order by (metadata ->> 'duration_ms')::bigint))::bigint
-              from audit_events
-             where event_type in ('document.patch_applied', 'document.patch_apply_failed')
-               and created_at > now() - interval '24 hours'
-               and metadata ? 'duration_ms'
-          ), 0) as apply_latency_ms_p95,
-          -- Per-stage latency is sourced from ai_artifacts.duration_ms (the
-          -- recorded job timing for each stage round-trip), scoped to the same
+          (select count(*)::bigint from audit_events where event_type in ('document.patch_applied', 'document.patch_confirmed', 'document.patch_reconciled') and outcome = 'success') as apply_success_total,
+          (select count(*)::bigint from audit_events where event_type in ('document.patch_apply_failed', 'document.patch_failed') and outcome = 'failed') as apply_failure_total,
+          (select count(*) from apply_samples) as apply_latency_ms_count,
+          coalesce((select sum(duration_ms)::bigint from apply_samples), 0) as apply_latency_ms_sum,
+          coalesce((select percentile_disc(0.95) within group (order by duration_ms)
+                      from apply_samples), 0) as apply_latency_ms_p95,
+          -- Per-stage latency is sourced from pipeline_ai_usage.duration_ms (the
+          -- recorded model call timing), scoped to the same
           -- 24h window as the apply latency aggregates above.
           coalesce((
             select count(*)::bigint
-              from ai_artifacts
+              from pipeline_ai_usage
              where stage = 'ocr'
                and duration_ms is not null
                and created_at > now() - interval '24 hours'
           ), 0) as ocr_latency_ms_count,
           coalesce((
             select (percentile_disc(0.95) within group (order by duration_ms))::bigint
-              from ai_artifacts
+              from pipeline_ai_usage
              where stage = 'ocr'
                and duration_ms is not null
                and created_at > now() - interval '24 hours'
           ), 0) as ocr_latency_ms_p95,
           coalesce((
             select count(*)::bigint
-              from ai_artifacts
+              from pipeline_ai_usage
              where stage = 'metadata'
                and duration_ms is not null
                and created_at > now() - interval '24 hours'
           ), 0) as metadata_latency_ms_count,
           coalesce((
             select (percentile_disc(0.95) within group (order by duration_ms))::bigint
-              from ai_artifacts
+              from pipeline_ai_usage
              where stage = 'metadata'
                and duration_ms is not null
                and created_at > now() - interval '24 hours'
@@ -1816,7 +1853,7 @@ r#")) as runs_active,
           -- waiting (now() - min(run_after) over status='queued'). Null when
           -- the queue is empty, coalesced to 0.
           coalesce((
-            select extract(epoch from (now() - min(run_after)))::bigint
+            select greatest(0, extract(epoch from (now() - min(run_after)))::bigint)
               from jobs
              where status = 'queued'
           ), 0) as oldest_queued_age_seconds

@@ -41,6 +41,8 @@ mod runs;
 mod settings;
 mod startup_repairs;
 mod stats;
+mod tag_updates;
+mod triggers;
 mod users;
 
 pub use apply_lock::*;
@@ -55,6 +57,9 @@ pub use runs::*;
 pub use settings::*;
 pub use startup_repairs::*;
 pub use stats::*;
+use tag_updates::enqueue_terminal_tags_tx;
+pub use tag_updates::*;
+pub use triggers::*;
 pub use users::*;
 
 pub use transitions::{

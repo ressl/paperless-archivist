@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ListChecks, RefreshCw, Save, Wrench, X } from 'lucide-react';
-import { api, ReviewItem, Stage, type PaperlessNamedOption } from '../api/client';
+import { api, isApiError, ReviewItem, Stage, type PaperlessNamedOption } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
 import { PageHeader, localizedErrorMessage, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
@@ -45,6 +45,18 @@ const REVIEW_BATCH_SIZE = 100;
 /** DOM id of a review card; the target of `/reviews/<id>` deep links. */
 function reviewAnchorId(id: string): string {
   return `review-${id}`;
+}
+
+async function submitReview<T>(action: () => Promise<T>, refresh: () => Promise<void>): Promise<T> {
+  let result: T;
+  try {
+    result = await action();
+  } catch (err) {
+    if (isApiError(err) && err.status === 409) await refresh();
+    throw err;
+  }
+  await refresh();
+  return result;
 }
 
 export function Reviews({
@@ -211,24 +223,27 @@ export function Reviews({
     // no banner, no busy reset, the button just did nothing. (#266)
     await run(setBusy, setError, async () => {
       const preview = await api.autoFixReviewPreview(items.length);
-      // #421: the confirmed count and the processed batch are the same
-      // number. The preview reports how many pending items the server will
-      // touch; the bulk call is then capped to exactly that count.
-      const count = preview.total_pending;
+      const count = preview.would_apply + preview.would_reject;
+      const skipped = preview.skipped ? t('review.auto_fix_skipped', { count: preview.skipped }) : '';
       if (count === 0) {
-        setSuccess(t('review.auto_fix_nothing'));
+        setSuccess(skipped || t('review.auto_fix_nothing'));
         return;
       }
       const confirmed = await confirm({
         title: t('review.auto_fix_confirm_title', { count }),
         description: t('review.auto_fix_confirm', { count }),
         confirmLabel: t('review.auto_fix_all'),
-        details: t('review.auto_fix_confirm_breakdown', { apply: preview.would_apply, reject: preview.would_reject })
+        details: [
+          t('review.auto_fix_confirm_breakdown', { apply: preview.would_apply, reject: preview.would_reject }),
+          skipped
+        ].filter(Boolean).join(' ')
       });
       if (!confirmed) return;
-      const result = await api.autoFixReviewBulk(count);
+      const result = await submitReview(
+        () => api.autoFixReviewBulk(preview.total_pending, preview.preview_token),
+        load
+      );
       setSelected([]);
-      await load();
       // Positive outcome → success banner, not the red error box (#228).
       setSuccess(
         t('review.auto_fix_result', {
@@ -293,8 +308,7 @@ export function Reviews({
   const autoFixOne = useCallback(
     async (id: string) => {
       await run(setBusy, setError, async () => {
-        const result = await api.autoFixReviewSingle(id);
-        await onItemDecided(id);
+        const result = await submitReview(() => api.autoFixReviewSingle(id), () => onItemDecided(id));
         // Positive outcome → success banner, not the red error box (#228).
         setSuccess(
           t('review.auto_fix_result', {
@@ -448,12 +462,12 @@ function ReviewCard({
       return;
     }
     await run(setBusy, setError, async () => {
-      if (resolution) {
-        await api.editReview(item.id, editedPatch, resolution.resolution_token);
-      } else {
-        await api.editReview(item.id, editedPatch);
-      }
-      await onDecided(item.id);
+      await submitReview(
+        () => resolution
+          ? api.editReview(item.id, editedPatch, resolution.resolution_token)
+          : api.editReview(item.id, editedPatch),
+        () => onDecided(item.id)
+      );
     }, t);
   }, [patch, edit, item.id, resolution, onDecided, setError, t]);
 
@@ -462,20 +476,19 @@ function ReviewCard({
   // before the reload removed the card. (#296)
   const approve = useCallback(
     () => run(setBusy, setError, async () => {
-      if (resolution && patch) {
-        await api.editReview(item.id, patch, resolution.resolution_token);
-      } else {
-        await api.approveReview(item.id);
-      }
-      await onDecided(item.id);
+      await submitReview(
+        () => resolution && patch
+          ? api.editReview(item.id, patch, resolution.resolution_token)
+          : api.approveReview(item.id),
+        () => onDecided(item.id)
+      );
     }, t),
     [item.id, patch, resolution, onDecided, setError, t]
   );
 
   const reject = useCallback(
     () => run(setBusy, setError, async () => {
-      await api.rejectReview(item.id);
-      await onDecided(item.id);
+      await submitReview(() => api.rejectReview(item.id), () => onDecided(item.id));
     }, t),
     [item.id, onDecided, setError, t]
   );
@@ -554,9 +567,13 @@ function ReviewCard({
                 <label data-review-edit>
                   {t('review.edit')}
                   <input
+                    aria-label={t('review.edit_field', { field: row.label })}
                     type={row.editableKey === 'created' ? 'date' : 'text'}
                     value={edit[row.editableKey] ?? ''}
-                    onChange={(event) => setEdit((current) => ({ ...current, [row.editableKey!]: event.target.value }))}
+                    onChange={(event) => {
+                      const value = event.currentTarget.value;
+                      setEdit((current) => ({ ...current, [row.editableKey!]: value }));
+                    }}
                     placeholder={row.placeholder}
                   />
                 </label>
@@ -590,7 +607,14 @@ function ReviewCard({
             <Save size={16} /> {t('review.apply_edited')}
           </button>
         )}
-        <button title={t('review.auto_fix_one')} disabled={busy} onClick={() => onAutoFix(item.id)}>
+        <button
+          title={t('review.auto_fix_one')}
+          disabled={busy || item.edited_patch != null || item.conflicted_at != null ||
+            patch?.archivist_new_objects != null || patch?.standard_metadata?.consensus_disagreed === true ||
+            typeof patch?.correspondent === 'string' ||
+            typeof patch?.document_type === 'string'}
+          onClick={() => onAutoFix(item.id)}
+        >
           <Wrench size={16} /> {t('review.auto_fix_one')}
         </button>
         {item.stage === 'metadata' && (
@@ -665,6 +689,8 @@ export function buildEditedReviewPatch(patch: ReviewPatchRecord, edit: ReviewEdi
     if (edit[key] === undefined) continue;
     const trimmed = edit[key]!.trim();
     if (trimmed === '') {
+      // The empty string is an unresolved proposal, never an implicit clear.
+      if (patch[key] === '') return null;
       edited[key] = null;
       continue;
     }
@@ -701,14 +727,24 @@ function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, me
     placeholder?: string;
   }> = [];
   const confidence = numericMetadata(metadata?.confidence);
-  // v1.4.0 consolidated metadata stage: each review item carries a `field` discriminator in
-  // standard_metadata so the reviewer UX can show "Metadata · Correspondent" etc. cleanly.
-  // For backward compatibility we still match on stage === 'correspondent' / 'document_type'
-  // / 'document_date' for in-flight runs queued before v1.4.0.
+  // Composite metadata patches have no single-field discriminator.
   const metadataField = stage === 'metadata' ? metadataValue(metadata?.field) : undefined;
-  const isMetaCorrespondent = stage === 'metadata' && metadataField === 'correspondent';
-  const isMetaDocumentType = stage === 'metadata' && metadataField === 'document_type';
-  const isMetaDocumentDate = stage === 'metadata' && metadataField === 'document_date';
+  const matches = (field: string) => stage === 'metadata' && (!metadataField || metadataField === field);
+  const isMetaCorrespondent = matches('correspondent');
+  const isMetaDocumentType = matches('document_type');
+  const isMetaDocumentDate = matches('document_date');
+  if ((stage === 'title' || matches('title')) && Object.prototype.hasOwnProperty.call(patch, 'title')) {
+    rows.push({
+      field: 'title',
+      label: t('stage.title'),
+      current: metadataValue(metadata?.current_title),
+      suggested: metadataValue(patch.title),
+      confidence,
+      evidence: metadataValue(metadata?.evidence),
+      lowConfidence: confidence !== null && confidence < 0.7,
+      editableKey: 'title'
+    });
+  }
   if ((stage === 'correspondent' || isMetaCorrespondent) && Object.prototype.hasOwnProperty.call(patch, 'correspondent')) {
     rows.push({
       field: 'correspondent',

@@ -1,3 +1,4 @@
+import { activePaperless } from '../paperless';
 import type { RuntimeSettings } from '../../api/client';
 import type { TFunction } from '../../i18n/I18nProvider';
 import type { ConnectionTestState, ModelProviderDescriptor } from './types';
@@ -36,11 +37,12 @@ export function paperlessUnsavedSettingsFeedback(
   t: TFunction
 ): ConnectionTestState {
   const changedFields = [
-    settings.paperless.base_url.trim() !== savedSettings.paperless.base_url.trim() ? 'Base URL' : null,
+    activePaperless(settings.paperless).base_url.trim() !== activePaperless(savedSettings.paperless).base_url.trim() ? 'Base URL' : null,
     settings.paperless.timeout_seconds !== savedSettings.paperless.timeout_seconds ? 'Timeout' : null,
     settings.paperless.login_bridge_enabled !== savedSettings.paperless.login_bridge_enabled
       ? 'Login bridge'
       : null,
+    settings.paperless.active_archive !== savedSettings.paperless.active_archive ? 'Archive' : null,
     token.trim() ? 'API token' : null
   ].filter(Boolean);
   return {
@@ -50,11 +52,11 @@ export function paperlessUnsavedSettingsFeedback(
     hints: [
       t('settings.paperless.unsaved.changed', { fields: changedFields.join(', ') }),
       t('settings.paperless.unsaved.save_first'),
-      t('settings.paperless.unsaved.saved_url', { url: savedSettings.paperless.base_url || t('generic.empty') })
+      t('settings.paperless.unsaved.saved_url', { url: activePaperless(savedSettings.paperless).base_url || t('generic.empty') })
     ],
     details: `Unsaved Paperless settings. Current Base URL: ${
-      settings.paperless.base_url || '(empty)'
-    }; saved Base URL: ${savedSettings.paperless.base_url || '(empty)'}`
+      activePaperless(settings.paperless).base_url || '(empty)'
+    }; saved Base URL: ${activePaperless(savedSettings.paperless).base_url || '(empty)'}`
   };
 }
 
@@ -217,7 +219,7 @@ export function paperlessSettingsChanged(
   token: string
 ) {
   return (
-    settings.paperless.base_url.trim() !== savedSettings.paperless.base_url.trim() ||
+    activePaperless(settings.paperless).base_url.trim() !== activePaperless(savedSettings.paperless).base_url.trim() ||
     (settings.paperless.public_url ?? '').trim() !== (savedSettings.paperless.public_url ?? '').trim() ||
     settings.paperless.timeout_seconds !== savedSettings.paperless.timeout_seconds ||
     settings.paperless.login_bridge_enabled !== savedSettings.paperless.login_bridge_enabled ||

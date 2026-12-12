@@ -151,7 +151,7 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
       if (!activeSessionId) {
         startFreshRef.current = false;
         setPending((current) => (current ? { ...current, sessionId } : current));
-        selectSession(sessionId);
+        if (activeSessionIdRef.current === null) selectSession(sessionId);
         await loadSessions();
       }
 

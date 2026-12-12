@@ -20,6 +20,7 @@ import { ActionButton, PageHeader, errorToString, localizedErrorMessage, run } f
 import { LanguageSelector } from '../lib/LanguageSelector';
 import { useConfirm } from '../lib/ConfirmDialog';
 import { useUnsavedChangesGuard } from '../lib/unsavedChanges';
+import { activePaperless } from './paperless';
 import { AiDefaultsSection } from './sections/AiDefaultsSection';
 import { CompletionTagsSection } from './sections/CompletionTagsSection';
 import { FieldsSection } from './sections/FieldsSection';
@@ -503,7 +504,7 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
       setPaperlessTest(paperlessUnsavedSettingsFeedback(settings, savedSettings, token, t));
       return;
     }
-    const baseUrlProblem = paperlessBaseUrlProblem(settings.paperless.base_url);
+    const baseUrlProblem = paperlessBaseUrlProblem(activePaperless(settings.paperless).base_url);
     if (baseUrlProblem) {
       setPaperlessTest(paperlessBaseUrlProblemFeedback(baseUrlProblem, t));
       return;
@@ -637,83 +638,85 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
       <div className="settings-language-row">
         <LanguageSelector compact />
       </div>
-      <div className="card-grid card-grid--default">
-        <PaperlessSection
-          value={settings.paperless}
-          onChange={updatePaperless}
-          token={token}
-          onTokenChange={(value) => {
-            setResult(null);
-            setToken(value);
-          }}
-          test={paperlessTest}
-          onTest={runPaperlessTest}
-        />
-        <AiDefaultsSection
-          ai={settings.ai}
-          onChange={updateAi}
-          selectedProvider={selectedDefaultProvider}
-          ollamaState={ollamaModels[selectedDefaultProviderIndex]}
-          onSelectDefaultProvider={selectDefaultProvider}
-          onRefreshModels={() => loadOllamaModels(selectedDefaultProviderIndex, selectedDefaultProvider.name)}
-          test={providerTest}
-          onTest={runProviderTest}
-          errors={{
-            defaultProvider: providerValidation.defaultProvider,
-            ollamaBaseUrl: providerValidation.ollamaBaseUrl
-          }}
-        />
-        <WorkflowProcessingSection value={settings.workflow} onChange={updateWorkflow} />
-        <OcrSection value={settings.ocr} onChange={updateOcr} />
-        <TaggingSection value={settings.tagging} onChange={updateTagging} />
-        <FieldsSection value={settings.fields} onChange={updateFields} />
-        <MetadataSection value={settings.metadata} onChange={updateMetadata} />
-        <CompletionTagsSection value={settings.workflow.tags} onChange={updateWorkflowTags} />
-        <NotificationsSection
-          value={settings.notifications}
-          onChange={updateNotifications}
-          webhook={notificationWebhook}
-          onWebhookChange={(value) => {
-            setResult(null);
-            setNotificationWebhook(value);
-          }}
-          test={notificationTest}
-          onTest={runNotificationTest}
-        />
-        <SecuritySection value={settings.security} onChange={updateSecurity} />
-        <UiSection value={settings.ui} onChange={updateUi} />
-      </div>
-      <PageHeader title={t('settings.providers')} />
-      <div className="card-grid card-grid--default">
-        {settings.ai.providers.map((provider, index) => (
-          <ProviderCard
-            key={providerKeys[index]}
-            provider={provider}
-            catalog={settings.ai.model_catalog}
-            globals={settings}
-            ollamaState={ollamaModels[index]}
-            secret={providerSecrets[index] ?? ''}
-            onSecretChange={(value) => {
+      <fieldset className="page" disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
+        <div className="card-grid card-grid--default">
+          <PaperlessSection
+            value={settings.paperless}
+            onChange={updatePaperless}
+            token={token}
+            onTokenChange={(value) => {
               setResult(null);
-              setProviderSecrets((current) => ({ ...current, [index]: value }));
+              setToken(value);
             }}
-            onChangeProvider={(patch) => updateProvider(index, patch)}
-            onChangeTuning={(patch) => updateProviderTuning(index, patch)}
-            onResetTuningBlock={(fields) => resetProviderTuningBlock(index, fields)}
-            onRefreshModels={() => loadOllamaModels(index, provider.name)}
-            errors={providerValidation.providerErrors[index]}
-            builtIn={providerBuiltIns[index] ?? false}
-            removalError={providerRemovalErrors[index]}
-            onRemove={() => void removeProvider(index)}
+            test={paperlessTest}
+            onTest={runPaperlessTest}
           />
-        ))}
-      </div>
-      <ModelCatalogEditor catalog={settings.ai.model_catalog} onChange={updateCatalog} />
-      <div className="toolbar">
-        <button title={t('settings.provider.add')} onClick={addProvider}>
-          <UserPlus size={16} /> {t('settings.provider.add')}
-        </button>
-      </div>
+          <AiDefaultsSection
+            ai={settings.ai}
+            onChange={updateAi}
+            selectedProvider={selectedDefaultProvider}
+            ollamaState={ollamaModels[selectedDefaultProviderIndex]}
+            onSelectDefaultProvider={selectDefaultProvider}
+            onRefreshModels={() => loadOllamaModels(selectedDefaultProviderIndex, selectedDefaultProvider.name)}
+            test={providerTest}
+            onTest={runProviderTest}
+            errors={{
+              defaultProvider: providerValidation.defaultProvider,
+              ollamaBaseUrl: providerValidation.ollamaBaseUrl
+            }}
+          />
+          <WorkflowProcessingSection value={settings.workflow} onChange={updateWorkflow} />
+          <OcrSection value={settings.ocr} onChange={updateOcr} />
+          <TaggingSection value={settings.tagging} onChange={updateTagging} />
+          <FieldsSection value={settings.fields} onChange={updateFields} />
+          <MetadataSection value={settings.metadata} onChange={updateMetadata} />
+          <CompletionTagsSection value={settings.workflow.tags} onChange={updateWorkflowTags} />
+          <NotificationsSection
+            value={settings.notifications}
+            onChange={updateNotifications}
+            webhook={notificationWebhook}
+            onWebhookChange={(value) => {
+              setResult(null);
+              setNotificationWebhook(value);
+            }}
+            test={notificationTest}
+            onTest={runNotificationTest}
+          />
+          <SecuritySection value={settings.security} onChange={updateSecurity} />
+          <UiSection value={settings.ui} onChange={updateUi} />
+        </div>
+        <PageHeader title={t('settings.providers')} />
+        <div className="card-grid card-grid--default">
+          {settings.ai.providers.map((provider, index) => (
+            <ProviderCard
+              key={providerKeys[index]}
+              provider={provider}
+              catalog={settings.ai.model_catalog}
+              globals={settings}
+              ollamaState={ollamaModels[index]}
+              secret={providerSecrets[index] ?? ''}
+              onSecretChange={(value) => {
+                setResult(null);
+                setProviderSecrets((current) => ({ ...current, [index]: value }));
+              }}
+              onChangeProvider={(patch) => updateProvider(index, patch)}
+              onChangeTuning={(patch) => updateProviderTuning(index, patch)}
+              onResetTuningBlock={(fields) => resetProviderTuningBlock(index, fields)}
+              onRefreshModels={() => loadOllamaModels(index, provider.name)}
+              errors={providerValidation.providerErrors[index]}
+              builtIn={providerBuiltIns[index] ?? false}
+              removalError={providerRemovalErrors[index]}
+              onRemove={() => void removeProvider(index)}
+            />
+          ))}
+        </div>
+        <ModelCatalogEditor catalog={settings.ai.model_catalog} onChange={updateCatalog} />
+        <div className="toolbar">
+          <button title={t('settings.provider.add')} onClick={addProvider}>
+            <UserPlus size={16} /> {t('settings.provider.add')}
+          </button>
+        </div>
+      </fieldset>
       {/* #423: sticky save bar so Save is always reachable on this long page,
           with a dirty indicator announced politely when it changes. */}
       <div className="toolbar settings-save-bar" role="region" aria-label={t('settings.save_bar')}>
