@@ -88,7 +88,7 @@ async fn create_user(pool: &DbPool, username: &str, roles: &[Role]) -> Uuid {
         .expect("create user")
 }
 
-async fn token_last_used(pool: &DbPool, token_hash: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+async fn token_last_used(pool: &DbPool, token_hash: &str) -> Option<archivist_core::Timestamp> {
     sqlx::query_scalar("select last_used_at from api_tokens where token_hash = $1")
         .bind(token_hash)
         .fetch_one(pool)

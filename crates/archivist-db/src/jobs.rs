@@ -23,8 +23,8 @@ pub struct RecoveryCandidate {
     pub stage: Option<Stage>,
     pub status: String,
     pub lease_owner: Option<String>,
-    pub lease_until: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
+    pub lease_until: Option<Timestamp>,
+    pub updated_at: Timestamp,
     pub reason: String,
 }
 
@@ -534,8 +534,8 @@ pub async fn job_lease_until(
     pool: &DbPool,
     job_id: Uuid,
     lease_owner: &str,
-) -> Result<Option<DateTime<Utc>>> {
-    let lease_until: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
+) -> Result<Option<Timestamp>> {
+    let lease_until: Option<Option<Timestamp>> = sqlx::query_scalar(
         "select lease_until from jobs where id = $1 and lease_owner = $2 and status in ('running', 'waiting_review')",
     )
     .bind(job_id)
@@ -871,7 +871,7 @@ pub async fn release_job_lease_for_cooldown(
     pool: &DbPool,
     job: &JobRecord,
     lease_owner: &str,
-    cooldown_until: DateTime<Utc>,
+    cooldown_until: Timestamp,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
     let released = sqlx::query(
@@ -1217,9 +1217,9 @@ pub(crate) fn status_column_for_stage(stage: Stage) -> Result<&'static str> {
 #[derive(Debug, Clone)]
 pub struct AiProviderCooldown {
     pub provider_name: String,
-    pub cooldown_until: DateTime<Utc>,
+    pub cooldown_until: Timestamp,
     pub reason: String,
-    pub set_at: DateTime<Utc>,
+    pub set_at: Timestamp,
 }
 
 /// What [`upsert_provider_cooldown`] actually did. PostgreSQL 18's
@@ -1233,9 +1233,9 @@ pub struct ProviderCooldownUpsert {
     /// The cooldown end actually persisted: `greatest(existing, requested)`.
     /// Can be later than the requested value — callers parking jobs on the
     /// cooldown should use this, not the value they passed in.
-    pub effective_until: DateTime<Utc>,
+    pub effective_until: Timestamp,
     /// The pre-upsert cooldown end (`None` when freshly inserted).
-    pub previous_until: Option<DateTime<Utc>>,
+    pub previous_until: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1268,7 +1268,7 @@ impl CooldownUpsertOutcome {
 pub async fn upsert_provider_cooldown(
     pool: &DbPool,
     provider_name: &str,
-    cooldown_until: DateTime<Utc>,
+    cooldown_until: Timestamp,
     reason: &str,
 ) -> Result<ProviderCooldownUpsert> {
     // `old` is all-NULL on the insert arm and the pre-update row on the
@@ -1292,8 +1292,8 @@ pub async fn upsert_provider_cooldown(
     .fetch_one(pool)
     .await
     .context("upsert ai_provider_cooldowns")?;
-    let previous_until: Option<DateTime<Utc>> = row.try_get("previous_until")?;
-    let effective_until: DateTime<Utc> = row.try_get("effective_until")?;
+    let previous_until: Option<Timestamp> = row.try_get("previous_until")?;
+    let effective_until: Timestamp = row.try_get("effective_until")?;
     let outcome = match previous_until {
         None => CooldownUpsertOutcome::Inserted,
         Some(previous) if effective_until > previous => CooldownUpsertOutcome::Extended,

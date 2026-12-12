@@ -4,12 +4,13 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
+use archivist_core::Timestamp;
 use archivist_db::{
     CooldownUpsertOutcome, DbPool, connect, get_active_provider_cooldown, migrate,
     upsert_provider_cooldown,
 };
-use chrono::{Duration, DurationRound, Utc};
 use sqlx::Executor;
+use time::Duration;
 
 async fn fresh_pool() -> Option<DbPool> {
     let url = std::env::var("DATABASE_URL").ok()?;
@@ -29,11 +30,9 @@ async fn upsert_provider_cooldown_reports_fresh_extended_and_noop() {
     };
 
     // Truncate to whole microseconds: timestamptz stores microsecond
-    // precision, so a nanosecond-precision chrono value would not round-trip
+    // precision, so a nanosecond-precision value would not round-trip
     // equal through RETURNING.
-    let base = (Utc::now() + Duration::hours(1))
-        .duration_trunc(Duration::microseconds(1))
-        .expect("truncate to microseconds");
+    let base = (Timestamp::now() + Duration::hours(1)).truncate_micros();
 
     // 1) No row yet -> fresh insert.
     let fresh = upsert_provider_cooldown(&pool, "ollama-cloud", base, "weekly quota")

@@ -137,9 +137,9 @@ fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<u64>
     if let Ok(seconds) = value.parse::<u64>() {
         return Some(seconds);
     }
-    chrono::DateTime::parse_from_rfc2822(value)
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
         .ok()
-        .map(|date| (date.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds())
+        .map(|date| (date - time::OffsetDateTime::now_utc()).whole_seconds())
         .map(|seconds| seconds.max(0) as u64)
 }
 
@@ -3529,7 +3529,9 @@ mod tests {
 
         // RFC-7231 HTTP-date form: a date ~1 hour in the future should yield
         // roughly 3600 seconds; a past date clamps to 0.
-        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc2822();
+        let future = (time::OffsetDateTime::now_utc() + time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc2822)
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_str(&future).unwrap());
         let seconds = parse_retry_after_header(&headers).expect("date form should parse");
@@ -3538,7 +3540,9 @@ mod tests {
             "expected ~3600s, got {seconds}"
         );
 
-        let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc2822();
+        let past = (time::OffsetDateTime::now_utc() - time::Duration::hours(1))
+            .format(&time::format_description::well_known::Rfc2822)
+            .unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(RETRY_AFTER, HeaderValue::from_str(&past).unwrap());
         assert_eq!(parse_retry_after_header(&headers), Some(0));

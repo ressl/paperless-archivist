@@ -15,10 +15,11 @@
 use std::path::Path;
 
 use archivist_core::DashboardRange;
+use archivist_core::Timestamp;
 use archivist_db::{DbPool, connect, migrate, provider_bucket_entries, statistics_usage_rows};
-use chrono::{Duration, Utc};
 use serde_json::json;
 use sqlx::Executor;
+use time::Duration;
 use uuid::Uuid;
 
 async fn fresh_pool() -> Option<DbPool> {
@@ -107,8 +108,8 @@ async fn token_backfill_tolerates_legacy_redacted_strings() {
 
     run_typed_backfill(&pool).await;
 
-    let from = Utc::now() - Duration::hours(1);
-    let to = Utc::now() + Duration::hours(1);
+    let from = Timestamp::now() - Duration::hours(1);
+    let to = Timestamp::now() + Duration::hours(1);
 
     let rows = statistics_usage_rows(&pool, from, to, "day")
         .await

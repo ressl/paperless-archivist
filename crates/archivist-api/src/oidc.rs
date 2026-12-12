@@ -146,7 +146,7 @@ pub(crate) async fn oidc_login(
         &nonce,
         &pkce_verifier,
         return_to.as_deref(),
-        Utc::now() + Duration::minutes(OIDC_STATE_TTL_MINUTES),
+        Timestamp::now() + Duration::minutes(OIDC_STATE_TTL_MINUTES),
     )
     .await?;
 

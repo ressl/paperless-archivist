@@ -96,8 +96,8 @@ pub async fn get_dashboard_stats(
     pool: &DbPool,
     range: DashboardRange,
     counts: &BacklogCounts,
-    now: DateTime<Utc>,
-    start: DateTime<Utc>,
+    now: Timestamp,
+    start: Timestamp,
 ) -> Result<DashboardStats> {
     // Snapshots are written by the worker tick loop (see archivist-worker::run_worker) so the
     // /dashboard read path no longer fires a write per poll. The 5-minute existence guard inside
@@ -163,7 +163,7 @@ pub async fn get_dashboard_live_status(
     pool: &DbPool,
     settings: &RuntimeSettings,
 ) -> Result<DashboardLiveStatus> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let active_runs = dashboard_live_runs(pool).await?;
     let active_jobs = dashboard_live_jobs(pool).await?;
     let recent_llm_events = dashboard_live_llm_events(pool).await?;
@@ -186,7 +186,7 @@ pub async fn get_dashboard_live_status(
         autopilot_enabled: selector_ready,
         workflow_safety: workflow_safety.clone(),
         selector: selector_processing_status(settings, &workflow_safety),
-        next_selector_scan_at: selector_ready.then_some(now + chrono::Duration::seconds(60)),
+        next_selector_scan_at: selector_ready.then_some(now + time::Duration::seconds(60)),
         llm: llm_processing_status(&active_jobs, &recent_llm_events, &recent_failures),
         paperless: paperless_processing_status(
             &active_jobs,
@@ -452,7 +452,7 @@ async fn dashboard_live_failures(pool: &DbPool) -> Result<Vec<DashboardLiveFailu
 pub(crate) struct PaperlessAuditEvent {
     pub(crate) event_type: String,
     pub(crate) outcome: String,
-    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) created_at: Timestamp,
     pub(crate) error_message: Option<String>,
 }
 
@@ -590,17 +590,14 @@ fn latest_hard_failure(recent_failures: &[DashboardLiveFailure]) -> Option<&Dash
         .find(|failure| failure.status == "failed" || failure.failure_kind == "failed")
 }
 
-pub async fn provider_usage(
-    pool: &DbPool,
-    start: DateTime<Utc>,
-) -> Result<Vec<ProviderUsageStats>> {
-    provider_usage_between(pool, start, Utc::now()).await
+pub async fn provider_usage(pool: &DbPool, start: Timestamp) -> Result<Vec<ProviderUsageStats>> {
+    provider_usage_between(pool, start, Timestamp::now()).await
 }
 
 pub async fn provider_usage_between(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> Result<Vec<ProviderUsageStats>> {
     let rows = sqlx::query(
         r#"
@@ -696,7 +693,7 @@ pub async fn provider_usage_between(
 
 #[derive(Debug, Clone)]
 pub struct ProviderBucketEntry {
-    pub bucket: DateTime<Utc>,
+    pub bucket: Timestamp,
     pub provider: String,
     pub model: String,
     pub stage: String,
@@ -708,8 +705,8 @@ pub struct ProviderBucketEntry {
 
 pub async fn provider_bucket_entries(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: Timestamp,
+    now: Timestamp,
     range: DashboardRange,
 ) -> Result<Vec<ProviderBucketEntry>> {
     let granularity = range.granularity();
@@ -768,7 +765,7 @@ pub async fn provider_bucket_entries(
 /// the dashboard's `provider_usage` computes its p95 over the raw rows.
 #[derive(Debug, Clone)]
 pub struct StatisticsUsageRow {
-    pub bucket: DateTime<Utc>,
+    pub bucket: Timestamp,
     pub provider: String,
     pub model: String,
     pub stage: String,
@@ -784,8 +781,8 @@ pub struct StatisticsUsageRow {
 /// backfilled for historical rows by migration 0040.
 pub async fn statistics_usage_rows(
     pool: &DbPool,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
     trunc: &str,
 ) -> Result<Vec<StatisticsUsageRow>> {
     let rows = sqlx::query(
@@ -832,7 +829,7 @@ pub async fn statistics_usage_rows(
 /// One (bucket × stage × status) pipeline-throughput cell from `jobs`.
 #[derive(Debug, Clone)]
 pub struct StatisticsThroughputRow {
-    pub bucket: DateTime<Utc>,
+    pub bucket: Timestamp,
     pub stage: String,
     pub status: String,
     pub job_count: i64,
@@ -842,8 +839,8 @@ pub struct StatisticsThroughputRow {
 /// Buckets on `updated_at` (when the job reached its terminal status).
 pub async fn statistics_throughput_rows(
     pool: &DbPool,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
     trunc: &str,
 ) -> Result<Vec<StatisticsThroughputRow>> {
     let rows = sqlx::query(
@@ -881,11 +878,10 @@ pub async fn statistics_throughput_rows(
 }
 
 pub fn dashboard_bucket_labels(
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: Timestamp,
+    now: Timestamp,
     range: DashboardRange,
-) -> Vec<(DateTime<Utc>, String)> {
-    use chrono::TimeZone;
+) -> Vec<(Timestamp, String)> {
     let granularity = range.granularity();
     let start_trunc = truncate_to_granularity(start, granularity);
     let mut buckets = Vec::new();
@@ -893,16 +889,10 @@ pub fn dashboard_bucket_labels(
     while cursor < now {
         buckets.push((cursor, bucket_label(cursor, granularity)));
         cursor = match granularity {
-            archivist_core::DashboardGranularity::Hour => cursor + ChronoDuration::hours(1),
-            archivist_core::DashboardGranularity::Day => cursor + ChronoDuration::days(1),
+            archivist_core::DashboardGranularity::Hour => cursor + TimeDelta::hours(1),
+            archivist_core::DashboardGranularity::Day => cursor + TimeDelta::days(1),
             archivist_core::DashboardGranularity::Month => {
-                let next_month = if cursor.month() == 12 {
-                    Utc.with_ymd_and_hms(cursor.year() + 1, 1, 1, 0, 0, 0)
-                        .single()
-                } else {
-                    Utc.with_ymd_and_hms(cursor.year(), cursor.month() + 1, 1, 0, 0, 0)
-                        .single()
-                };
+                let next_month = cursor.next_month();
                 match next_month {
                     Some(value) => value,
                     None => break,
@@ -914,37 +904,15 @@ pub fn dashboard_bucket_labels(
 }
 
 fn truncate_to_granularity(
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     granularity: archivist_core::DashboardGranularity,
-) -> DateTime<Utc> {
-    use chrono::TimeZone;
+) -> Timestamp {
     match granularity {
-        archivist_core::DashboardGranularity::Hour => Utc
-            .with_ymd_and_hms(
-                timestamp.year(),
-                timestamp.month(),
-                timestamp.day(),
-                timestamp.hour(),
-                0,
-                0,
-            )
-            .single()
-            .unwrap_or(timestamp),
-        archivist_core::DashboardGranularity::Day => Utc
-            .with_ymd_and_hms(
-                timestamp.year(),
-                timestamp.month(),
-                timestamp.day(),
-                0,
-                0,
-                0,
-            )
-            .single()
-            .unwrap_or(timestamp),
-        archivist_core::DashboardGranularity::Month => Utc
-            .with_ymd_and_hms(timestamp.year(), timestamp.month(), 1, 0, 0, 0)
-            .single()
-            .unwrap_or(timestamp),
+        archivist_core::DashboardGranularity::Hour => timestamp.start_of_hour(),
+        archivist_core::DashboardGranularity::Day => {
+            Timestamp::from_utc(timestamp.date().midnight())
+        }
+        archivist_core::DashboardGranularity::Month => timestamp.start_of_month(),
     }
 }
 
@@ -953,7 +921,7 @@ fn feedback_rate(positive: i64, negative: i64) -> Option<f64> {
     (total > 0).then_some(positive as f64 / total as f64)
 }
 
-async fn quality_stats(pool: &DbPool, start: DateTime<Utc>) -> Result<QualityStats> {
+async fn quality_stats(pool: &DbPool, start: Timestamp) -> Result<QualityStats> {
     let row = sqlx::query(
         r#"
         select
@@ -1004,8 +972,8 @@ async fn quality_stats(pool: &DbPool, start: DateTime<Utc>) -> Result<QualitySta
 pub async fn dashboard_range_start(
     pool: &DbPool,
     range: DashboardRange,
-    now: DateTime<Utc>,
-) -> Result<DateTime<Utc>> {
+    now: Timestamp,
+) -> Result<Timestamp> {
     if let Some(duration) = range.duration() {
         return Ok(now - duration);
     }
@@ -1026,8 +994,8 @@ pub async fn dashboard_range_start(
 
 async fn activity_summary(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> Result<ActivitySummary> {
     let row = sqlx::query(
         r#"
@@ -1051,7 +1019,7 @@ async fn activity_summary(
 
 async fn dashboard_comparison(
     pool: &DbPool,
-    start: DateTime<Utc>,
+    start: Timestamp,
     counts: &BacklogCounts,
     current: ActivitySummary,
     previous: Option<ActivitySummary>,
@@ -1113,8 +1081,8 @@ pub(crate) fn compute_dashboard_comparison(
 /// matrix by the old `touched > 0` clause anyway.
 async fn stage_status(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: Timestamp,
+    now: Timestamp,
 ) -> Result<Vec<DashboardStageStatus>> {
     let rows = sqlx::query(
         concat!(r#"
@@ -1202,8 +1170,8 @@ macro_rules! dashboard_buckets {
 
 async fn throughput_series(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: Timestamp,
+    now: Timestamp,
     range: DashboardRange,
 ) -> Result<Vec<DashboardTimeBucket>> {
     let granularity = range.granularity();
@@ -1230,7 +1198,7 @@ async fn throughput_series(
 
     rows.into_iter()
         .map(|row| {
-            let bucket: DateTime<Utc> = row.try_get("bucket")?;
+            let bucket: Timestamp = row.try_get("bucket")?;
             Ok(DashboardTimeBucket {
                 label: bucket_label(bucket, granularity),
                 bucket,
@@ -1247,8 +1215,8 @@ async fn throughput_series(
 
 async fn backlog_series(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: Timestamp,
+    now: Timestamp,
     range: DashboardRange,
     counts: &BacklogCounts,
 ) -> Result<Vec<DashboardBacklogPoint>> {
@@ -1279,7 +1247,7 @@ async fn backlog_series(
     let mut points = rows
         .into_iter()
         .map(|row| {
-            let bucket: DateTime<Utc> = row.try_get("bucket")?;
+            let bucket: Timestamp = row.try_get("bucket")?;
             let total_documents: i64 = row.try_get("total_documents")?;
             let complete: i64 = row.try_get("complete")?;
             Ok(DashboardBacklogPoint {
@@ -1305,7 +1273,7 @@ async fn backlog_series(
 /// requested range. Extracted so the empty-state behaviour can be unit-tested.
 pub(crate) fn apply_backlog_series_empty_state_fallback(
     points: &mut Vec<DashboardBacklogPoint>,
-    now: DateTime<Utc>,
+    now: Timestamp,
     granularity: archivist_core::DashboardGranularity,
     counts: &BacklogCounts,
 ) {
@@ -1370,8 +1338,8 @@ async fn status_counts(pool: &DbPool, table: StatusTable) -> Result<Vec<Dashboar
 
 async fn mttc_seconds_value(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> Result<Option<f64>> {
     // Previously this was `avg(finished_at - started_at)` over
     // pipeline_runs, which dwarfed every other dashboard signal: a run can
@@ -1412,8 +1380,8 @@ async fn mttc_seconds_value(
 
 async fn p95_stage_duration_value(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
 ) -> Result<Option<i64>> {
     let row = sqlx::query(
         r#"
@@ -1434,8 +1402,8 @@ async fn p95_stage_duration_value(
 
 async fn cost_series_tokens(
     pool: &DbPool,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: Timestamp,
+    now: Timestamp,
     range: DashboardRange,
 ) -> Result<Vec<DashboardCostBucket>> {
     let granularity = range.granularity();
@@ -1474,7 +1442,7 @@ async fn cost_series_tokens(
 
     rows.into_iter()
         .map(|row| {
-            let bucket: DateTime<Utc> = row.try_get("bucket")?;
+            let bucket: Timestamp = row.try_get("bucket")?;
             Ok(DashboardCostBucket {
                 label: bucket_label(bucket, granularity),
                 bucket,
@@ -1700,14 +1668,21 @@ pub(crate) fn quota_below_threshold(remaining: Option<i64>, limit: Option<i64>) 
     }
 }
 
-fn bucket_label(
-    bucket: DateTime<Utc>,
-    granularity: archivist_core::DashboardGranularity,
-) -> String {
+fn bucket_label(bucket: Timestamp, granularity: archivist_core::DashboardGranularity) -> String {
     match granularity {
-        archivist_core::DashboardGranularity::Hour => bucket.format("%H:%M").to_string(),
-        archivist_core::DashboardGranularity::Day => bucket.format("%d.%m.").to_string(),
-        archivist_core::DashboardGranularity::Month => bucket.format("%Y-%m").to_string(),
+        archivist_core::DashboardGranularity::Hour => {
+            format!("{:02}:{:02}", bucket.hour(), bucket.minute())
+        }
+        archivist_core::DashboardGranularity::Day => format!(
+            "{:02}.{:02}.",
+            bucket.date().day(),
+            u8::from(bucket.date().month())
+        ),
+        archivist_core::DashboardGranularity::Month => format!(
+            "{:04}-{:02}",
+            bucket.date().year(),
+            u8::from(bucket.date().month())
+        ),
     }
 }
 

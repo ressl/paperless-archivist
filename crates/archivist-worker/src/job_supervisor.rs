@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Utc};
+use archivist_core::Timestamp;
 use futures::FutureExt;
 use tokio::time::sleep;
 use tracing::warn;
@@ -130,11 +130,11 @@ pub(crate) async fn watch_job_lease<Probe, ProbeFut, Done, Progress>(
     done: Done,
     mut on_progress: Progress,
     interval: Duration,
-    grace: chrono::Duration,
+    grace: time::Duration,
 ) -> WatchdogVerdict
 where
     Probe: FnMut() -> ProbeFut,
-    ProbeFut: Future<Output = Result<Option<DateTime<Utc>>>>,
+    ProbeFut: Future<Output = Result<Option<Timestamp>>>,
     Done: Fn() -> bool,
     Progress: FnMut(),
 {
@@ -144,7 +144,7 @@ where
             return WatchdogVerdict::Finished;
         }
         match probe().await {
-            Ok(Some(lease_until)) if lease_until + grace < Utc::now() => {
+            Ok(Some(lease_until)) if lease_until + grace < Timestamp::now() => {
                 return if done() {
                     WatchdogVerdict::Finished
                 } else {
@@ -263,9 +263,9 @@ mod tests {
                 let call = calls.fetch_add(1, Ordering::SeqCst);
                 async move {
                     Ok(Some(if call == 0 {
-                        Utc::now() + chrono::Duration::seconds(60)
+                        Timestamp::now() + time::Duration::seconds(60)
                     } else {
-                        Utc::now() - chrono::Duration::seconds(60)
+                        Timestamp::now() - time::Duration::seconds(60)
                     }))
                 }
             },
@@ -274,7 +274,7 @@ mod tests {
                 progress.fetch_add(1, Ordering::SeqCst);
             },
             Duration::from_millis(5),
-            chrono::Duration::seconds(30),
+            time::Duration::seconds(30),
         )
         .await;
         assert_eq!(verdict, WatchdogVerdict::Stalled);
@@ -288,18 +288,18 @@ mod tests {
             || false,
             || {},
             Duration::from_millis(1),
-            chrono::Duration::seconds(30),
+            time::Duration::seconds(30),
         )
         .await;
         assert_eq!(verdict, WatchdogVerdict::LeaseLost);
 
         let finished = AtomicBool::new(true);
         let verdict = watch_job_lease(
-            || async { Ok(Some(Utc::now() - chrono::Duration::hours(1))) },
+            || async { Ok(Some(Timestamp::now() - time::Duration::hours(1))) },
             || finished.load(Ordering::SeqCst),
             || {},
             Duration::from_millis(1),
-            chrono::Duration::seconds(30),
+            time::Duration::seconds(30),
         )
         .await;
         assert_eq!(verdict, WatchdogVerdict::Finished);

@@ -45,7 +45,7 @@ pub(crate) struct ConsistencyInventoryRow {
     pub(crate) current_tag_ids: Vec<i32>,
     pub(crate) correspondent: Option<i32>,
     pub(crate) document_type: Option<i32>,
-    pub(crate) document_date: Option<chrono::NaiveDate>,
+    pub(crate) document_date: Option<time::Date>,
 }
 
 /// Load the inventory columns compared by the consistency check.
@@ -448,7 +448,7 @@ pub(crate) async fn sync_paperless_inventory(
     settings: &RuntimeSettings,
 ) -> Result<Value> {
     let archive_name = settings.paperless.active_archive.clone();
-    let sync_started_at = Utc::now();
+    let sync_started_at = Timestamp::now();
     let mut tags = client.list_tags().await?;
     // Only hit `ensure_tag` for workflow tags that are genuinely absent. Each
     // `ensure_tag` re-fetches the entire Paperless tag catalog, so calling it

@@ -8,8 +8,8 @@ pub struct SecretReferenceView {
     pub name: String,
     pub kind: String,
     pub configured: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,7 +22,7 @@ pub struct PromptRecord {
     pub output_schema: Option<Value>,
     pub active: bool,
     pub experiment_group: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,7 +30,7 @@ pub struct PromptUsageRecord {
     pub prompt_id: Uuid,
     pub run_count: i64,
     pub job_count: i64,
-    pub last_used_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<Timestamp>,
     pub avg_duration_ms: f64,
     pub last_provider: Option<String>,
     pub last_model: Option<String>,

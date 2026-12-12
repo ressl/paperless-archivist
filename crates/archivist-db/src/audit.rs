@@ -53,7 +53,7 @@ pub struct AuditEventRecord {
     pub paperless_document_id: Option<i32>,
     pub outcome: String,
     pub error_message: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub metadata: Option<Value>,
     pub prev_event_hash: Option<String>,
     pub event_hash: Option<String>,
@@ -92,10 +92,10 @@ pub struct AuditEventFilter {
     pub event_types: Vec<String>,
     pub outcome: Option<String>,
     /// Inclusive lower bound on created_at.
-    pub from: Option<DateTime<Utc>>,
+    pub from: Option<Timestamp>,
     /// Exclusive upper bound on created_at.
-    pub to: Option<DateTime<Utc>>,
-    pub before: Option<(DateTime<Utc>, Uuid)>,
+    pub to: Option<Timestamp>,
+    pub before: Option<(Timestamp, Uuid)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,7 +173,7 @@ pub async fn append_audit_tx(
     .map(|row| row.try_get("event_hash"))
     .transpose()?;
     let id = Uuid::now_v7();
-    let created_at = postgres_timestamp_precision(Utc::now());
+    let created_at = postgres_timestamp_precision(Timestamp::now());
     let hash_version = AUDIT_HASH_VERSION_V2;
     let event_hash = audit_event_hash_v2(id, created_at, &prev_event_hash, &event);
 
@@ -219,15 +219,13 @@ const AUDIT_HASH_VERSION_V2: i16 = 2;
 /// application timestamp before hashing and binding it so the hash input is
 /// byte-for-byte reproducible after a database round trip on hosts whose clock
 /// exposes nanoseconds.
-pub(crate) fn postgres_timestamp_precision(timestamp: DateTime<Utc>) -> DateTime<Utc> {
-    timestamp
-        .with_nanosecond(timestamp.nanosecond() / 1_000 * 1_000)
-        .expect("a truncated nanosecond value is always valid")
+pub(crate) fn postgres_timestamp_precision(timestamp: Timestamp) -> Timestamp {
+    timestamp.truncate_micros()
 }
 
 pub(crate) fn audit_event_hash_v1(
     id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     prev_event_hash: &Option<String>,
     event: &AuditEventInput,
 ) -> String {
@@ -252,7 +250,7 @@ pub(crate) fn audit_event_hash_v1(
 
 pub(crate) fn audit_event_hash_v2(
     id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     prev_event_hash: &Option<String>,
     event: &AuditEventInput,
 ) -> String {
@@ -281,7 +279,7 @@ pub(crate) fn audit_event_hash_v2(
 pub(crate) fn audit_event_hash_for_version(
     hash_version: i16,
     id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     prev_event_hash: &Option<String>,
     event: &AuditEventInput,
 ) -> Option<String> {
@@ -317,7 +315,7 @@ impl AuditHashVerification {
 fn verify_audit_event_hash(
     hash_version: i16,
     id: Uuid,
-    stored_created_at: DateTime<Utc>,
+    stored_created_at: Timestamp,
     prev_event_hash: &Option<String>,
     event: &AuditEventInput,
     event_hash: &str,
@@ -325,7 +323,7 @@ fn verify_audit_event_hash(
 ) -> Option<AuditHashVerification> {
     if let Some(suffix) = persisted_suffix {
         let Some(source_created_at) =
-            stored_created_at.checked_add_signed(ChronoDuration::nanoseconds(i64::from(suffix)))
+            stored_created_at.checked_add(TimeDelta::nanoseconds(i64::from(suffix)))
         else {
             return Some(AuditHashVerification::Mismatch);
         };
@@ -355,7 +353,7 @@ fn verify_audit_event_hash(
 
     for nanosecond_suffix in 1..1_000 {
         let Some(source_created_at) =
-            stored_created_at.checked_add_signed(ChronoDuration::nanoseconds(nanosecond_suffix))
+            stored_created_at.checked_add(TimeDelta::nanoseconds(nanosecond_suffix))
         else {
             return Some(AuditHashVerification::Mismatch);
         };
@@ -557,7 +555,7 @@ async fn verify_audit_integrity_tx(
 
         for row in rows {
             let id: Uuid = row.try_get("id")?;
-            let created_at: DateTime<Utc> = row.try_get("created_at")?;
+            let created_at: Timestamp = row.try_get("created_at")?;
             let prev_event_hash: Option<String> = row.try_get("prev_event_hash")?;
             let event_hash: String = row.try_get("event_hash")?;
             let hash_version: Option<i16> = row.try_get("hash_version")?;
@@ -758,10 +756,10 @@ pub async fn apply_security_retention(
     actor_id: Uuid,
 ) -> Result<RetentionResult> {
     let security = settings.clone().normalized().security;
-    let now = Utc::now();
-    let artifact_cutoff = now - ChronoDuration::days(security.ai_artifact_retention_days);
-    let audit_cutoff = now - ChronoDuration::days(security.audit_retention_days);
-    let runs_cutoff = now - ChronoDuration::days(security.runs_retention_days);
+    let now = Timestamp::now();
+    let artifact_cutoff = now - TimeDelta::days(security.ai_artifact_retention_days);
+    let audit_cutoff = now - TimeDelta::days(security.audit_retention_days);
+    let runs_cutoff = now - TimeDelta::days(security.runs_retention_days);
 
     // ocr_page_cache holds the full OCR text of every processed page and must
     // not outlive the artifact retention. Deleted in bounded batches outside

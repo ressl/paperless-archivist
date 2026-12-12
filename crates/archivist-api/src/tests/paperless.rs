@@ -105,7 +105,7 @@ async fn consistency_inventory_decodes_typed_document_dates() {
     let dated = inventory.get(&386001).expect("dated row");
     assert_eq!(
         dated.document_date,
-        chrono::NaiveDate::from_ymd_opt(2026, 9, 27)
+        archivist_core::calendar_date(2026, 9, 27)
     );
     assert_eq!(dated.current_tag_ids, vec![3, 1]);
     assert_eq!(dated.correspondent, Some(7));

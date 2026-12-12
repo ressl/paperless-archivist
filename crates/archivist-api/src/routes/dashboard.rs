@@ -20,7 +20,7 @@ pub(crate) async fn dashboard(
         .unwrap_or_default();
     let counts = get_backlog_counts(&state.pool).await?;
     let settings = get_runtime_settings(&state.pool).await?;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let start = dashboard_range_start(&state.pool, range, now).await?;
     let mut stats = get_dashboard_stats(&state.pool, range, &counts, now, start).await?;
     let bucket_entries = provider_bucket_entries(&state.pool, start, now, range).await?;
@@ -41,15 +41,12 @@ pub(crate) async fn dashboard(
 pub(crate) async fn dashboard_cost_budget(
     pool: &DbPool,
     settings: &RuntimeSettings,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Result<Option<Value>> {
     let Some(budget_usd) = settings.ui.monthly_cost_budget_usd else {
         return Ok(None);
     };
-    let month_start = Utc
-        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
-        .single()
-        .unwrap_or(now);
+    let month_start = now.start_of_month();
     let mut usage = archivist_db::provider_usage_between(pool, month_start, now).await?;
     enrich_provider_usage_costs(&mut usage, settings);
     let month_to_date = month_to_date_cost(&usage);
@@ -97,7 +94,7 @@ pub(crate) fn cost_budget_json(
     budget_usd: f64,
     warning_percent: u8,
     month_to_date_cost_usd: Option<f64>,
-    month_start: DateTime<Utc>,
+    month_start: Timestamp,
 ) -> Value {
     let (level, percent_used) =
         archivist_core::cost_budget_level(budget_usd, warning_percent, month_to_date_cost_usd);
@@ -146,16 +143,16 @@ pub(crate) enum StatBound {
     End,
 }
 
-pub(crate) fn parse_stat_datetime(raw: &str, bound: StatBound) -> Option<DateTime<Utc>> {
-    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.with_timezone(&Utc));
+pub(crate) fn parse_stat_datetime(raw: &str, bound: StatBound) -> Option<Timestamp> {
+    if let Ok(dt) = raw.parse::<Timestamp>() {
+        return Some(dt);
     }
     // Accept a bare date (YYYY-MM-DD) interpreted as UTC midnight.
-    let mut date = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()?;
+    let mut date = archivist_core::parse_date(raw).ok()?;
     if bound == StatBound::End {
-        date = date.succ_opt()?;
+        date = date.next_day()?;
     }
-    Some(Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0)?))
+    Some(Timestamp::from_utc(date.midnight()))
 }
 
 /// Resolve the statistics range from the raw query parameters. Defaults:
@@ -168,8 +165,8 @@ pub(crate) fn parse_stat_datetime(raw: &str, bound: StatBound) -> Option<DateTim
 pub(crate) fn resolve_stat_range(
     from: Option<&str>,
     to: Option<&str>,
-    now: DateTime<Utc>,
-) -> Result<(DateTime<Utc>, DateTime<Utc>), ApiError> {
+    now: Timestamp,
+) -> Result<(Timestamp, Timestamp), ApiError> {
     let to = match to.map(str::trim).filter(|raw| !raw.is_empty()) {
         None => now,
         Some(raw) => parse_stat_datetime(raw, StatBound::End).ok_or_else(|| {
@@ -197,39 +194,28 @@ pub(crate) const MAX_STATISTICS_BUCKETS: usize = 2500;
 /// Floor `ts` to the statistics bucket unit, mirroring Postgres
 /// `date_trunc(unit, ts)` under a UTC session: weeks start on the ISO Monday,
 /// months on the 1st.
-pub(crate) fn statistics_bucket_floor(ts: DateTime<Utc>, bucket: &str) -> DateTime<Utc> {
-    let date = ts.date_naive();
-    let (date, hour) = match bucket {
-        "hour" => (date, ts.hour()),
-        "week" => (
-            date - Duration::days(i64::from(date.weekday().num_days_from_monday())),
-            0,
-        ),
-        "month" => (date.with_day(1).unwrap_or(date), 0),
-        // "day" (the only other validated unit)
-        _ => (date, 0),
-    };
-    date.and_hms_opt(hour, 0, 0)
-        .map(|naive| Utc.from_utc_datetime(&naive))
-        .unwrap_or(ts)
+pub(crate) fn statistics_bucket_floor(ts: Timestamp, bucket: &str) -> Timestamp {
+    let date = ts.date();
+    match bucket {
+        "hour" => ts.start_of_hour(),
+        "week" => {
+            let monday = date - Duration::days(i64::from(date.weekday().number_days_from_monday()));
+            Timestamp::from_utc(monday.midnight())
+        }
+        "month" => ts.start_of_month(),
+        _ => Timestamp::from_utc(date.midnight()),
+    }
 }
 
 /// The start of the bucket after `cursor`: hour/day/week step by a fixed
 /// span, month advances to the 1st of the next month (mirroring
 /// `dashboard_bucket_labels`).
-pub(crate) fn statistics_bucket_next(cursor: DateTime<Utc>, bucket: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn statistics_bucket_next(cursor: Timestamp, bucket: &str) -> Option<Timestamp> {
     match bucket {
-        "hour" => Some(cursor + Duration::hours(1)),
-        "week" => Some(cursor + Duration::days(7)),
-        "month" => {
-            let (year, month) = if cursor.month() == 12 {
-                (cursor.year() + 1, 1)
-            } else {
-                (cursor.year(), cursor.month() + 1)
-            };
-            Utc.with_ymd_and_hms(year, month, 1, 0, 0, 0).single()
-        }
-        _ => Some(cursor + Duration::days(1)),
+        "hour" => cursor.checked_add(Duration::hours(1)),
+        "week" => cursor.checked_add(Duration::days(7)),
+        "month" => cursor.next_month(),
+        _ => cursor.checked_add(Duration::days(1)),
     }
 }
 
@@ -245,11 +231,11 @@ pub(crate) fn statistics_bucket_next(cursor: DateTime<Utc>, bucket: &str) -> Opt
 /// renders a flat zero axis. Spans past `MAX_STATISTICS_BUCKETS` return an
 /// empty list and the series simply stay sparse.
 pub(crate) fn statistics_bucket_starts(
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: Timestamp,
+    to: Timestamp,
     bucket: &str,
-    earliest_data: Option<DateTime<Utc>>,
-) -> Vec<DateTime<Utc>> {
+    earliest_data: Option<Timestamp>,
+) -> Vec<Timestamp> {
     let mut cursor = statistics_bucket_floor(from, bucket);
     if let Some(earliest) = earliest_data {
         cursor = cursor.max(earliest);
@@ -320,7 +306,7 @@ pub(crate) async fn statistics(
     _auth: Authenticated,
     Query(query): Query<StatisticsQuery>,
 ) -> ApiResult<Json<Value>> {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (from, to) = resolve_stat_range(query.from.as_deref(), query.to.as_deref(), now)?;
     let bucket = match query.bucket.as_deref().unwrap_or("day") {
         b @ ("hour" | "day" | "week" | "month") => b.to_owned(),
@@ -355,7 +341,7 @@ pub(crate) async fn statistics(
     let mut by_provider: std::collections::BTreeMap<String, UsageAgg> = Default::default();
     let mut by_model: std::collections::BTreeMap<String, UsageAgg> = Default::default();
     let mut by_stage: std::collections::BTreeMap<String, UsageAgg> = Default::default();
-    let mut series: std::collections::BTreeMap<DateTime<Utc>, UsageAgg> = Default::default();
+    let mut series: std::collections::BTreeMap<Timestamp, UsageAgg> = Default::default();
 
     for row in &usage {
         total.add(row);
@@ -369,7 +355,7 @@ pub(crate) async fn statistics(
     }
 
     // Pipeline throughput per bucket: succeeded / failed / cancelled.
-    let mut throughput_series: std::collections::BTreeMap<DateTime<Utc>, (i64, i64, i64)> =
+    let mut throughput_series: std::collections::BTreeMap<Timestamp, (i64, i64, i64)> =
         Default::default();
     let (mut tot_ok, mut tot_fail, mut tot_cancel) = (0_i64, 0_i64, 0_i64);
     for row in &throughput {
@@ -411,7 +397,7 @@ pub(crate) async fn statistics(
         any.then_some(sum)
     };
 
-    let to_series = |s: &std::collections::BTreeMap<DateTime<Utc>, UsageAgg>| -> Vec<Value> {
+    let to_series = |s: &std::collections::BTreeMap<Timestamp, UsageAgg>| -> Vec<Value> {
         s.iter()
             .map(|(bucket, agg)| {
                 json!({
@@ -508,7 +494,7 @@ fn priced_series(
 ) -> Vec<DashboardProviderCostSummary> {
     let any_price = rows.iter().any(|row| row.estimated_cost_usd.is_some());
     let bucket_count = series.len();
-    let bucket_index: HashMap<DateTime<Utc>, usize> = series
+    let bucket_index: HashMap<Timestamp, usize> = series
         .iter_mut()
         .enumerate()
         .map(|(idx, bucket)| {
@@ -591,8 +577,8 @@ mod cost_tests {
             ..AiProviderSettings::ollama_default()
         };
         settings.ai.providers = vec![provider("Fast", 1.0), provider("Deep", 9.0)];
-        let a = Utc::now();
-        let b = a + chrono::Duration::hours(1);
+        let a = Timestamp::now();
+        let b = a + Duration::hours(1);
         let mut series = [a, b].map(|bucket| archivist_core::DashboardCostBucket {
             bucket,
             label: String::new(),

@@ -30,7 +30,6 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
 bytes = "1"
-chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 cookie = "0.18"
 futures = "0.3"
@@ -54,6 +53,7 @@ sqlx = { package = "archivist-sqlx", path = "crates/archivist-sqlx" }
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
+time = { version = "0.3.47", features = ["formatting", "macros", "parsing", "serde-human-readable"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "process", "time", "fs"] }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "fs", "limit", "request-id", "set-header", "trace"] }

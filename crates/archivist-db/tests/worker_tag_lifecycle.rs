@@ -104,7 +104,7 @@ async fn a_removed_trigger_cancels_a_deferred_request() {
     };
     let archive = uuid::Uuid::now_v7().to_string();
     let settings = archivist_db::get_runtime_settings(&pool).await.unwrap();
-    let start = chrono::Utc::now();
+    let start = archivist_core::Timestamp::now();
     pool.execute("insert into document_inventory (paperless_document_id, current_tags) values (12, '{ai-ocr}')").await.unwrap();
     publish_trigger_scan(
         &pool,
@@ -149,7 +149,7 @@ async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
     let archive = uuid::Uuid::now_v7().to_string();
     let settings = archivist_db::get_runtime_settings(&pool).await.unwrap();
     let mode = settings.workflow.mode;
-    let start = chrono::Utc::now();
+    let start = archivist_core::Timestamp::now();
     pool.execute("insert into document_inventory (paperless_document_id, current_tags) values (12, '{ai-ocr}')").await.unwrap();
     let active = create_run_with_jobs_with_priority(
         &pool,
@@ -165,7 +165,7 @@ async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
     assert!(trigger_cursor(&pool, &archive).await.unwrap().is_none());
     let requests = [PaperlessTrigger {
         document_id: 12,
-        modified_at: Some(start - chrono::Duration::minutes(10)),
+        modified_at: Some(start - time::Duration::minutes(10)),
         stages: vec![Stage::Ocr],
         trigger_tag: "paperless-trigger".to_owned(),
     }];
@@ -188,7 +188,7 @@ async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
         .execute(&pool)
         .await
         .unwrap();
-    publish_trigger_scan(&pool, &archive, start + chrono::Duration::minutes(1), &[])
+    publish_trigger_scan(&pool, &archive, start + time::Duration::minutes(1), &[])
         .await
         .unwrap();
     assert_eq!(

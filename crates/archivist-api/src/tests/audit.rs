@@ -12,12 +12,12 @@ fn csv_export_escapes_special_characters() {
 
 #[test]
 fn audit_cursor_and_time_bounds_round_trip() {
-    let created_at = Utc::now();
+    let created_at = Timestamp::now();
     let id = Uuid::now_v7();
     let cursor = encode_audit_cursor(created_at, id);
     let (decoded_at, decoded_id) = decode_audit_cursor(&cursor).expect("decode");
     assert_eq!(decoded_id, id);
-    assert_eq!(decoded_at.timestamp_micros(), created_at.timestamp_micros());
+    assert_eq!(decoded_at, created_at.truncate_micros());
     for bad in ["", "not base64!", "Zm9v"] {
         assert_eq!(
             decode_audit_cursor(bad).expect_err(bad).status,

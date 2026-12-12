@@ -3,9 +3,10 @@
 //! and terminal review rejections must never be reported as pending work.
 
 use archivist_core::DashboardRange;
+use archivist_core::Timestamp;
 use archivist_db::{connect, get_backlog_counts, get_dashboard_stats, migrate};
-use chrono::{Duration, TimeZone, Utc};
 use sqlx::Executor;
+use time::Duration;
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
@@ -54,10 +55,7 @@ async fn dashboard_pending_excludes_full_tagged_and_rejected_documents() {
     .await
     .expect("seed dashboard inventory states");
 
-    let now = Utc
-        .with_ymd_and_hms(2026, 3, 29, 14, 35, 0)
-        .single()
-        .unwrap();
+    let now = Timestamp::from_utc(time::macros::datetime!(2026-03-29 14:35:00));
     let counts = get_backlog_counts(&pool).await.expect("backlog counts");
     let dashboard = get_dashboard_stats(
         &pool,

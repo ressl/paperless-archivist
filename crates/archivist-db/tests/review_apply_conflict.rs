@@ -105,7 +105,7 @@ async fn conflict_reopens_review_without_finalizing_job_or_run() {
     );
     assert!(
         review
-            .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("conflicted_at")
+            .try_get::<Option<archivist_core::Timestamp>, _>("conflicted_at")
             .unwrap()
             .is_some()
     );

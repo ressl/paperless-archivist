@@ -756,7 +756,7 @@ struct ReviewResolutionClaims {
     exp: usize,
     baseline: Value,
     previous_baseline: Value,
-    conflicted_at: DateTime<Utc>,
+    conflicted_at: Timestamp,
 }
 
 /// Read the current conflicting values without changing the review. The
@@ -802,7 +802,7 @@ pub(crate) async fn review_conflict_context(
         iss: "archivist-review-resolution".to_owned(),
         sub: id.to_string(),
         actor,
-        exp: (Utc::now() + Duration::minutes(10)).timestamp() as usize,
+        exp: (Timestamp::now() + Duration::minutes(10)).unix_timestamp() as usize,
         baseline,
         previous_baseline: review.baseline,
         conflicted_at,
@@ -1072,7 +1072,7 @@ mod resolution_tests {
             validation_warnings: json!([]),
             debug_context: None,
             paperless_title: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         };
         assert!(auto_fix_eligible(&item));
         let token = |row: &ReviewItemRecord| auto_fix_snapshot(std::slice::from_ref(row)).unwrap();
@@ -1098,21 +1098,21 @@ mod resolution_tests {
         for (algorithm, expiration) in [
             (
                 jsonwebtoken::Algorithm::HS256,
-                Utc::now() - Duration::minutes(1),
+                Timestamp::now() - Duration::minutes(1),
             ),
             (
                 jsonwebtoken::Algorithm::HS512,
-                Utc::now() + Duration::minutes(10),
+                Timestamp::now() + Duration::minutes(10),
             ),
         ] {
             let claims = ReviewResolutionClaims {
                 iss: "archivist-review-resolution".to_owned(),
                 sub: id.to_string(),
                 actor,
-                exp: expiration.timestamp() as usize,
+                exp: expiration.unix_timestamp() as usize,
                 baseline: json!({}),
                 previous_baseline: json!({}),
-                conflicted_at: Utc::now(),
+                conflicted_at: Timestamp::now(),
             };
             let token = jsonwebtoken::encode(
                 &jsonwebtoken::Header::new(algorithm),

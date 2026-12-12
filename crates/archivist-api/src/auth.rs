@@ -176,7 +176,7 @@ pub(crate) async fn issue_session(state: &AppState, user_id: Uuid) -> ApiResult<
     let csrf_token = random_token();
     let session_hash = hash_token(&session_token);
     let csrf_hash = hash_token(&csrf_token);
-    let expires_at = Utc::now() + Duration::hours(state.config.session_ttl_hours);
+    let expires_at = Timestamp::now() + Duration::hours(state.config.session_ttl_hours);
     create_session(&state.pool, user_id, &session_hash, &csrf_hash, expires_at).await?;
     Ok((session_token, csrf_token))
 }
@@ -325,7 +325,7 @@ pub(crate) fn validate_api_token_name(name: &str) -> Result<(), ApiError> {
 pub(crate) fn api_token_expiry(
     settings: &RuntimeSettings,
     requested_days: Option<i64>,
-) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
+) -> Result<Option<Timestamp>, ApiError> {
     let security = settings.clone().normalized().security;
     let days = requested_days.unwrap_or(security.api_token_default_ttl_days);
     if days <= 0 {
@@ -342,7 +342,7 @@ pub(crate) fn api_token_expiry(
             security.api_token_max_ttl_days
         )));
     }
-    Ok(Some(Utc::now() + Duration::days(days)))
+    Ok(Some(Timestamp::now() + Duration::days(days)))
 }
 
 #[derive(Debug, Clone)]

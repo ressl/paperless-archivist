@@ -127,8 +127,8 @@ pub struct InventoryUpsert {
     /// Typed since migration 0043 (document_inventory.document_date is a real
     /// `date` now); built from the Paperless `created` field via
     /// [`parse_paperless_document_date`].
-    pub document_date: Option<NaiveDate>,
-    pub paperless_modified_at: Option<DateTime<Utc>>,
+    pub document_date: Option<Date>,
+    pub paperless_modified_at: Option<Timestamp>,
     pub has_ocr_completion_tag: bool,
     pub has_tagging_completion_tag: bool,
     pub has_full_completion_tag: bool,
@@ -139,19 +139,17 @@ pub struct InventoryUpsert {
 /// the live data: every row matches `YYYY-MM-DD`); older releases used a full
 /// RFC3339 timestamp — accept both by reading the leading date. Lenient by
 /// design: a malformed value yields None instead of failing the whole sync.
-pub fn parse_paperless_document_date(created: Option<&str>) -> Option<NaiveDate> {
+pub fn parse_paperless_document_date(created: Option<&str>) -> Option<Date> {
     let raw = created?.trim();
     let prefix = raw.get(..10)?;
-    NaiveDate::parse_from_str(prefix, "%Y-%m-%d").ok()
+    archivist_core::parse_date(prefix).ok()
 }
 
 /// Parse Paperless' RFC3339 `modified` value into the UTC instant stored by
 /// the inventory. Missing or malformed values are treated as unavailable so a
 /// partial sync can preserve the last known timestamp.
-pub fn parse_paperless_modified_at(value: Option<&str>) -> Option<DateTime<Utc>> {
-    value
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc))
+pub fn parse_paperless_modified_at(value: Option<&str>) -> Option<Timestamp> {
+    value.and_then(|value| value.parse::<Timestamp>().ok())
 }
 
 /// Sync upsert for the document inventory.
@@ -255,10 +253,7 @@ pub async fn upsert_inventory_item(
     Ok(())
 }
 
-pub async fn paperless_sync_cursor(
-    pool: &DbPool,
-    archive_name: &str,
-) -> Result<Option<DateTime<Utc>>> {
+pub async fn paperless_sync_cursor(pool: &DbPool, archive_name: &str) -> Result<Option<Timestamp>> {
     let row =
         sqlx::query("select last_delta_cursor from paperless_sync_state where archive_name = $1")
             .bind(archive_name)
@@ -273,7 +268,7 @@ pub async fn update_paperless_sync_cursor(
     tx: &mut Transaction<'_, Postgres>,
     archive_name: &str,
     mode: &str,
-    cursor: DateTime<Utc>,
+    cursor: Timestamp,
 ) -> Result<()> {
     sqlx::query(
         r#"
@@ -564,9 +559,9 @@ pub struct InventoryQuery {
     /// Inclusive lower bound on the typed `document_date` column. The API
     /// handler parses (and 400s) the raw query string, so the SQL layer only
     /// ever sees a valid date.
-    pub date_from: Option<NaiveDate>,
+    pub date_from: Option<Date>,
     /// Inclusive upper bound on `document_date`.
-    pub date_to: Option<NaiveDate>,
+    pub date_to: Option<Date>,
     pub has_error: Option<bool>,
     pub needs_review: Option<bool>,
     /// Paperless correspondent filter (#447).
@@ -825,8 +820,8 @@ pub struct InventorySavedView {
     pub id: Uuid,
     pub name: String,
     pub query: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Maximum saved views per user (#447).
