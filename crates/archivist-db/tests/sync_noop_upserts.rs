@@ -6,14 +6,14 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
-use archivist_core::Role;
+use archivist_core::{Role, Timestamp};
 use archivist_db::{
     DbPool, InventoryUpsert, connect, create_session, create_user_with_roles, find_session,
     migrate, upsert_inventory_item, upsert_paperless_custom_field, upsert_paperless_named_entity,
     upsert_paperless_tag,
 };
-use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sqlx::{Executor, Row};
+use time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 
 /// The tests in this binary truncate shared tables and then assert on their
@@ -40,12 +40,7 @@ async fn fresh_pool() -> Option<(MutexGuard<'static, ()>, DbPool)> {
 
 /// The row version (`xmin`) plus `last_seen_at`: a no-op upsert must leave
 /// both untouched, a real change must move both.
-async fn row_version(
-    pool: &DbPool,
-    table: &str,
-    id_column: &str,
-    id: i32,
-) -> (String, DateTime<Utc>) {
+async fn row_version(pool: &DbPool, table: &str, id_column: &str, id: i32) -> (String, Timestamp) {
     let sql =
         format!("select xmin::text as version, last_seen_at from {table} where {id_column} = $1");
     // SAFETY: table/id_column come from string literals in this test file.
@@ -69,7 +64,7 @@ fn inventory_item() -> InventoryUpsert {
         current_tag_ids: vec![1, 2],
         correspondent_id: Some(7),
         document_type_id: Some(3),
-        document_date: NaiveDate::from_ymd_opt(2026, 6, 1),
+        document_date: archivist_core::calendar_date(2026, 6, 1),
         paperless_modified_at: None,
         has_ocr_completion_tag: false,
         has_tagging_completion_tag: false,
@@ -356,16 +351,16 @@ async fn inventory_upsert_does_not_erase_known_modified_timestamp() {
         return;
     };
 
-    let known_modified = DateTime::parse_from_rfc3339("2026-07-18T08:12:34.567890+00:00")
-        .expect("valid timestamp")
-        .with_timezone(&Utc);
+    let known_modified = "2026-07-18T08:12:34.567890+00:00"
+        .parse::<Timestamp>()
+        .expect("valid timestamp");
     let mut complete_item = inventory_item();
     complete_item.paperless_modified_at = Some(known_modified);
     apply_inventory(&pool, &complete_item).await;
     let before = row_version(&pool, "document_inventory", "paperless_document_id", 42).await;
 
     let mut stale = inventory_item();
-    stale.paperless_modified_at = Some(known_modified - chrono::Duration::minutes(10));
+    stale.paperless_modified_at = Some(known_modified - time::Duration::minutes(10));
     stale.current_tags = vec!["outdated".to_owned()];
     apply_inventory(&pool, &stale).await;
     assert_eq!(
@@ -380,7 +375,7 @@ async fn inventory_upsert_does_not_erase_known_modified_timestamp() {
         before,
         "a sync without a modified timestamp must be a physical no-op"
     );
-    let stored: Option<DateTime<Utc>> = sqlx::query_scalar(
+    let stored: Option<Timestamp> = sqlx::query_scalar(
         "select paperless_modified_at from document_inventory where paperless_document_id = 42",
     )
     .fetch_one(&pool)
@@ -411,12 +406,12 @@ async fn find_session_throttles_last_seen_at_updates() {
         user_id,
         "throttle-session-hash",
         "csrf-secret-hash",
-        Utc::now() + Duration::hours(1),
+        Timestamp::now() + Duration::hours(1),
     )
     .await
     .expect("create session");
 
-    async fn last_seen(pool: &DbPool, session_id: uuid::Uuid) -> Option<DateTime<Utc>> {
+    async fn last_seen(pool: &DbPool, session_id: uuid::Uuid) -> Option<Timestamp> {
         sqlx::query(r#"select last_seen_at from sessions where id = $1"#)
             .bind(session_id)
             .fetch_one(pool)

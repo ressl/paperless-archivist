@@ -83,7 +83,7 @@ pub(crate) async fn login(
     let password_ok = verify_password(&user, &request.password)?;
     if user
         .locked_until
-        .is_some_and(|locked_until| locked_until > Utc::now())
+        .is_some_and(|locked_until| locked_until > Timestamp::now())
     {
         return Err(ApiError::unauthorized("invalid credentials"));
     }

@@ -30,8 +30,10 @@ _No changes yet._
   individual provider calls and retain historical artifact totals.
 - Updated the API client, translations and regression coverage for the
   review, inventory, audit, settings and prompt workflows.
-- Refreshed the Rust dependency lockfile and the frontend test stack's
-  transitive `undici` dependency.
+- Switched from `chrono` to `time` for UTC timestamps and document dates.
+  Existing audit hashes, cursor timestamps and PostgreSQL columns keep
+  their original formats. Updated Rust dependencies and the frontend
+  test stack's transitive `undici` dependency.
 
 Back up PostgreSQL before upgrading. Deploy the API and worker together.
 The API applies migrations `0058` through `0062` on startup when upgrading

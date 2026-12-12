@@ -1509,12 +1509,11 @@ async fn run_consensus_check(
     if let Some(primary) = suggestion.document_date.clone() {
         outcome.date_primary = Some(primary.date.clone());
         outcome.date_secondary = Some(answer.document_date.clone());
-        let primary_parsed = chrono::NaiveDate::parse_from_str(&primary.date, "%Y-%m-%d").ok();
-        let secondary_parsed =
-            chrono::NaiveDate::parse_from_str(answer.document_date.trim(), "%Y-%m-%d").ok();
+        let primary_parsed = archivist_core::parse_date(&primary.date).ok();
+        let secondary_parsed = archivist_core::parse_date(answer.document_date.trim()).ok();
         if let (Some(p), Some(s)) = (primary_parsed, secondary_parsed) {
             let tolerance = tuning.consensus_date_tolerance_days.max(0);
-            let diff = (p - s).num_days().abs();
+            let diff = (p - s).whole_days().abs();
             if diff > tolerance {
                 outcome.date_disagreed = true;
             }

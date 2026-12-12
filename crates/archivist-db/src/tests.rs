@@ -21,7 +21,7 @@ fn audit_hash_fixture(source_ip: Option<&str>, user_agent: Option<&str>) -> Audi
 #[test]
 fn audit_hash_v1_canonical_fixture_is_stable() {
     let id = Uuid::parse_str("018f0000-0000-7000-8000-000000000003").unwrap();
-    let created_at = "2026-07-17T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let created_at = "2026-07-17T08:00:00Z".parse::<Timestamp>().unwrap();
     let previous = Some("previous-event-hash".to_owned());
     let event = audit_hash_fixture(Some("203.0.113.17"), Some("Archivist-Test/2"));
 
@@ -34,7 +34,7 @@ fn audit_hash_v1_canonical_fixture_is_stable() {
 #[test]
 fn audit_hash_v1_ignores_origin_but_v2_binds_values_and_nulls() {
     let id = Uuid::parse_str("018f0000-0000-7000-8000-000000000003").unwrap();
-    let created_at = "2026-07-17T08:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let created_at = "2026-07-17T08:00:00Z".parse::<Timestamp>().unwrap();
     let previous = Some("previous-event-hash".to_owned());
     let with_origin = audit_hash_fixture(Some("203.0.113.17"), Some("Archivist-Test/2"));
     let other_origin = audit_hash_fixture(Some("203.0.113.18"), Some("Archivist-Test/3"));
@@ -73,11 +73,9 @@ fn audit_hash_v1_ignores_origin_but_v2_binds_values_and_nulls() {
 fn audit_timestamp_is_canonicalized_to_postgres_precision_before_hashing() {
     let id = Uuid::parse_str("018f0000-0000-7000-8000-000000000003").unwrap();
     let source = "2026-07-17T08:00:00.123456789Z"
-        .parse::<DateTime<Utc>>()
+        .parse::<Timestamp>()
         .unwrap();
-    let stored = "2026-07-17T08:00:00.123456Z"
-        .parse::<DateTime<Utc>>()
-        .unwrap();
+    let stored = "2026-07-17T08:00:00.123456Z".parse::<Timestamp>().unwrap();
     let previous = Some("previous-event-hash".to_owned());
     let event = audit_hash_fixture(None, None);
 
@@ -188,7 +186,7 @@ fn dashboard_comparison_falls_back_to_zero_deltas_when_history_is_missing() {
 #[test]
 fn backlog_series_empty_state_synthesises_a_single_now_point() {
     let mut points: Vec<DashboardBacklogPoint> = Vec::new();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let counts = BacklogCounts {
         total_documents: 250,
         complete: 200,
@@ -217,7 +215,7 @@ fn backlog_series_empty_state_synthesises_a_single_now_point() {
 #[test]
 fn backlog_series_empty_state_does_not_overwrite_existing_points() {
     let mut points: Vec<DashboardBacklogPoint> = vec![DashboardBacklogPoint {
-        bucket: Utc::now(),
+        bucket: Timestamp::now(),
         label: "10:00".to_owned(),
         total_documents: 1,
         complete: 1,
@@ -228,7 +226,7 @@ fn backlog_series_empty_state_does_not_overwrite_existing_points() {
     }];
     apply_backlog_series_empty_state_fallback(
         &mut points,
-        Utc::now(),
+        Timestamp::now(),
         archivist_core::DashboardGranularity::Hour,
         &empty_counts(99, 99),
     );
@@ -342,9 +340,9 @@ fn needs_attention_items_emit_blocked_jobs_when_present() {
 fn needs_attention_items_emit_provider_cooldown_when_active() {
     let cooldown = AiProviderCooldown {
         provider_name: "ollama".to_owned(),
-        cooldown_until: Utc::now() + chrono::Duration::hours(6),
+        cooldown_until: Timestamp::now() + time::Duration::hours(6),
         reason: "weekly usage limit".to_owned(),
-        set_at: Utc::now(),
+        set_at: Timestamp::now(),
     };
     let items = compose_needs_attention_items(
         0,
@@ -503,7 +501,7 @@ fn paperless_document_date_parses_dates_and_timestamps_leniently() {
     // Current Paperless reports a plain ISO date; older releases sent a
     // full RFC3339 timestamp. Both must yield the date; junk yields None
     // instead of failing the sync. #315
-    let expected = NaiveDate::from_ymd_opt(2026, 6, 1);
+    let expected = archivist_core::calendar_date(2026, 6, 1);
     assert_eq!(parse_paperless_document_date(Some("2026-06-01")), expected);
     assert_eq!(
         parse_paperless_document_date(Some("2026-06-01T00:00:00+02:00")),
@@ -520,9 +518,9 @@ fn paperless_document_date_parses_dates_and_timestamps_leniently() {
 
 #[test]
 fn paperless_modified_timestamp_preserves_the_utc_instant() {
-    let expected = DateTime::parse_from_rfc3339("2026-07-18T06:12:34.567890Z")
-        .expect("valid expected timestamp")
-        .with_timezone(&Utc);
+    let expected = "2026-07-18T06:12:34.567890Z"
+        .parse::<Timestamp>()
+        .expect("valid expected timestamp");
     assert_eq!(
         parse_paperless_modified_at(Some("2026-07-18T08:12:34.567890+02:00")),
         Some(expected)
@@ -533,7 +531,7 @@ fn paperless_modified_timestamp_preserves_the_utc_instant() {
 
 #[test]
 fn live_llm_status_prefers_running_jobs() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let job = DashboardLiveJob {
         id: Uuid::now_v7(),
         run_id: Uuid::now_v7(),
@@ -557,7 +555,7 @@ fn live_llm_status_prefers_running_jobs() {
 
 #[test]
 fn live_paperless_status_reports_failed_audit_event() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let event = PaperlessAuditEvent {
         event_type: "paperless.sync".to_owned(),
         outcome: "failed".to_owned(),
@@ -573,7 +571,7 @@ fn live_paperless_status_reports_failed_audit_event() {
 
 #[test]
 fn live_status_ignores_retry_scheduled_failures_as_hard_errors() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let retry = DashboardLiveFailure {
         id: Uuid::now_v7(),
         run_id: Uuid::now_v7(),

@@ -118,7 +118,7 @@ pub(crate) struct CurrentState {
     pub(crate) correspondent: Option<String>,
     pub(crate) document_type: Option<String>,
     /// Typed since migration 0043; serialized as "YYYY-MM-DD" in to_json.
-    pub(crate) document_date: Option<chrono::NaiveDate>,
+    pub(crate) document_date: Option<time::Date>,
     pub(crate) tags: Vec<String>,
 }
 
@@ -613,7 +613,7 @@ mod metadata_trace_tests {
 
     use super::*;
     use archivist_db::{MetadataApplyAudit, MetadataReviewItem};
-    use chrono::TimeZone;
+
     use serde_json::json;
     use uuid::Uuid;
 
@@ -629,7 +629,7 @@ mod metadata_trace_tests {
             title: Some("Original Title".to_owned()),
             correspondent: Some("Existing Co".to_owned()),
             document_type: Some("Existing Type".to_owned()),
-            document_date: chrono::NaiveDate::from_ymd_opt(2020, 1, 1),
+            document_date: archivist_core::calendar_date(2020, 1, 1),
             tags: vec!["existing".to_owned()],
         }
     }
@@ -661,7 +661,7 @@ mod metadata_trace_tests {
             suggested_patch: patch,
             edited_patch: None,
             validation_warnings: json!([]),
-            created_at: chrono::Utc.with_ymd_and_hms(2026, 5, 17, 0, 0, 0).unwrap(),
+            created_at: Timestamp::from_utc(time::macros::datetime!(2026-05-17 00:00:00)),
         }
     }
 
@@ -671,7 +671,7 @@ mod metadata_trace_tests {
             run_id: Uuid::nil(),
             after: Some(after),
             outcome: "success".to_owned(),
-            created_at: chrono::Utc.with_ymd_and_hms(2026, 5, 17, 0, 0, 0).unwrap(),
+            created_at: Timestamp::from_utc(time::macros::datetime!(2026-05-17 00:00:00)),
         }
     }
 
@@ -1021,9 +1021,7 @@ mod metadata_trace_tests {
             run_id: Uuid::nil(),
             paperless_document_id: 4904,
             status: "succeeded".to_owned(),
-            created_at: chrono::Utc
-                .with_ymd_and_hms(2026, 5, 17, 13, 42, 11)
-                .unwrap(),
+            created_at: Timestamp::from_utc(time::macros::datetime!(2026-05-17 13:42:11)),
             finished_at: None,
         };
         let audit = audit_with_after(json!({ "title": "Acme" }));
@@ -1061,9 +1059,7 @@ mod metadata_trace_tests {
             run_id: Uuid::nil(),
             paperless_document_id: 4904,
             status: "failed".to_owned(),
-            created_at: chrono::Utc
-                .with_ymd_and_hms(2026, 5, 17, 13, 42, 11)
-                .unwrap(),
+            created_at: Timestamp::from_utc(time::macros::datetime!(2026-05-17 13:42:11)),
             finished_at: None,
         };
         let failed_audit = MetadataApplyAudit {
@@ -1071,7 +1067,7 @@ mod metadata_trace_tests {
             run_id: Uuid::nil(),
             after: Some(json!({ "title": "Acme" })),
             outcome: "failed".to_owned(),
-            created_at: chrono::Utc.with_ymd_and_hms(2026, 5, 17, 0, 0, 0).unwrap(),
+            created_at: Timestamp::from_utc(time::macros::datetime!(2026-05-17 00:00:00)),
         };
         let body = metadata_trace_response_body(
             4904,

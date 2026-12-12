@@ -17,14 +17,15 @@
 
 use std::path::Path;
 
+use archivist_core::Timestamp;
 use archivist_core::{AiArtifactStorageMode, DashboardRange, Stage};
 use archivist_db::{
     AiArtifactInput, DbPool, connect, insert_ai_artifact, migrate, provider_bucket_entries,
     provider_usage, statistics_usage_rows,
 };
-use chrono::{Duration, TimeZone, Utc};
 use serde_json::{Value, json};
 use sqlx::{Executor, Row};
+use time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
@@ -136,8 +137,8 @@ const EXPECTED_INPUT: i64 = 1200 + 10 + 100;
 const EXPECTED_OUTPUT: i64 = 80 + 5 + 40;
 
 async fn query_totals(pool: &DbPool) -> (i64, i64) {
-    let from = Utc::now() - Duration::hours(1);
-    let to = Utc::now() + Duration::hours(1);
+    let from = Timestamp::now() - Duration::hours(1);
+    let to = Timestamp::now() + Duration::hours(1);
 
     let rows = statistics_usage_rows(pool, from, to, "day")
         .await
@@ -329,7 +330,7 @@ async fn statistics_default_view_includes_rows_created_today() {
     .await;
 
     // Default view: `to` falls back to "now", `from` to now - 30 days.
-    let now = Utc::now();
+    let now = Timestamp::now();
     let rows = statistics_usage_rows(&pool, now - Duration::days(30), now, "day")
         .await
         .expect("statistics_usage_rows over the default view");
@@ -341,11 +342,7 @@ async fn statistics_default_view_includes_rows_created_today() {
 
     // Bare `to` date naming today: parsed as the EXCLUSIVE end of that day
     // (next UTC midnight), so today's rows stay visible.
-    let end_of_today = Utc.from_utc_datetime(
-        &(now.date_naive() + Duration::days(1))
-            .and_hms_opt(0, 0, 0)
-            .expect("midnight exists"),
-    );
+    let end_of_today = Timestamp::from_utc(now.date().next_day().unwrap().midnight());
     let rows = statistics_usage_rows(&pool, now - Duration::hours(1), end_of_today, "day")
         .await
         .expect("statistics_usage_rows up to the end of today");
@@ -422,7 +419,7 @@ async fn historical_traces_and_individual_provider_calls_are_counted_exactly_onc
             insert_ai_artifact(&pool, input).await.unwrap();
         }
     }
-    let now = Utc::now() + Duration::minutes(1);
+    let now = Timestamp::now() + Duration::minutes(1);
     let from = now - Duration::hours(24);
     let usage = archivist_db::provider_usage_between(&pool, from, now)
         .await

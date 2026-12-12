@@ -5,11 +5,13 @@ use std::sync::LazyLock;
 
 pub mod ssrf;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+mod timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+use time::{Date, Duration};
+pub use timestamp::{Timestamp, calendar_date, parse_date};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3534,7 +3536,7 @@ pub fn extract_issue_date_suggestion(
     language: &LanguageDetection,
 ) -> Option<DocumentDateSuggestion> {
     let candidates = extract_date_candidates(text);
-    let mut best: Option<(NaiveDate, f32, String, Vec<String>)> = None;
+    let mut best: Option<(Date, f32, String, Vec<String>)> = None;
     for (date, evidence) in candidates {
         let context = evidence.to_lowercase();
         let mut score = if contains_issue_date_label(&context, &language.language) {
@@ -3544,7 +3546,7 @@ pub fn extract_issue_date_suggestion(
         } else {
             0.62
         };
-        if date.year() < 1990 || date.year() > Utc::now().year() + 1 {
+        if date.year() < 1990 || date.year() > Timestamp::now().date().year() + 1 {
             score -= 0.25;
         }
         let warnings = if contains_due_or_processing_label(&context) {
@@ -3563,7 +3565,7 @@ pub fn extract_issue_date_suggestion(
 
     best.map(
         |(date, confidence, evidence, warnings)| DocumentDateSuggestion {
-            date: date.format("%Y-%m-%d").to_string(),
+            date: date.to_string(),
             confidence: Some(confidence.clamp(0.0, 0.99)),
             evidence: Some(evidence),
             warnings,
@@ -3631,16 +3633,18 @@ const DOCUMENT_DATE_ANCHOR_WINDOW: usize = 80;
 /// each in the OCR text. Spelled-out month names ("May 12 2026") are
 /// not currently matched — that's a known limitation.
 pub fn document_date_has_anchor(date_iso: &str, ocr_text: &str) -> bool {
-    let Ok(parsed) = NaiveDate::parse_from_str(date_iso, "%Y-%m-%d") else {
+    let Ok(parsed) = parse_date(date_iso) else {
         return false;
     };
+    let (year, month, day) = parsed.to_calendar_date();
+    let month = u8::from(month);
     let renderings = [
-        parsed.format("%Y-%m-%d").to_string(),
-        parsed.format("%d.%m.%Y").to_string(),
-        parsed.format("%d/%m/%Y").to_string(),
-        parsed.format("%d-%m-%Y").to_string(),
-        parsed.format("%-d.%-m.%Y").to_string(),
-        parsed.format("%-d.%-m.%y").to_string(),
+        parsed.to_string(),
+        format!("{day:02}.{month:02}.{year:04}"),
+        format!("{day:02}/{month:02}/{year:04}"),
+        format!("{day:02}-{month:02}-{year:04}"),
+        format!("{day}.{month}.{year:04}"),
+        format!("{day}.{month}.{:02}", year.rem_euclid(100)),
     ];
     let text_lower = ocr_text.to_lowercase();
     for rendering in &renderings {
@@ -3787,8 +3791,8 @@ fn coerce_boolean_value(value: &serde_json::Value) -> Option<serde_json::Value> 
 fn coerce_date_value(value: &serde_json::Value) -> Option<serde_json::Value> {
     use serde_json::Value;
     let text = value.as_str()?;
-    let parsed = NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok()?;
-    Some(Value::String(parsed.format("%Y-%m-%d").to_string()))
+    let parsed = parse_date(text.trim()).ok()?;
+    Some(Value::String(parsed.to_string()))
 }
 
 fn coerce_float_value(value: &serde_json::Value) -> Option<serde_json::Value> {
@@ -3923,7 +3927,7 @@ pub fn validate_document_date_suggestion(
     confidence_threshold: f32,
 ) -> Result<DocumentDateSuggestion, Vec<ValidationError>> {
     let mut errors = Vec::new();
-    if NaiveDate::parse_from_str(&suggestion.date, "%Y-%m-%d").is_err() {
+    if parse_date(&suggestion.date).is_err() {
         errors.push(ValidationError::InvalidDate(suggestion.date.clone()));
     }
     let confidence = suggestion.confidence.unwrap_or(0.0).clamp(0.0, 1.0);
@@ -3963,7 +3967,7 @@ static MONTH_NAME_DAY_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid month-name-day date regex")
 });
 
-fn extract_date_candidates(text: &str) -> Vec<(NaiveDate, String)> {
+fn extract_date_candidates(text: &str) -> Vec<(Date, String)> {
     let mut candidates = Vec::new();
     let normalized_text = normalize_date_digits(text);
     // Byte ranges of the date portion of each ISO match, so the generic numeric
@@ -3978,7 +3982,7 @@ fn extract_date_candidates(text: &str) -> Vec<(NaiveDate, String)> {
             iso_spans.push((g2.start(), g4.end()));
         }
         if let (Some(year), Some(month), Some(day)) = (year, month, day)
-            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+            && let Some(date) = calendar_date(year, month, day)
         {
             candidates.push((
                 date,
@@ -4010,8 +4014,8 @@ fn extract_date_candidates(text: &str) -> Vec<(NaiveDate, String)> {
             // groups swapped (MM/DD) instead of silently discarding — this
             // recovers US-format dates like `01/13/2026` that are illegal as
             // DD/MM without changing any already-valid DD/MM parse.
-            let date = NaiveDate::from_ymd_opt(year, second, first)
-                .or_else(|| NaiveDate::from_ymd_opt(year, first, second));
+            let date =
+                calendar_date(year, second, first).or_else(|| calendar_date(year, first, second));
             if let Some(date) = date {
                 candidates.push((
                     date,
@@ -4031,7 +4035,7 @@ fn extract_date_candidates(text: &str) -> Vec<(NaiveDate, String)> {
         let month = captures.get(3).and_then(|m| m.as_str().parse::<u32>().ok());
         let day = captures.get(4).and_then(|m| m.as_str().parse::<u32>().ok());
         if let (Some(year), Some(month), Some(day)) = (year, month, day)
-            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+            && let Some(date) = calendar_date(year, month, day)
         {
             candidates.push((
                 date,
@@ -4050,7 +4054,7 @@ fn extract_date_candidates(text: &str) -> Vec<(NaiveDate, String)> {
         let month = captures.get(3).and_then(|m| month_number(m.as_str()));
         let year = captures.get(4).and_then(|m| parse_year(m.as_str()));
         if let (Some(day), Some(month), Some(year)) = (day, month, year)
-            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+            && let Some(date) = calendar_date(year, month, day)
         {
             candidates.push((
                 date,
@@ -4069,7 +4073,7 @@ fn extract_date_candidates(text: &str) -> Vec<(NaiveDate, String)> {
         let day = captures.get(3).and_then(|m| m.as_str().parse::<u32>().ok());
         let year = captures.get(4).and_then(|m| parse_year(m.as_str()));
         if let (Some(day), Some(month), Some(year)) = (day, month, year)
-            && let Some(date) = NaiveDate::from_ymd_opt(year, month, day)
+            && let Some(date) = calendar_date(year, month, day)
         {
             candidates.push((
                 date,
@@ -4645,7 +4649,7 @@ pub struct DashboardStageStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardTimeBucket {
-    pub bucket: DateTime<Utc>,
+    pub bucket: Timestamp,
     pub label: String,
     pub jobs_created: i64,
     pub jobs_succeeded: i64,
@@ -4657,7 +4661,7 @@ pub struct DashboardTimeBucket {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardBacklogPoint {
-    pub bucket: DateTime<Utc>,
+    pub bucket: Timestamp,
     pub label: String,
     pub total_documents: i64,
     pub complete: i64,
@@ -4675,7 +4679,7 @@ pub struct DashboardStatusCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardCostBucket {
-    pub bucket: DateTime<Utc>,
+    pub bucket: Timestamp,
     pub label: String,
     pub cost_usd: Option<f64>,
     pub request_count: i64,
@@ -4696,7 +4700,7 @@ pub struct DashboardProviderCostSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardStats {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub selected_range: String,
     pub available_ranges: Vec<DashboardRangeOption>,
     pub kpis: DashboardKpis,
@@ -4754,12 +4758,12 @@ pub struct NeedsAttentionItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardLiveStatus {
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
     pub workflow_mode: ProcessingMode,
     pub autopilot_enabled: bool,
     pub workflow_safety: WorkflowSafetyStatus,
     pub selector: ServiceProcessingStatus,
-    pub next_selector_scan_at: Option<DateTime<Utc>>,
+    pub next_selector_scan_at: Option<Timestamp>,
     pub llm: ServiceProcessingStatus,
     pub paperless: ServiceProcessingStatus,
     pub active_runs: Vec<DashboardLiveRun>,
@@ -4784,7 +4788,7 @@ pub struct ServiceProcessingStatus {
     pub state: String,
     pub title: String,
     pub description: String,
-    pub last_event_at: Option<DateTime<Utc>>,
+    pub last_event_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4796,9 +4800,9 @@ pub struct DashboardLiveRun {
     pub status: String,
     pub trigger_tag: String,
     pub stages: Vec<Stage>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub started_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4812,8 +4816,8 @@ pub struct DashboardLiveJob {
     pub attempts: i32,
     pub max_attempts: i32,
     pub lease_owner: Option<String>,
-    pub lease_until: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
+    pub lease_until: Option<Timestamp>,
+    pub updated_at: Timestamp,
     pub error_message: Option<String>,
 }
 
@@ -4826,7 +4830,7 @@ pub struct DashboardLiveLlmEvent {
     pub provider: String,
     pub model: String,
     pub duration_ms: Option<i32>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4839,8 +4843,8 @@ pub struct DashboardLiveFailure {
     pub failure_kind: String,
     pub attempts: i32,
     pub error_message: String,
-    pub next_attempt_at: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
+    pub next_attempt_at: Option<Timestamp>,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4985,11 +4989,11 @@ pub struct DocumentInventoryItem {
     pub complete: bool,
     /// Typed since migration 0043; serde keeps the wire format a plain
     /// "YYYY-MM-DD" string, so API consumers are unaffected.
-    pub document_date: Option<NaiveDate>,
+    pub document_date: Option<Date>,
     pub detected_language: Option<String>,
     pub detected_language_confidence: Option<f32>,
     pub detected_language_source: Option<String>,
-    pub last_seen_at: DateTime<Utc>,
+    pub last_seen_at: Timestamp,
     /// Paperless correspondent / document type ids with their names resolved
     /// against the synced `paperless_*` tables (#447). A name is null when the
     /// id is unset or not (yet) synced.

@@ -43,10 +43,10 @@ pub(crate) fn split_csv(value: Option<String>) -> Vec<String> {
 pub(crate) fn parse_inventory_date_filter(
     name: &str,
     raw: Option<&str>,
-) -> Result<Option<chrono::NaiveDate>, ApiError> {
+) -> Result<Option<time::Date>, ApiError> {
     match raw.map(str::trim).filter(|value| !value.is_empty()) {
         None => Ok(None),
-        Some(value) => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        Some(value) => archivist_core::parse_date(value)
             .map(Some)
             .map_err(|_| ApiError::bad_request(format!("'{name}' must be a YYYY-MM-DD date"))),
     }

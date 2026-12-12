@@ -2,8 +2,8 @@
 //! origin fields while mixed unhashed/v1/v2 history remains verifiable.
 
 use archivist_core::AuditEventInput;
+use archivist_core::Timestamp;
 use archivist_db::{DbPool, append_audit, connect, migrate, verify_audit_integrity};
-use chrono::{DateTime, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Executor, Row};
@@ -43,7 +43,7 @@ fn event(source_ip: Option<&str>, user_agent: Option<&str>) -> AuditEventInput {
 
 fn v1_hash(
     id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     prev_event_hash: &Option<String>,
     event: &AuditEventInput,
 ) -> String {
@@ -68,7 +68,7 @@ fn v1_hash(
 
 fn v2_hash(
     id: Uuid,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     prev_event_hash: &Option<String>,
     event: &AuditEventInput,
 ) -> String {
@@ -177,7 +177,7 @@ async fn mixed_unhashed_v1_v2_history_verifies_and_reports_coverage() {
     .expect("insert unhashed legacy event");
 
     let id = Uuid::parse_str("018f0000-0000-7000-8000-000000000010").unwrap();
-    let created_at = "2026-07-17T08:30:00Z".parse::<DateTime<Utc>>().unwrap();
+    let created_at = "2026-07-17T08:30:00Z".parse::<Timestamp>().unwrap();
     let legacy = event(Some("198.51.100.10"), Some("Legacy-Agent/1"));
     let hash = v1_hash(id, created_at, &None, &legacy);
     sqlx::query(
@@ -255,7 +255,7 @@ async fn pre_fix_nanosecond_hashes_remain_verifiable_after_upgrade() {
 
     let v1_id = Uuid::parse_str("018f0000-0000-7000-8000-000000000020").unwrap();
     let v1_created_at = "2026-07-17T08:30:00.123456789Z"
-        .parse::<DateTime<Utc>>()
+        .parse::<Timestamp>()
         .unwrap();
     let v1_event = event(Some("198.51.100.20"), Some("Legacy-Agent/1"));
     let v1_event_hash = v1_hash(v1_id, v1_created_at, &None, &v1_event);
@@ -291,7 +291,7 @@ async fn pre_fix_nanosecond_hashes_remain_verifiable_after_upgrade() {
 
     let v2_id = Uuid::parse_str("018f0000-0000-7000-8000-000000000021").unwrap();
     let v2_created_at = "2026-07-17T08:30:01.987654321Z"
-        .parse::<DateTime<Utc>>()
+        .parse::<Timestamp>()
         .unwrap();
     let v2_event = event(Some("198.51.100.21"), Some("Legacy-Agent/2"));
     let previous = Some(v1_event_hash.clone());
@@ -331,7 +331,7 @@ async fn pre_fix_nanosecond_hashes_remain_verifiable_after_upgrade() {
         .await
         .expect("append post-fix v2 event");
 
-    let stored_timestamps: Vec<DateTime<Utc>> =
+    let stored_timestamps: Vec<Timestamp> =
         sqlx::query_scalar("select created_at from audit_events order by chain_position limit 2")
             .fetch_all(&pool)
             .await
@@ -390,13 +390,13 @@ async fn concurrent_legacy_volume_verification_is_single_flight_and_persists_hin
         return;
     };
 
-    let base = "2026-07-17T09:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let base = "2026-07-17T09:00:00Z".parse::<Timestamp>().unwrap();
     let mut previous = None;
     for index in 0..128_i64 {
         let id = Uuid::now_v7();
         let suffix = index * 37 % 999 + 1;
         let created_at =
-            base + chrono::Duration::milliseconds(index) + chrono::Duration::nanoseconds(suffix);
+            base + time::Duration::milliseconds(index) + time::Duration::nanoseconds(suffix);
         let mut legacy = event(Some("198.51.100.30"), Some("Legacy-Volume/2"));
         legacy.after = Some(json!({
             "index": index,

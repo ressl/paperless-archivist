@@ -7,8 +7,8 @@ pub struct DocumentChatSessionRecord {
     pub id: Uuid,
     pub title: String,
     pub created_by: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,7 +21,7 @@ pub struct DocumentChatMessageRecord {
     pub model: Option<String>,
     pub metadata: Option<Value>,
     pub sources: Vec<DocumentChatSource>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,9 +4,10 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
+use archivist_core::Timestamp;
 use archivist_db::{DbPool, connect, migrate, provider_usage};
-use chrono::{Duration, Utc};
 use sqlx::Executor;
+use time::Duration;
 use uuid::Uuid;
 
 async fn fresh_pool() -> Option<DbPool> {
@@ -87,7 +88,7 @@ async fn provider_usage_does_not_fan_out_on_feedback() {
         .expect("insert feedback");
     }
 
-    let stats = provider_usage(&pool, Utc::now() - Duration::hours(1))
+    let stats = provider_usage(&pool, Timestamp::now() - Duration::hours(1))
         .await
         .expect("provider_usage");
     assert_eq!(stats.len(), 1);

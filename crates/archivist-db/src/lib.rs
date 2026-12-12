@@ -5,6 +5,7 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, OsRng, rand_core::RngCore};
 use aes_gcm::{Aes256Gcm, Key, KeyInit, Nonce};
 use anyhow::{Context, Result, anyhow};
+use archivist_core::Timestamp;
 use archivist_core::{
     AiArtifactStorageMode, AuditEventInput, BacklogCounts, DashboardBacklogPoint,
     DashboardComparison, DashboardCostBucket, DashboardLiveFailure, DashboardLiveJob,
@@ -17,7 +18,6 @@ use archivist_core::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Timelike, Utc};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnection, PgPoolOptions, PgRow};
 use sqlx::{Connection, PgPool, Postgres, QueryBuilder, Row, Transaction};
 use thiserror::Error;
+use time::{Date, Duration as TimeDelta};
 use uuid::Uuid;
 
 mod transitions;

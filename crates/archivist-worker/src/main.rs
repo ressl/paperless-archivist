@@ -5,13 +5,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use archivist_apply::recover_review_apply_intents;
 use archivist_config::AppConfig;
+use archivist_core::Timestamp;
 use archivist_db::{
     DbPool, StartupRepair, backfill_metadata_stage_for_ocr_only_runs,
     bump_text_num_ctx_if_too_small, bump_vision_num_ctx_if_too_small, connect, get_backlog_counts,
     get_runtime_settings, rebalance_backfilled_metadata_priorities, record_dashboard_snapshot,
     reset_stale_applying_reviews, reset_stuck_running_pipeline_runs,
 };
-use chrono::Utc;
 use secrecy::ExposeSecret;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -109,7 +109,7 @@ async fn run_worker(pool: DbPool, config: Arc<AppConfig>) -> Result<()> {
     let job_processing_running = Arc::new(AtomicBool::new(false));
     // #407: in-flight job registry + progress tracking for continuous
     // claiming, the per-job watchdog and the liveness heartbeat.
-    let supervisor = Arc::new(JobSupervisor::new(Utc::now().timestamp()));
+    let supervisor = Arc::new(JobSupervisor::new(Timestamp::now().unix_timestamp()));
 
     // Write a fresh dashboard snapshot near startup so the read path has something current
     // before the periodic tick fires (snapshots used to be written on every /dashboard read).
@@ -345,7 +345,7 @@ async fn run_worker(pool: DbPool, config: Arc<AppConfig>) -> Result<()> {
                         }
                         // #407: a completed claim cycle (even a failed or
                         // empty one) proves the claim loop is not wedged.
-                        supervisor.claim_cycle_completed(Utc::now().timestamp());
+                        supervisor.claim_cycle_completed(Timestamp::now().unix_timestamp());
                     });
                 }
                 if tick % 3 == 1 {
@@ -468,7 +468,7 @@ async fn run_worker(pool: DbPool, config: Arc<AppConfig>) -> Result<()> {
                 // recently and every in-flight job renewed its lease (or was
                 // aborted by its watchdog) in time. A job stuck where even the
                 // watchdog cannot abort it now fails liveness.
-                if supervisor.is_healthy(Utc::now().timestamp(), CLAIM_LOOP_STALL_LIMIT_SECONDS) {
+                if supervisor.is_healthy(Timestamp::now().unix_timestamp(), CLAIM_LOOP_STALL_LIMIT_SECONDS) {
                     write_liveness_heartbeat().await;
                 } else {
                     warn!(
@@ -487,7 +487,7 @@ async fn run_worker(pool: DbPool, config: Arc<AppConfig>) -> Result<()> {
 async fn write_liveness_heartbeat() {
     let path = std::env::var("ARCHIVIST_WORKER_HEARTBEAT_FILE")
         .unwrap_or_else(|_| "/tmp/archivist-worker.heartbeat".to_string());
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().unix_timestamp();
     if let Err(error) = tokio::fs::write(&path, now.to_string()).await {
         warn!(error = %error, path, "failed to write liveness heartbeat file");
     }

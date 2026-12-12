@@ -2,8 +2,13 @@
 
 use crate::*;
 
-fn utc(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+fn utc(y: i32, m: u32, d: u32, h: u8, min: u8, s: u8) -> Timestamp {
+    Timestamp::from_utc(
+        archivist_core::calendar_date(y, m, d)
+            .unwrap()
+            .with_hms(h, min, s)
+            .unwrap(),
+    )
 }
 
 #[test]
@@ -40,7 +45,7 @@ fn inventory_date_filters_parse_or_reject() {
     );
     assert_eq!(
         parse_inventory_date_filter("date_from", Some("2026-06-11")).unwrap(),
-        chrono::NaiveDate::from_ymd_opt(2026, 6, 11)
+        archivist_core::calendar_date(2026, 6, 11)
     );
     assert!(parse_inventory_date_filter("date_to", Some("11.06.2026")).is_err());
     assert!(parse_inventory_date_filter("date_to", Some("2026-13-40")).is_err());

@@ -31,12 +31,12 @@ pub struct ReviewItemRecord {
     #[serde(skip_serializing)]
     pub baseline: Value,
     pub conflict_fields: Value,
-    pub conflicted_at: Option<DateTime<Utc>>,
+    pub conflicted_at: Option<Timestamp>,
     pub validation_warnings: Value,
     pub debug_context: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paperless_title: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -75,11 +75,11 @@ pub struct ApplyIntentRecord {
     pub review_revert_status: Option<String>,
     pub state: String,
     pub last_error: Option<String>,
-    pub request_started_at: Option<DateTime<Utc>>,
-    pub confirmed_at: Option<DateTime<Utc>>,
-    pub finalized_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub request_started_at: Option<Timestamp>,
+    pub confirmed_at: Option<Timestamp>,
+    pub finalized_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Insert a review item for `job` and flip job/run/inventory to
@@ -579,7 +579,7 @@ pub async fn review_decision(
 /// but only while the exact conflict that was inspected is still current.
 pub struct ReviewBaselineResolution {
     pub expected_baseline: Value,
-    pub expected_conflicted_at: DateTime<Utc>,
+    pub expected_conflicted_at: Timestamp,
     pub baseline: Value,
 }
 
@@ -1923,7 +1923,7 @@ pub async fn list_pending_review_items_for_autopilot_drain(
 pub async fn latest_terminal_run_finished_at(
     pool: &DbPool,
     paperless_document_ids: &[i32],
-) -> Result<HashMap<i32, DateTime<Utc>>> {
+) -> Result<HashMap<i32, Timestamp>> {
     if paperless_document_ids.is_empty() {
         return Ok(HashMap::new());
     }

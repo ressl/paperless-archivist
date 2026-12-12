@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use archivist_ai::{AiProviderError, MetadataContractError};
+use archivist_core::Timestamp;
 use archivist_core::{AuditEventInput, RuntimeSettings, Stage};
 use archivist_db::{DbPool, JobRecord, release_job_lease_for_cooldown};
 use archivist_paperless::PaperlessError;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::json;
+use time::Duration as TimeDelta;
 use tracing::warn;
 
 use crate::providers::provider_name_for_stage;
@@ -187,7 +188,7 @@ pub(crate) async fn record_quota_cooldown_for_failure(
     settings: &RuntimeSettings,
     job: &JobRecord,
     error: &anyhow::Error,
-) -> Result<DateTime<Utc>> {
+) -> Result<Timestamp> {
     let (provider_name, retry_after_secs, message) =
         extract_quota_signal(error).unwrap_or_else(|| {
             (
@@ -197,7 +198,7 @@ pub(crate) async fn record_quota_cooldown_for_failure(
             )
         });
     let cooldown = quota_cooldown_duration(retry_after_secs);
-    let cooldown_until = Utc::now() + ChronoDuration::from_std(cooldown).unwrap_or_default();
+    let cooldown_until = Timestamp::now() + TimeDelta::try_from(cooldown).unwrap_or_default();
     let reason = format!(
         "{} (job {}, stage {})",
         truncate_for_audit(&message, 240),
@@ -311,7 +312,7 @@ pub(crate) async fn release_lease_for_cooldown(
     pool: &DbPool,
     job: &JobRecord,
     lease_owner: &str,
-    cooldown_until: DateTime<Utc>,
+    cooldown_until: Timestamp,
 ) -> Result<()> {
     let released = release_job_lease_for_cooldown(pool, job, lease_owner, cooldown_until)
         .await

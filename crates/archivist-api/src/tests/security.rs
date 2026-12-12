@@ -366,7 +366,7 @@ async fn review_status_of(pool: &DbPool, review_id: Uuid) -> String {
 #[test]
 fn cost_budget_json_reports_level_and_unknown_cost() {
     // #450
-    let month_start = Utc.with_ymd_and_hms(2026, 9, 1, 0, 0, 0).unwrap();
+    let month_start = Timestamp::from_utc(time::macros::datetime!(2026-09-01 00:00:00));
     let warning = cost_budget_json(100.0, 80, Some(85.0), month_start);
     assert_eq!(warning["level"], "warning");
     assert_eq!(warning["percent_used"], 85.0);
@@ -497,7 +497,7 @@ async fn chat_sessions_can_be_renamed_deleted_and_streamed_by_their_owner() {
             user,
             &hash_token(&session_token),
             &hash_token(&csrf_token),
-            Utc::now() + Duration::hours(1),
+            Timestamp::now() + Duration::hours(1),
         )
         .await
         .expect("session");
@@ -697,7 +697,7 @@ async fn review_endpoints_report_races_require_sessions_and_follow_token_roles()
         reviewer,
         &hash_token(&session_token),
         &hash_token(&csrf_token),
-        Utc::now() + Duration::hours(1),
+        Timestamp::now() + Duration::hours(1),
     )
     .await
     .expect("session");
@@ -828,7 +828,7 @@ async fn session_for_roles(pool: &DbPool, label: &str, roles: &[Role]) -> (Strin
         user,
         &hash_token(&session_token),
         &hash_token(&csrf_token),
-        Utc::now() + Duration::hours(1),
+        Timestamp::now() + Duration::hours(1),
     )
     .await
     .expect("session");
@@ -1190,7 +1190,7 @@ async fn audit_export_is_audited_and_its_deadline_frees_the_pool() {
         auditor,
         &hash_token(&session_token),
         &hash_token(&random_token()),
-        Utc::now() + Duration::hours(1),
+        Timestamp::now() + Duration::hours(1),
     )
     .await
     .expect("session");

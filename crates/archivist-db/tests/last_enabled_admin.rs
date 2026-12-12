@@ -2,13 +2,14 @@
 //! at least one enabled administrator, including concurrent demotions.
 
 use archivist_core::Role;
+use archivist_core::Timestamp;
 use archivist_db::{
     DbPool, LastEnabledAdminError, OidcUserInput, connect, create_session, create_user_with_roles,
     list_users, migrate, set_user_enabled, set_user_roles, upsert_oidc_user,
 };
-use chrono::{Duration, Utc};
 use sqlx::{Executor, Row};
 use std::sync::Arc;
+use time::Duration;
 use tokio::sync::{Barrier, Mutex, MutexGuard};
 use tokio::time::{Duration as TokioDuration, sleep, timeout};
 use uuid::Uuid;
@@ -85,7 +86,7 @@ async fn sole_admin_rejects_self_and_foreign_disable_or_demotion_without_revokin
         admin,
         "session-hash",
         "csrf-hash",
-        Utc::now() + Duration::hours(1),
+        Timestamp::now() + Duration::hours(1),
     )
     .await
     .expect("create admin session");
@@ -135,7 +136,7 @@ async fn sole_admin_rejects_self_and_foreign_disable_or_demotion_without_revokin
         .expect("admin exists");
     assert!(user.enabled);
     assert!(user.roles.contains(&Role::Admin));
-    let revoked_at: Option<chrono::DateTime<Utc>> =
+    let revoked_at: Option<Timestamp> =
         sqlx::query_scalar("select revoked_at from sessions where id = $1")
             .bind(session_id)
             .fetch_one(&pool)

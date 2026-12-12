@@ -7,14 +7,15 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use archivist_config::AppConfig;
+use archivist_core::Timestamp;
 use archivist_core::{AuditEventInput, RuntimeSettings, Stage};
 use archivist_db::{
     DbPool, JobRecord, append_audit, claim_jobs_for_archive, fail_job, get_runtime_settings,
     increment_metric_counter,
 };
 use archivist_paperless::PaperlessClient;
-use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::json;
+use time::Duration as TimeDelta;
 use tracing::{Instrument, info, info_span, warn};
 
 use crate::failure::{
@@ -338,7 +339,7 @@ pub(crate) const CLAIM_LOOP_STALL_LIMIT_SECONDS: i64 = 600;
 /// window plus the watchdog grace and two watchdog intervals, i.e. strictly
 /// after the watchdog would have aborted a hung job. #407
 fn job_progress_deadline(lease_seconds: i64) -> i64 {
-    Utc::now().timestamp()
+    Timestamp::now().unix_timestamp()
         + lease_seconds
         + JOB_WATCHDOG_GRACE_SECONDS
         + 2 * JOB_WATCHDOG_INTERVAL.as_secs() as i64
@@ -366,7 +367,7 @@ fn spawn_job_watchdog(
             || job_task.is_finished(),
             || supervisor.touch(tracking_id, job_progress_deadline(lease_seconds)),
             JOB_WATCHDOG_INTERVAL,
-            ChronoDuration::seconds(JOB_WATCHDOG_GRACE_SECONDS),
+            TimeDelta::seconds(JOB_WATCHDOG_GRACE_SECONDS),
         )
         .await;
         if verdict == WatchdogVerdict::Stalled {

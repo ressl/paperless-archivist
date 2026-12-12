@@ -10,5 +10,5 @@ name = "sqlx"
 
 [dependencies]
 # SQLx Core is semver-exempt, so both packages must stay exactly in lockstep.
-sqlx-core = { version = "=0.9.0", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "chrono", "uuid", "json", "migrate"] }
-sqlx-postgres = { version = "=0.9.0", default-features = false, features = ["chrono", "uuid", "json", "migrate"] }
+sqlx-core = { version = "=0.9.0", default-features = false, features = ["_rt-tokio", "_tls-rustls-ring-webpki", "time", "uuid", "json", "migrate"] }
+sqlx-postgres = { version = "=0.9.0", default-features = false, features = ["time", "uuid", "json", "migrate"] }

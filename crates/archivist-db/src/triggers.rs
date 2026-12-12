@@ -4,12 +4,12 @@ use super::*;
 #[derive(Debug, Serialize)]
 pub struct PaperlessTrigger {
     pub document_id: i32,
-    pub modified_at: Option<DateTime<Utc>>,
+    pub modified_at: Option<Timestamp>,
     pub stages: Vec<Stage>,
     pub trigger_tag: String,
 }
 
-pub async fn trigger_cursor(pool: &DbPool, archive: &str) -> Result<Option<DateTime<Utc>>> {
+pub async fn trigger_cursor(pool: &DbPool, archive: &str) -> Result<Option<Timestamp>> {
     Ok(sqlx::query_scalar(
         "select last_cursor from paperless_trigger_progress where archive_identity = $1",
     )
@@ -23,7 +23,7 @@ pub async fn trigger_cursor(pool: &DbPool, archive: &str) -> Result<Option<DateT
 pub async fn publish_trigger_scan(
     pool: &DbPool,
     archive: &str,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     requests: &[PaperlessTrigger],
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
@@ -69,8 +69,8 @@ pub async fn publish_trigger_scan(
 /// A terminal run counts only for stages with actual jobs. The run's
 /// declared plan can differ from its jobs after operator intervention.
 fn trigger_already_handled(
-    finished: Option<DateTime<Utc>>,
-    modified: Option<DateTime<Utc>>,
+    finished: Option<Timestamp>,
+    modified: Option<Timestamp>,
     stages: &[Stage],
     jobs: &[String],
 ) -> bool {
@@ -121,7 +121,7 @@ pub async fn schedule_pending_triggers(
             .unwrap_or_default();
         let requested = live.workflow.tags.stages_requested_by_tags(&names);
         stages.retain(|stage| requested.contains(stage));
-        let modified: Option<DateTime<Utc>> = request.try_get("modified_at")?;
+        let modified: Option<Timestamp> = request.try_get("modified_at")?;
         let tag: String = request.try_get("trigger_tag")?;
         let latest = sqlx::query(concat!(
             r#"select case when pr.status in ("#,
@@ -184,9 +184,9 @@ mod tests {
 
     #[test]
     fn terminal_trigger_suppression_needs_a_timestamp_and_every_requested_stage() {
-        let finished = Utc::now();
-        let before = finished - ChronoDuration::seconds(30);
-        let after = finished + ChronoDuration::seconds(30);
+        let finished = Timestamp::now();
+        let before = finished - TimeDelta::seconds(30);
+        let after = finished + TimeDelta::seconds(30);
         let jobs = vec!["metadata".to_owned()];
         let handled = |end, changed, stage| trigger_already_handled(end, changed, &[stage], &jobs);
         assert!(handled(Some(finished), Some(before), Stage::Metadata));

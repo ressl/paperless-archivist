@@ -4,17 +4,18 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 use archivist_core::RuntimeSettings;
+use archivist_core::Timestamp;
 use archivist_db::{
     DbPool, trigger_cursor, upsert_inventory_item, upsert_paperless_custom_field,
     upsert_paperless_named_entity, upsert_paperless_tag,
 };
 use archivist_paperless::{PaperlessClient, PaperlessDocumentSummary, PaperlessTag};
-use chrono::{Duration as ChronoDuration, Utc};
+use time::Duration as TimeDelta;
 
 use archivist_apply::ensure_tag_cached;
 
 pub(crate) struct PaperlessSyncSnapshot {
-    pub(crate) started_at: chrono::DateTime<Utc>,
+    pub(crate) started_at: Timestamp,
     pub(crate) archive: String,
     pub(crate) tags: Vec<PaperlessTag>,
     pub(crate) documents: Vec<PaperlessDocumentSummary>,
@@ -30,7 +31,7 @@ pub(crate) async fn sync_metadata(
         paperless.archive_identity(),
         settings.paperless.active_archive.to_ascii_lowercase()
     );
-    let sync_started_at = Utc::now();
+    let sync_started_at = Timestamp::now();
     let mut tags = paperless.list_tags().await?;
     // Reuse the already-fetched catalog via `ensure_tag_cached`, which only
     // calls Paperless when a workflow tag is genuinely missing. The previous
@@ -47,9 +48,8 @@ pub(crate) async fn sync_metadata(
     // (first run) or a delta error falls back to a full list. Tags,
     // correspondents and types stay full; they are small relative to documents.
     let cursor = trigger_cursor(pool, &archive).await?;
-    let delta_cursor = cursor.map(|cursor| {
-        cursor - ChronoDuration::minutes(settings.paperless.delta_sync_overlap_minutes)
-    });
+    let delta_cursor = cursor
+        .map(|cursor| cursor - TimeDelta::minutes(settings.paperless.delta_sync_overlap_minutes));
     // These four catalog fetches are independent GETs against Paperless; run
     // them concurrently rather than serially. The tag list above must stay
     // sequential because `ensure_tag_cached` mutates it in place. custom_fields

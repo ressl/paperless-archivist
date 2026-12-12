@@ -3,6 +3,7 @@
 //!
 //! Run with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored --test-threads=1`.
 
+use archivist_core::Timestamp;
 use archivist_core::{AuditEventInput, Role};
 use archivist_db::{
     AuditEventFilter, DbPool, INVENTORY_SAVED_VIEW_LIMIT, InventoryIdFilter, InventoryQuery,
@@ -11,9 +12,9 @@ use archivist_db::{
     get_audit_event, list_audit_events, list_inventory, list_inventory_keyset,
     list_inventory_views, migrate, update_inventory_view,
 };
-use chrono::{Duration, TimeZone, Utc};
 use serde_json::json;
 use sqlx::{Executor, Row};
+use time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
@@ -286,7 +287,7 @@ async fn audit_events_filter_and_keyset_paginate_without_gaps() {
     }
     // Ten events sharing one timestamp: the id tie-breaker must page them
     // without skipping or repeating a row.
-    let tie = Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+    let tie = Timestamp::from_utc(time::macros::datetime!(2026-01-15 12:00:00));
     for _ in 0..10 {
         sqlx::query(
             "insert into audit_events (event_type, actor_type, created_at, hash_version) values ('test.tie', 'system', $1, null)",
@@ -422,7 +423,7 @@ async fn audit_keyset_queries_use_ordered_indexes() {
         .expect("append");
     }
     pool.execute("analyze audit_events").await.expect("analyze");
-    let cursor = Some((Utc::now(), Uuid::now_v7()));
+    let cursor = Some((Timestamp::now(), Uuid::now_v7()));
     let cases = [
         (
             "audit_events_document_keyset_idx",

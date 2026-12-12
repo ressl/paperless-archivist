@@ -928,8 +928,8 @@ pub struct MetadataRunHeader {
     pub run_id: Uuid,
     pub paperless_document_id: i32,
     pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
 }
 
 /// Most recent `ai_artifacts` row for a given run + `stage = 'metadata'`.
@@ -941,7 +941,7 @@ pub struct MetadataArtifact {
     pub model: String,
     pub provider: String,
     pub normalized_output: Option<Value>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// One `review_items` row scoped to a metadata-stage run. Stage stays as a
@@ -958,7 +958,7 @@ pub struct MetadataReviewItem {
     pub suggested_patch: Value,
     pub edited_patch: Option<Value>,
     pub validation_warnings: Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// The most recent confirmed metadata write for the run, with the fields
@@ -971,7 +971,7 @@ pub struct MetadataApplyAudit {
     pub run_id: Uuid,
     pub after: Option<Value>,
     pub outcome: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Most recent metadata-stage `pipeline_runs` row for a document.

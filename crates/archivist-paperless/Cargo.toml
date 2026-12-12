@@ -9,7 +9,6 @@ anyhow.workspace = true
 archivist-core = { path = "../archivist-core" }
 async-trait.workspace = true
 bytes.workspace = true
-chrono.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

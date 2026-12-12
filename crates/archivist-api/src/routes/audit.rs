@@ -45,38 +45,36 @@ pub(crate) fn parse_audit_time_bound(
     name: &str,
     raw: Option<&str>,
     end_of_day: bool,
-) -> Result<Option<DateTime<Utc>>, ApiError> {
+) -> Result<Option<Timestamp>, ApiError> {
     let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    if let Ok(instant) = DateTime::parse_from_rfc3339(value) {
-        return Ok(Some(instant.with_timezone(&Utc)));
+    if let Ok(instant) = value.parse::<Timestamp>() {
+        return Ok(Some(instant));
     }
-    let date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
+    let date = archivist_core::parse_date(value).map_err(|_| {
         ApiError::bad_request(format!(
             "'{name}' must be an RFC 3339 timestamp or a YYYY-MM-DD date"
         ))
     })?;
     let date = if end_of_day {
-        date.succ_opt()
+        date.next_day()
             .ok_or_else(|| ApiError::bad_request(format!("'{name}' is out of range")))?
     } else {
         date
     };
-    Ok(Some(date.and_time(chrono::NaiveTime::MIN).and_utc()))
+    Ok(Some(Timestamp::from_utc(date.midnight())))
 }
 
 /// Encode the keyset position of the last returned audit event (#448). The
 /// cursor is opaque to clients: base64url of `<created_at micros>|<id>`.
-pub(crate) fn encode_audit_cursor(created_at: DateTime<Utc>, id: Uuid) -> String {
+pub(crate) fn encode_audit_cursor(created_at: Timestamp, id: Uuid) -> String {
     use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
-        "{}|{id}",
-        created_at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-    ))
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!("{}|{id}", created_at.to_rfc3339_micros()))
 }
 
-pub(crate) fn decode_audit_cursor(raw: &str) -> Result<(DateTime<Utc>, Uuid), ApiError> {
+pub(crate) fn decode_audit_cursor(raw: &str) -> Result<(Timestamp, Uuid), ApiError> {
     use base64::Engine as _;
     let invalid = || ApiError::bad_request("invalid audit cursor");
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -84,9 +82,7 @@ pub(crate) fn decode_audit_cursor(raw: &str) -> Result<(DateTime<Utc>, Uuid), Ap
         .map_err(|_| invalid())?;
     let text = String::from_utf8(bytes).map_err(|_| invalid())?;
     let (created_at, id) = text.split_once('|').ok_or_else(invalid)?;
-    let created_at = DateTime::parse_from_rfc3339(created_at)
-        .map_err(|_| invalid())?
-        .with_timezone(&Utc);
+    let created_at = created_at.parse::<Timestamp>().map_err(|_| invalid())?;
     let id = Uuid::parse_str(id).map_err(|_| invalid())?;
     Ok((created_at, id))
 }
@@ -323,7 +319,7 @@ pub(crate) async fn write_audit_export(pool: &DbPool, tx: AuditExportSender) {
     // Keyset pagination on the (created_at, id) sort key instead of one
     // long-lived cursor: every page releases its pool connection before the
     // rows are pushed to the (possibly stalled) client. #394
-    let mut cursor: Option<(DateTime<Utc>, Uuid)> = None;
+    let mut cursor: Option<(Timestamp, Uuid)> = None;
     loop {
         let rows = match sqlx::query(
             r#"
@@ -373,7 +369,7 @@ pub(crate) async fn write_audit_export(pool: &DbPool, tx: AuditExportSender) {
             return;
         };
         match (
-            last.try_get::<DateTime<Utc>, _>("created_at"),
+            last.try_get::<Timestamp, _>("created_at"),
             last.try_get::<Uuid, _>("id"),
         ) {
             (Ok(created_at), Ok(id)) => cursor = Some((created_at, id)),
@@ -398,7 +394,7 @@ pub(crate) fn audit_csv_row(row: &sqlx::postgres::PgRow) -> Result<String, sqlx:
     let paperless_document_id: Option<i32> = row.try_get("paperless_document_id")?;
     let outcome: String = row.try_get("outcome")?;
     let error_message: Option<String> = row.try_get("error_message")?;
-    let created_at: DateTime<Utc> = row.try_get("created_at")?;
+    let created_at: Timestamp = row.try_get("created_at")?;
     let metadata: Option<Value> = row.try_get("metadata")?;
     let prev_event_hash: Option<String> = row.try_get("prev_event_hash")?;
     let event_hash: Option<String> = row.try_get("event_hash")?;

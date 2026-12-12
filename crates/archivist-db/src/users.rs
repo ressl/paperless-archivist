@@ -32,7 +32,7 @@ pub struct AuthUser {
     pub password_hash: String,
     pub enabled: bool,
     pub failed_login_count: i32,
-    pub locked_until: Option<DateTime<Utc>>,
+    pub locked_until: Option<Timestamp>,
     pub roles: Vec<Role>,
 }
 
@@ -43,7 +43,7 @@ pub struct SessionPrincipal {
     pub username: String,
     pub roles: Vec<Role>,
     pub csrf_secret_hash: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,10 +51,10 @@ pub struct SessionView {
     pub id: Uuid,
     pub user_id: Uuid,
     pub username: String,
-    pub expires_at: DateTime<Utc>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub last_seen_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
+    pub revoked_at: Option<Timestamp>,
+    pub last_seen_at: Option<Timestamp>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,10 +103,10 @@ pub struct ApiTokenView {
     pub name: String,
     pub scopes: Vec<String>,
     pub created_by: Option<Uuid>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<Timestamp>,
+    pub revoked_at: Option<Timestamp>,
+    pub last_used_at: Option<Timestamp>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,8 +116,8 @@ pub struct UserListItem {
     pub email: Option<String>,
     pub enabled: bool,
     pub roles: Vec<Role>,
-    pub last_login_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<Timestamp>,
+    pub created_at: Timestamp,
 }
 
 pub async fn has_any_user(pool: &DbPool) -> Result<bool> {
@@ -520,7 +520,7 @@ pub async fn create_oidc_login_state(
     nonce: &str,
     pkce_verifier: &str,
     return_to: Option<&str>,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     sqlx::query("delete from oidc_login_states where expires_at <= now()")
@@ -1077,7 +1077,7 @@ pub async fn create_session(
     user_id: Uuid,
     session_hash: &str,
     csrf_secret_hash: &str,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 ) -> Result<Uuid> {
     let id = sqlx::query(
         r#"
@@ -1542,7 +1542,7 @@ pub async fn create_api_token(
     token_hash: &str,
     scopes: &[String],
     created_by: Uuid,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 ) -> Result<Uuid> {
     let mut tx = pool.begin().await?;
     let id: Uuid = sqlx::query(
@@ -1619,7 +1619,7 @@ pub async fn rotate_api_token(
     id: Uuid,
     token_hash: &str,
     actor_id: Uuid,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 ) -> Result<Uuid> {
     let mut tx = pool.begin().await?;
     let existing = sqlx::query(

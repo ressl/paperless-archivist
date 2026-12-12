@@ -208,7 +208,7 @@ pub(crate) async fn harness_user(pool: &DbPool, label: &str, roles: &[Role]) -> 
         user_id,
         &hash_token(&token),
         &hash_token(&csrf),
-        Utc::now() + Duration::hours(1),
+        Timestamp::now() + Duration::hours(1),
     )
     .await
     .expect("harness session");

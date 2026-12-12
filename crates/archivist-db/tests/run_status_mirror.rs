@@ -11,13 +11,14 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
+use archivist_core::Timestamp;
 use archivist_core::{ProcessingMode, Stage};
 use archivist_db::{
     DbPool, claim_jobs, connect, create_run_with_jobs, migrate, release_job_lease_for_cooldown,
     reset_stuck_running_pipeline_runs,
 };
-use chrono::{Duration, Utc};
 use sqlx::{Executor, Row};
+use time::Duration;
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
@@ -113,7 +114,7 @@ async fn cooldown_lease_release_keeps_run_status_mirror_in_sync() {
     );
 
     // Provider cooldown: release the lease without burning an attempt.
-    let cooldown_until = Utc::now() + Duration::hours(2);
+    let cooldown_until = Timestamp::now() + Duration::hours(2);
     let released = release_job_lease_for_cooldown(&pool, job, "test-worker", cooldown_until)
         .await
         .expect("release lease for cooldown");
@@ -142,10 +143,10 @@ async fn cooldown_lease_release_keeps_run_status_mirror_in_sync() {
         None
     );
     let run_after = job_row
-        .try_get::<chrono::DateTime<Utc>, _>("run_after")
+        .try_get::<Timestamp, _>("run_after")
         .expect("run_after");
     assert!(
-        (run_after - cooldown_until).num_milliseconds().abs() <= 1,
+        (run_after - cooldown_until).whole_milliseconds().abs() <= 1,
         "run_after should be parked on the cooldown expiry"
     );
 
