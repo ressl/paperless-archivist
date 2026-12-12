@@ -355,3 +355,86 @@ async fn statistics_default_view_includes_rows_created_today() {
         "a bare `to` date naming today must cover the whole current day"
     );
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn historical_traces_and_individual_provider_calls_are_counted_exactly_once() {
+    let Some((_guard, pool)) = fresh_pool().await else {
+        return;
+    };
+    let run_id = seed_run(&pool).await;
+    let job_id = sqlx::query_scalar(
+        "insert into jobs (run_id, paperless_document_id, stage, status, payload)
+         values ($1, 1, 'metadata', 'running', '{}') returning id",
+    )
+    .bind(run_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let job = archivist_db::JobRecord {
+        id: job_id,
+        run_id,
+        paperless_document_id: 1,
+        stage: Stage::Metadata,
+        mode: archivist_core::ProcessingMode::FullAuto,
+        status: "running".into(),
+        attempts: 1,
+        max_attempts: 3,
+        payload: json!({}),
+    };
+    for (purpose, model, tokens) in [
+        ("classifier", "main", 10),
+        ("metadata", "main", 20),
+        ("consensus", "second", 30),
+    ] {
+        archivist_db::record_provider_call(
+            &pool,
+            &job,
+            purpose,
+            "vendor",
+            model,
+            100,
+            &json!({"usage":{"prompt_tokens":tokens, "completion_tokens":1}}),
+        )
+        .await
+        .unwrap();
+    }
+    for (model, tokens, metered) in [("historical", 40, false), ("main", 20, true)] {
+        let input = AiArtifactInput {
+            run_id,
+            job_id,
+            stage: Stage::Metadata,
+            provider: "vendor",
+            model,
+            prompt_id: None,
+            input_hash: "hash",
+            request: None,
+            response: Some(json!({"usage":{"prompt_tokens":tokens, "completion_tokens":1}})),
+            normalized_output: None,
+            duration_ms: 100,
+            storage_mode: AiArtifactStorageMode::Redacted,
+        };
+        if metered {
+            archivist_db::insert_metered_ai_artifact(&pool, input)
+                .await
+                .unwrap();
+        } else {
+            insert_ai_artifact(&pool, input).await.unwrap();
+        }
+    }
+    let now = Utc::now() + Duration::minutes(1);
+    let from = now - Duration::hours(24);
+    let usage = archivist_db::provider_usage_between(&pool, from, now)
+        .await
+        .unwrap();
+    assert_eq!(usage.len(), 3);
+    assert_eq!(usage.iter().map(|p| p.request_count).sum::<i64>(), 4);
+    assert_eq!(usage.iter().map(|p| p.input_tokens).sum::<i64>(), 100);
+    assert_eq!(usage.iter().map(|p| p.output_tokens).sum::<i64>(), 4);
+    let main = usage.iter().find(|p| p.model == "main").unwrap();
+    assert_eq!((main.input_tokens, main.request_count), (30, 2));
+    let buckets = provider_bucket_entries(&pool, from, now, DashboardRange::Last24Hours)
+        .await
+        .unwrap();
+    assert_eq!(buckets.iter().map(|p| p.input_tokens).sum::<i64>(), 100);
+}

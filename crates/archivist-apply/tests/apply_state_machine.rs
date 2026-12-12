@@ -178,6 +178,65 @@ async fn review_conflict_reads_latest_document_but_never_creates_an_intent_or_pa
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn unchanged_business_tags_are_not_counted_as_a_metadata_write() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let (client, state) = mock_client(false).await;
+    let original = client.get_document(1).await.unwrap();
+    let mut planned = request(
+        serde_json::from_value(json!({"tags": [1, 2]})).unwrap(),
+        &client,
+    );
+    planned.review_precondition = Some(ReviewApplyPrecondition {
+        baseline: review_apply_baseline_for_archive(&original, &client),
+        tag_operations: ReviewTagOperations {
+            additions: vec![100],
+            removals: vec![],
+        },
+    });
+    // The suggestion was already accepted directly in Paperless.
+    state.lock().await.document["tags"] = json!([1, 2]);
+    let applied = apply_document(&pool, &client, planned).await.unwrap();
+    let flags: Value =
+        sqlx::query_scalar("select metadata from paperless_apply_intents where attempt_id = $1")
+            .bind(applied.attempt_id())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(flags["business_tags"], false);
+    assert_eq!(state.lock().await.document["tags"], json!([1, 2, 100]));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn automatic_apply_merges_changes_made_while_the_model_was_running() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let (client, state) = mock_client(false).await;
+    let original = client.get_document(1).await.unwrap();
+    let mut planned = request(
+        serde_json::from_value(json!({"tags": [1, 2]})).unwrap(),
+        &client,
+    );
+    planned.review_precondition = Some(ReviewApplyPrecondition {
+        baseline: review_apply_baseline_for_archive(&original, &client),
+        tag_operations: ReviewTagOperations {
+            additions: vec![100],
+            removals: vec![],
+        },
+    });
+    // The operator removed 1 and added 3 after the model saw [1].
+    state.lock().await.document["tags"] = json!([3]);
+    apply_document(&pool, &client, planned).await.unwrap();
+    let state = state.lock().await;
+    assert_eq!(state.document["tags"], json!([2, 3, 100]));
+    assert_eq!(state.patch_count, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn ambiguous_success_is_reconciled_and_never_patched_twice() {
     let Some(pool) = fresh_pool().await else {
         return;
@@ -439,6 +498,11 @@ async fn transient_patch_failure_keeps_the_same_patch_retryable() {
         .await
         .expect_err("503 must surface as an error");
     assert!(error.to_string().contains("will be retried"), "{error:#}");
+    assert!(
+        error
+            .downcast_ref::<archivist_paperless::PaperlessError>()
+            .is_some_and(archivist_paperless::PaperlessError::is_transient)
+    );
     let hash = patch_hash(&request.patch).expect("hash");
     let state_after_failure: String = sqlx::query_scalar(
         "select state from paperless_apply_intents where source_key = $1 and patch_hash = $2",
@@ -460,6 +524,57 @@ async fn transient_patch_failure_keeps_the_same_patch_retryable() {
     let guard = state.lock().await;
     assert_eq!(guard.patch_count, 2);
     assert_eq!(guard.document["title"], "new");
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn prepared_retry_does_not_overwrite_an_intervening_edit() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let (client, state) = transient_failure_mock().await;
+    let request = request(title_patch(), &client);
+    let error = apply_document(&pool, &client, request.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<archivist_paperless::PaperlessError>()
+            .unwrap()
+            .is_transient()
+    );
+    state.lock().await.document["title"] = json!("manual");
+    let error = resume_apply_source(&pool, &client, &request.source_key)
+        .await
+        .unwrap_err();
+    assert!(error.is::<ReviewApplyConflict>());
+    let state = state.lock().await;
+    assert_eq!(state.patch_count, 1);
+    assert_eq!(state.document["title"], "manual");
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn review_recovery_reports_conflict_and_releases_only_its_own_claim() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let (client, state) = mock_client(false).await;
+    let request = human_review_request(&pool, &client).await;
+    prepare_request(&pool, &request, &client).await;
+    state.lock().await.document["title"] = json!("manual");
+    let sweep = recover_review_apply_intents(&pool, &client, 10)
+        .await
+        .unwrap();
+    assert_eq!(sweep.failed_settled, 1);
+    let row: (String, Value) =
+        sqlx::query_as("select status, conflict_fields from review_items where id=$1")
+            .bind(request.review_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, ("pending".to_owned(), json!(["title"])));
+    assert_eq!(state.lock().await.patch_count, 0);
 }
 
 async fn human_review_request(pool: &DbPool, client: &PaperlessClient) -> ApplyRequest {
@@ -484,7 +599,17 @@ async fn human_review_request(pool: &DbPool, client: &PaperlessClient) -> ApplyR
     }
 }
 
-async fn prepare_request(pool: &DbPool, request: &ApplyRequest) -> uuid::Uuid {
+async fn prepare_request(
+    pool: &DbPool,
+    request: &ApplyRequest,
+    client: &PaperlessClient,
+) -> uuid::Uuid {
+    let mut metadata = request.metadata.clone();
+    let document = client
+        .get_document(request.paperless_document_id)
+        .await
+        .unwrap();
+    metadata["dispatch_baseline"] = archivist_apply::review_apply_baseline(&document);
     prepare_apply_intent(
         pool,
         &ApplyIntentInput {
@@ -499,7 +624,7 @@ async fn prepare_request(pool: &DbPool, request: &ApplyRequest) -> uuid::Uuid {
             patch_hash: patch_hash(&request.patch).expect("hash"),
             patch: serde_json::to_value(&request.patch).expect("patch"),
             before: request.before.clone(),
-            metadata: request.metadata.clone(),
+            metadata,
             review_revert_status: request.review_revert_status.clone(),
         },
     )
@@ -564,7 +689,7 @@ async fn concurrent_recovery_workers_do_not_take_over_each_others_patch() {
     };
     let (client, state) = mock_client(false).await;
     let request = human_review_request(&pool, &client).await;
-    prepare_request(&pool, &request).await;
+    prepare_request(&pool, &request, &client).await;
     let gate = Arc::new(PatchGate::default());
     state.lock().await.patch_gate = Some(gate.clone());
     let task_pool = pool.clone();
@@ -651,9 +776,9 @@ async fn recovery_preserves_null_clears_and_uses_only_one_pool_connection() {
     let mut request = human_review_request(&pool, &client).await;
     request.patch.correspondent = Some(None);
     request.patch.document_type = Some(None);
-    prepare_request(&pool, &request).await;
     state.lock().await.document["correspondent"] = json!(7);
     state.lock().await.document["document_type"] = json!(9);
+    prepare_request(&pool, &request, &client).await;
     let single = connect(&std::env::var("DATABASE_URL").expect("database URL"), 1)
         .await
         .expect("single connection pool");
@@ -711,6 +836,12 @@ async fn sibling_reviews_preserve_tags_after_a_busy_document_retry() {
     tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
         .await
         .unwrap();
+    // A reconciliation tick must not read an old tags array while a review
+    // is replacing it. Retrying after the review must preserve both changes.
+    let maintenance = archivist_apply::update_document_tags(&pool, &client, 1, &[101], &[])
+        .await
+        .unwrap_err();
+    assert!(maintenance.is::<archivist_apply::ApplySourceBusy>());
     let busy = apply_document(&pool, &client, second.clone())
         .await
         .unwrap_err();
@@ -718,11 +849,14 @@ async fn sibling_reviews_preserve_tags_after_a_busy_document_retry() {
     gate.finish.notify_one();
     task.await.unwrap().unwrap();
     state.lock().await.patch_gate = None;
+    archivist_apply::update_document_tags(&pool, &client, 1, &[101], &[])
+        .await
+        .unwrap();
     apply_document(&pool, &client, second).await.unwrap();
     let state = state.lock().await;
-    assert_eq!(state.document["tags"], json!([1, 2, 100]));
+    assert_eq!(state.document["tags"], json!([1, 2, 100, 101]));
     assert_eq!(state.document["title"], "new");
-    assert_eq!(state.patch_count, 2);
+    assert_eq!(state.patch_count, 3);
 }
 
 #[tokio::test]

@@ -263,7 +263,7 @@ pub(crate) async fn audit_export(
     // Use a bounded channel so the writer task applies backpressure when
     // the HTTP client (or proxy) is slow. Capacity 16 is plenty for
     // one-CSV-row-at-a-time delivery.
-    let (tx, rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+    let (tx, rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16 + 1);
     let pool = state.pool.clone();
     tokio::spawn(async move {
         let _slot = slot;
@@ -290,7 +290,11 @@ pub(crate) async fn run_audit_export(
     tx: AuditExportSender,
     deadline: std::time::Duration,
 ) {
-    let error_tx = tx.clone();
+    // Reserve the terminal error slot before the first data chunk. A slow
+    // reader can fill every data slot without turning a timeout into EOF.
+    let Ok(error_slot) = tx.clone().reserve_owned().await else {
+        return;
+    };
     if tokio::time::timeout(deadline, write_audit_export(pool, tx))
         .await
         .is_err()
@@ -299,7 +303,7 @@ pub(crate) async fn run_audit_export(
             deadline_seconds = deadline.as_secs(),
             "audit CSV export aborted at its deadline"
         );
-        let _ = error_tx.try_send(Err(std::io::Error::other(
+        let _ = error_slot.send(Err(std::io::Error::other(
             "audit export exceeded its time limit",
         )));
     }

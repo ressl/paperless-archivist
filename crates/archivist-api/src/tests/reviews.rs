@@ -195,7 +195,7 @@ async fn edited_review_applies_pending_objects_and_explicit_nulls() {
     let review_id: Uuid = sqlx::query_scalar(
         "insert into review_items (paperless_document_id, stage, status, suggested_patch, validation_warnings, baseline) values (1, 'metadata', 'pending', $1, '[]', $2) returning id",
     ).bind(json!({"title": "Suggested", "archivist_new_objects": {"tags": ["New tag"], "correspondent": "New correspondent"}}))
-        .bind(baseline).fetch_one(&pool).await.expect("pending review");
+        .bind(&baseline).fetch_one(&pool).await.expect("pending review");
     let api = TestApi::new(state);
     let response = api.send(Method::POST, &format!("/api/reviews/{review_id}/edit"), &session, Some(json!({
         "patch": {
@@ -203,6 +203,23 @@ async fn edited_review_applies_pending_objects_and_explicit_nulls() {
             "archivist_new_objects": {"tags": ["New tag"], "correspondent": "New correspondent"}
         }
     }))).await;
+    // A second review was based on the original empty correspondent. The
+    // first one filled it, so neither new catalog object should be created.
+    let stale_id: Uuid = sqlx::query_scalar(
+        "insert into review_items (paperless_document_id, stage, status, suggested_patch, validation_warnings, baseline)
+         values (1, 'metadata', 'pending', $1, '[]', $2) returning id",
+    )
+    .bind(json!({"archivist_new_objects": {"tags": ["Other tag"], "correspondent": "Other correspondent"}}))
+    .bind(&baseline)
+    .fetch_one(&pool).await.unwrap();
+    let stale = api
+        .send(
+            Method::POST,
+            &format!("/api/reviews/{stale_id}/approve"),
+            &session,
+            None,
+        )
+        .await;
     // Restore shared settings before any assertions so a test failure cannot
     // redirect a subsequent integration test to this stopped mock server.
     update_runtime_settings(&pool, &original, admin)
@@ -210,6 +227,7 @@ async fn edited_review_applies_pending_objects_and_explicit_nulls() {
         .expect("restore settings");
     server.abort();
     assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
     let mock = mock.lock().await;
     assert_eq!(mock.document["title"], "Edited title");
     assert_eq!(mock.document["document_type"], Value::Null);

@@ -119,8 +119,13 @@ pub struct RetentionResult {
     pub audit_events_deleted: i64,
     pub ai_artifacts_deleted: i64,
     pub ocr_page_cache_deleted: i64,
-    /// Terminal pipeline_runs pruned past `runs_retention_days`; their jobs
-    /// and ai_artifacts go with them via ON DELETE CASCADE.
+    #[serde(default)]
+    pub jobs_deleted: i64,
+    #[serde(default)]
+    pub provider_calls_deleted: i64,
+    #[serde(default)]
+    pub dashboard_snapshots_deleted: i64,
+    /// Terminal pipeline runs pruned past `runs_retention_days`.
     #[serde(default)]
     pub pipeline_runs_deleted: i64,
 }
@@ -132,7 +137,7 @@ pub async fn append_audit(pool: &DbPool, event: AuditEventInput) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn append_audit_tx(
+pub async fn append_audit_tx(
     tx: &mut Transaction<'_, Postgres>,
     mut event: AuditEventInput,
 ) -> Result<()> {
@@ -812,6 +817,22 @@ pub async fn apply_security_retention(
     // holds a long lock and bloats one transaction on a large backlog. The
     // audit chain tolerates a truncated prefix, so deleting the old rows
     // before appending the retention event keeps the chain consistent.
+    let mut provider_calls_deleted: i64 = 0;
+    loop {
+        let deleted = sqlx::query(
+            "delete from ai_provider_calls where id in (
+               select id from ai_provider_calls where created_at < $1 limit 5000
+             )",
+        )
+        .bind(artifact_cutoff)
+        .execute(pool)
+        .await?
+        .rows_affected() as i64;
+        provider_calls_deleted += deleted;
+        if deleted < 5000 {
+            break;
+        }
+    }
     let mut ai_artifacts_deleted: i64 = 0;
     loop {
         let deleted = sqlx::query(
@@ -837,12 +858,13 @@ pub async fn apply_security_retention(
     // keeping a higher one, leaving a hole that verify reports as a broken
     // chain. Compute the smallest chain_position we must keep (the oldest row
     // still inside the retention window) and delete everything strictly below
-    // it; if nothing is inside the window the whole table is expired.
+    // it. Even if all visible rows expired, never include an append that
+    // commits after this snapshot. Each batch removes an ordered prefix.
     let keep_boundary: i64 = sqlx::query_scalar(
-        "select coalesce(min(chain_position), $2) from audit_events where created_at >= $1",
+        "select coalesce(min(chain_position) filter (where created_at >= $1),
+                         max(chain_position) + 1, 0) from audit_events",
     )
     .bind(audit_cutoff)
-    .bind(i64::MAX)
     .fetch_one(pool)
     .await?;
     let mut audit_events_deleted: i64 = 0;
@@ -850,8 +872,9 @@ pub async fn apply_security_retention(
         let deleted = sqlx::query(
             r#"
             delete from audit_events
-             where ctid in (
-               select ctid from audit_events where chain_position < $1 limit 5000
+             where chain_position in (
+               select chain_position from audit_events where chain_position < $1
+                order by chain_position limit 5000
              )
             "#,
         )
@@ -865,35 +888,47 @@ pub async fn apply_security_retention(
         }
     }
 
-    // pipeline_runs were the last unbounded store (#310): ~400 runs/day with
-    // no pruning at all. Delete TERMINAL runs only — active statuses (queued/
-    // running/waiting_review/applying) are never touched, so in-flight work
-    // and open reviews keep their run. Jobs and ai_artifacts cascade with the
-    // run (artifacts on a pruned run are months past their own retention by
-    // default); review_items and audit_events keep their rows with run_id
-    // nulled, and document_inventory.last_run_id nulls out — all four FK
-    // rules flipped/added in migration 0041 BEFORE this code first ran.
+    // Lock the selected terminal parents before counting/deleting children.
+    // A shorter run window can also delete otherwise unexpired artifacts.
     let mut pipeline_runs_deleted: i64 = 0;
+    let mut jobs_deleted: i64 = 0;
     loop {
-        let deleted = sqlx::query(concat!(
-            r#"
-            delete from pipeline_runs
-             where ctid in (
-               select ctid from pipeline_runs
-                where status in ("#,
+        let mut batch = pool.begin().await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(concat!(
+            "select id from pipeline_runs where status in (",
             sql_terminal_run_statuses!(),
-            r#")
-                  and created_at < $1
-                limit 5000
-             )
-            "#
+            ") and created_at < $1 order by id limit 5000 for update"
         ))
         .bind(runs_cutoff)
-        .execute(pool)
-        .await?
-        .rows_affected() as i64;
-        pipeline_runs_deleted += deleted;
-        if deleted < 5000 {
+        .fetch_all(&mut *batch)
+        .await?;
+        if ids.is_empty() {
+            batch.rollback().await?;
+            break;
+        }
+        ai_artifacts_deleted += sqlx::query("delete from ai_artifacts where run_id = any($1)")
+            .bind(&ids)
+            .execute(&mut *batch)
+            .await?
+            .rows_affected() as i64;
+        provider_calls_deleted +=
+            sqlx::query("delete from ai_provider_calls where run_id = any($1)")
+                .bind(&ids)
+                .execute(&mut *batch)
+                .await?
+                .rows_affected() as i64;
+        jobs_deleted += sqlx::query("delete from jobs where run_id = any($1)")
+            .bind(&ids)
+            .execute(&mut *batch)
+            .await?
+            .rows_affected() as i64;
+        pipeline_runs_deleted += sqlx::query("delete from pipeline_runs where id = any($1)")
+            .bind(&ids)
+            .execute(&mut *batch)
+            .await?
+            .rows_affected() as i64;
+        batch.commit().await?;
+        if ids.len() < 5000 {
             break;
         }
     }
@@ -918,6 +953,8 @@ pub async fn apply_security_retention(
                 "ai_artifacts_deleted": ai_artifacts_deleted,
                 "ocr_page_cache_deleted": ocr_page_cache_deleted,
                 "dashboard_snapshots_deleted": dashboard_snapshots_deleted,
+                "provider_calls_deleted": provider_calls_deleted,
+                "jobs_deleted": jobs_deleted,
                 "pipeline_runs_deleted": pipeline_runs_deleted
             })),
             outcome: "success".to_owned(),
@@ -933,6 +970,9 @@ pub async fn apply_security_retention(
         audit_events_deleted,
         ai_artifacts_deleted,
         ocr_page_cache_deleted,
+        dashboard_snapshots_deleted,
+        jobs_deleted,
+        provider_calls_deleted,
         pipeline_runs_deleted,
     })
 }

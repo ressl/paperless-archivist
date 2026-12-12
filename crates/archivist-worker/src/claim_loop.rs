@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow};
 use archivist_config::AppConfig;
 use archivist_core::{AuditEventInput, RuntimeSettings, Stage};
 use archivist_db::{
-    DbPool, JobRecord, append_audit, claim_jobs, fail_job, get_runtime_settings,
+    DbPool, JobRecord, append_audit, claim_jobs_for_archive, fail_job, get_runtime_settings,
     increment_metric_counter,
 };
 use archivist_paperless::PaperlessClient;
@@ -17,7 +17,6 @@ use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::json;
 use tracing::{Instrument, info, info_span, warn};
 
-use crate::apply::{failure_is_terminal, retire_trigger_tags_after_terminal_outcome};
 use crate::failure::{
     ProcessingFailureClass, active_cooldown_for_stage, classify_processing_failure,
     record_quota_cooldown_for_failure, release_lease_for_cooldown,
@@ -112,11 +111,18 @@ pub(crate) async fn process_available_jobs(
     if free_slots == 0 {
         return Ok(());
     }
-    let jobs = claim_jobs(
+    // Reacquisition by the same process must still fence the old attempt.
+    let generation = format!("{worker_id}:{}", uuid::Uuid::now_v7());
+    let worker_id = generation.as_str();
+    let archive =
+        archivist_core::paperless_archive_identity(settings.paperless.active_connection().0).ok();
+    let jobs = claim_jobs_for_archive(
         pool,
         free_slots as i64,
         worker_id,
         job_lease_seconds(&settings),
+        archive.as_deref(),
+        !settings.workflow.dry_run,
     )
     .await?;
     if jobs.is_empty() {
@@ -159,14 +165,15 @@ pub(crate) async fn process_available_jobs(
         // #407: register before spawning so the next claim cycle already sees
         // this slot as occupied; the guard inside the task frees it on
         // completion, panic or abort.
-        supervisor.touch(job.id, job_progress_deadline(lease_seconds));
+        let tracking_id = uuid::Uuid::now_v7();
+        supervisor.touch(tracking_id, job_progress_deadline(lease_seconds));
         let task_supervisor = Arc::clone(supervisor);
         let watchdog_job = job.clone();
         let handle = tokio::spawn(
             async move {
                 let _in_flight = InFlightGuard {
                     supervisor: &task_supervisor,
-                    job_id: job.id,
+                    job_id: tracking_id,
                 };
                 let pool = job_pool;
                 let started = std::time::Instant::now();
@@ -290,20 +297,8 @@ pub(crate) async fn process_available_jobs(
                         failure_class.retry_ceiling(),
                     )
                     .await;
-                    // #400: a permanent failure retires the trigger tags and
-                    // sets the failure marker so it is visible in Paperless
-                    // and the trigger poll does not requeue it every minute.
-                    if matches!(recorded, Ok(true))
-                        && failure_is_terminal(&job, retryable, failure_class.retry_ceiling())
-                    {
-                        retire_trigger_tags_after_terminal_outcome(
-                            &pool,
-                            paperless.as_ref(),
-                            settings.as_ref(),
-                            &job,
-                            true,
-                        )
-                        .await;
+                    if let Err(error) = recorded {
+                        warn!(%error, job_id = %job.id, "failed to record job failure");
                     }
                 } else {
                     info!(
@@ -319,6 +314,7 @@ pub(crate) async fn process_available_jobs(
             pool.clone(),
             Arc::clone(supervisor),
             watchdog_job,
+            tracking_id,
             worker_id.to_owned(),
             lease_seconds,
             handle.abort_handle(),
@@ -357,6 +353,7 @@ fn spawn_job_watchdog(
     pool: DbPool,
     supervisor: Arc<JobSupervisor>,
     job: JobRecord,
+    tracking_id: uuid::Uuid,
     lease_owner: String,
     lease_seconds: i64,
     job_task: tokio::task::AbortHandle,
@@ -367,7 +364,7 @@ fn spawn_job_watchdog(
         let verdict = watch_job_lease(
             || archivist_db::job_lease_until(&pool, job.id, &lease_owner),
             || job_task.is_finished(),
-            || supervisor.touch(job.id, job_progress_deadline(lease_seconds)),
+            || supervisor.touch(tracking_id, job_progress_deadline(lease_seconds)),
             JOB_WATCHDOG_INTERVAL,
             ChronoDuration::seconds(JOB_WATCHDOG_GRACE_SECONDS),
         )
@@ -422,6 +419,28 @@ async fn process_job(
     lease_owner: &str,
 ) -> Result<()> {
     info!(job_id = %job.id, run_id = %job.run_id, document_id = job.paperless_document_id, stage = %job.stage, "processing job");
+
+    // Never generate a second result while a previous PATCH is unresolved.
+    // Reconciliation requires no provider and takes precedence over cooldowns.
+    let key = format!("job:{}", job.id);
+    if let Some(execution) = archivist_apply::resume_job_apply(
+        pool,
+        paperless,
+        &key,
+        lease_owner,
+        !settings.workflow.dry_run && settings.workflow.mode.auto_apply_validated_suggestions(),
+    )
+    .await?
+    {
+        archivist_db::complete_job(
+            pool,
+            job,
+            lease_owner,
+            json!({ "applied": true, "recovered_attempt_id": execution.attempt_id() }),
+        )
+        .await?;
+        return Ok(());
+    }
 
     // Provider cooldown short-circuit. If the active provider for this
     // stage was previously flagged with a usage-limit 429, the worker

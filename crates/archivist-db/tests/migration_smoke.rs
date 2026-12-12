@@ -12,6 +12,9 @@ async fn migrations_apply_on_fresh_postgresql_18_database() {
         .expect("connect to PostgreSQL 18 test database");
 
     migrate(&pool).await.expect("apply all migrations");
+    archivist_db::require_worker_schema(&pool)
+        .await
+        .expect("worker can start after the API migrations");
 
     let completion_reconcile_installed: bool = sqlx::query_scalar(
         "select exists(select 1 from _sqlx_migrations where version = 52 and success)",

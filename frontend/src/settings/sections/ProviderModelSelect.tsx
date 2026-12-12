@@ -29,6 +29,7 @@ const recommendationProfile = (hardwareRecommendations as HardwareRecommendation
 
 export function ProviderModelSelect({
   capability,
+  allowEmpty = false,
   provider,
   value,
   catalog,
@@ -37,6 +38,7 @@ export function ProviderModelSelect({
   onRefresh
 }: {
   capability: ModelCapability;
+  allowEmpty?: boolean;
   provider: ModelProviderDescriptor;
   value: string;
   catalog: ModelCatalogEntry[];
@@ -71,7 +73,8 @@ export function ProviderModelSelect({
           aria-label={`${provider.name} ${capability} model`}
           onChange={(event) => onChange(event.target.value)}
         >
-          {options.map((option) => (
+          {allowEmpty && <option value="">{t('generic.none')}</option>}
+          {options.filter((option) => !allowEmpty || option.value).map((option) => (
             <option key={option.value || option.label} value={option.value} disabled={!option.value}>
               {option.label}
             </option>

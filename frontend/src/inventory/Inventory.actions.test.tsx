@@ -25,7 +25,7 @@ vi.mock('../api/client', async () => {
       ...actual.api,
       inventory: vi.fn(),
       triggerDocument: vi.fn(),
-      bulkRerun: vi.fn(async (ids: number[]) => ({ queued: ids.length }))
+      bulkRerun: vi.fn(async (ids: number[]) => ({ queued: ids.length, created: ids.length, reused: 0 }))
     }
   };
 });
@@ -73,7 +73,7 @@ describe('<Inventory> row actions and states', () => {
 
   it('queues one run per double click, keeps loaded pages and patches the row (#426)', async () => {
     inventoryMock.mockImplementation(paginatedInventory);
-    const trigger = deferred<{ run_id: string }>();
+    const trigger = deferred<{ run_id: string; created: boolean }>();
     vi.mocked(api.triggerDocument).mockReturnValue(trigger.promise);
     await renderInventory();
     await screen.findByRole('checkbox', { name: 'Select document #1' }, { timeout: 2_000 });
@@ -85,10 +85,11 @@ describe('<Inventory> row actions and states', () => {
     fireEvent.click(ocrButton);
     fireEvent.click(ocrButton);
     expect(api.triggerDocument).toHaveBeenCalledTimes(1);
+    expect(api.triggerDocument).toHaveBeenCalledWith(1, ['ocr']);
     expect(ocrButton).toBeDisabled();
     expect(ocrButton).toHaveAttribute('aria-busy', 'true');
 
-    await act(async () => trigger.resolve({ run_id: 'run-1' }));
+    await act(async () => trigger.resolve({ run_id: 'run-1', created: true }));
     expect(await screen.findByText('Queued document #1 for processing.')).toBeInTheDocument();
     await waitFor(() => expect(ocrButton).toBeEnabled());
 
@@ -96,6 +97,15 @@ describe('<Inventory> row actions and states', () => {
     expect(inventoryMock).toHaveBeenCalledTimes(1);
     expect(inventoryMock).toHaveBeenCalledWith({ id: 1, offset: 0, limit: 1 });
     expect(screen.getByRole('checkbox', { name: 'Select document #2' })).toBeInTheDocument();
+  });
+
+  it('does not promise new stages when reusing a run', async () => {
+    inventoryMock.mockImplementation(paginatedInventory);
+    vi.mocked(api.triggerDocument).mockResolvedValueOnce({ run_id: 'active-1', created: false });
+    await renderInventory();
+    fireEvent.click(await screen.findByRole('button', { name: 'Run full pipeline for document #1' }));
+    expect(await screen.findByText('Document #1 already has an active run. No stages were added.')).toBeInTheDocument();
+    expect(api.triggerDocument).toHaveBeenCalledWith(1, ['ocr', 'metadata']);
   });
 
   it('gives icon-only row actions accessible names (#426)', async () => {

@@ -80,9 +80,12 @@ and a manually reviewed OCR job. Use the
 ## OCR Pipeline
 
 The OCR stage downloads the Paperless original through the backend/worker,
-renders selected pages, calls the configured vision/OCR model, validates the
-result, stores a redacted artifact record, and writes OCR text back through the
-Paperless REST API when approved or auto-applied.
+renders every page, calls the configured vision/OCR model, validates the
+result, stores an artifact according to the retention settings, and writes OCR
+text back through the Paperless REST API when approved or auto-applied.
+PDF processing requires both `pdfinfo` and `pdftoppm`. If the page count cannot
+be verified, exceeds the effective page limit, or differs from the rendered
+page count, the job fails before replacing the document text.
 
 Key settings:
 
@@ -192,7 +195,9 @@ directly.
 
 The Prompt Workbench shows active and older prompt versions per stage. Editing a
 prompt creates a new immutable version. Older versions remain available for
-comparison and auditability.
+comparison and auditability. The default and metadata experiment groups A and B
+have separate active versions. Saving a version preserves its group. Activating
+it affects only that group and stage, including versions with different names.
 
 ## Security Features
 

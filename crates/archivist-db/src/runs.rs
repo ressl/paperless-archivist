@@ -53,8 +53,31 @@ pub async fn create_run_with_jobs_with_priority(
     actor: &str,
     priority: Option<i64>,
 ) -> Result<Uuid> {
+    Ok(create_run_with_disposition(
+        pool,
+        paperless_document_id,
+        stages,
+        mode,
+        trigger_tag,
+        actor,
+        priority,
+    )
+    .await?
+    .0)
+}
+
+/// Return the run id and whether this call actually scheduled new work.
+pub async fn create_run_with_disposition(
+    pool: &DbPool,
+    paperless_document_id: i32,
+    stages: &[Stage],
+    mode: ProcessingMode,
+    trigger_tag: &str,
+    actor: &str,
+    priority: Option<i64>,
+) -> Result<(Uuid, bool)> {
     let mut tx = pool.begin().await?;
-    let run_id = create_run_with_jobs_on_tx(
+    let prepared = prepare_run_with_jobs_on_tx(
         &mut tx,
         paperless_document_id,
         stages,
@@ -64,8 +87,12 @@ pub async fn create_run_with_jobs_with_priority(
         priority,
     )
     .await?;
+    let created = prepared.audit_event.is_some();
+    if let Some(event) = prepared.audit_event {
+        append_audit_tx(&mut tx, event).await?;
+    }
     tx.commit().await?;
-    Ok(run_id)
+    Ok((prepared.run_id, created))
 }
 
 /// Bulk re-run: create one run (with the given stages) per document, committed in bounded
@@ -85,14 +112,37 @@ pub async fn create_runs_for_documents(
     actor: &str,
     priority: Option<i64>,
 ) -> Result<i64> {
+    let (created, reused) = create_runs_counted(
+        pool,
+        document_ids,
+        stages,
+        mode,
+        trigger_tag,
+        actor,
+        priority,
+    )
+    .await?;
+    Ok(created + reused)
+}
+
+/// Counts newly scheduled documents separately from pre-existing active runs.
+pub async fn create_runs_counted(
+    pool: &DbPool,
+    document_ids: &[i32],
+    stages: &[Stage],
+    mode: ProcessingMode,
+    trigger_tag: &str,
+    actor: &str,
+    priority: Option<i64>,
+) -> Result<(i64, i64)> {
     if document_ids.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let mut document_ids = document_ids.to_vec();
     document_ids.sort_unstable();
     document_ids.dedup();
 
-    let mut queued: i64 = 0;
+    let mut created = 0;
     // One transaction per bounded chunk: each document holds a transaction
     // scoped advisory lock until commit, so a "rerun all failed" over
     // thousands of documents in one transaction overflowed the shared lock
@@ -122,15 +172,15 @@ pub async fn create_runs_for_documents(
             .await?;
             if let Some(event) = prepared.audit_event {
                 audit_events.push(event);
+                created += 1;
             }
-            queued += 1;
         }
         for event in audit_events {
             append_audit_tx(&mut tx, event).await?;
         }
         tx.commit().await?;
     }
-    Ok(queued)
+    Ok((created, document_ids.len() as i64 - created))
 }
 
 /// Documents per [`create_runs_for_documents`] transaction. #390
@@ -180,6 +230,12 @@ pub(crate) async fn prepare_run_with_jobs_on_tx(
     actor: &str,
     priority: Option<i64>,
 ) -> Result<PreparedRunCreation> {
+    anyhow::ensure!(
+        !stages.contains(&Stage::Apply),
+        "apply is not an executable stage"
+    );
+    let ordered = Stage::business_sequence(stages);
+    let stages = ordered.as_slice();
     if stages.is_empty() {
         return Err(anyhow!("cannot create a run without stages"));
     }
@@ -292,34 +348,6 @@ pub(crate) async fn prepare_run_with_jobs_on_tx(
     })
 }
 
-/// Per-document convenience wrapper for single-run callers. Multi-document
-/// callers use `prepare_run_with_jobs_on_tx` directly and defer all audits
-/// until every get-or-create decision has completed.
-async fn create_run_with_jobs_on_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    paperless_document_id: i32,
-    stages: &[Stage],
-    mode: ProcessingMode,
-    trigger_tag: &str,
-    actor: &str,
-    priority: Option<i64>,
-) -> Result<Uuid> {
-    let prepared = prepare_run_with_jobs_on_tx(
-        tx,
-        paperless_document_id,
-        stages,
-        mode,
-        trigger_tag,
-        actor,
-        priority,
-    )
-    .await?;
-    if let Some(event) = prepared.audit_event {
-        append_audit_tx(tx, event).await?;
-    }
-    Ok(prepared.run_id)
-}
-
 /// Serialize the active-run lookup and creation only for one Paperless
 /// document. The unique partial index remains the final database invariant;
 /// this lock turns its expected concurrency conflict into get-or-create
@@ -382,9 +410,14 @@ pub async fn queue_missing_stage(
         select paperless_document_id
           from document_inventory
          where {column} <> all($3::text[])
+           and (completion_claim_until is null or completion_claim_until <= now())
            and coalesce(current_run_status, '') not in ({active_runs})
-           and ($1::text[] = '{{}}' or current_tags && $1::text[])
-           and not (current_tags && $2::text[])
+           and ($1::text[] = '{{}}' or exists (
+             select 1 from unnest($1::text[]) as r(name), unnest(current_tags) as t(name)
+              where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
+           and ($2::text[] = '{{}}' or not exists (
+             select 1 from unnest($2::text[]) as r(name), unnest(current_tags) as t(name)
+              where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
          order by paperless_document_id
          {limit_clause}
         "#,
@@ -428,8 +461,8 @@ pub async fn queue_missing_stage(
         .await?;
         if let Some(event) = prepared.audit_event {
             audit_events.push(event);
+            created += 1;
         }
-        created += 1;
     }
     for event in audit_events {
         append_audit_tx(&mut tx, event).await?;
@@ -457,6 +490,7 @@ pub async fn completed_document_ids_missing_full_tag(
         select paperless_document_id
           from document_inventory
          where not has_full_completion_tag
+           and (completion_claim_until is null or completion_claim_until <= now())
            and coalesce(current_run_status, '') not in (
                  "#,
         sql_active_run_statuses!(),
@@ -481,40 +515,32 @@ pub async fn completed_document_ids_missing_full_tag(
     .context("select documents missing the full completion tag")
 }
 
-/// Recheck status-based completion-tag eligibility under the per-document
-/// advisory lock used by run creation and, when still eligible, reserve the
-/// document by recording the global completion tag in the inventory
-/// (`has_full_completion_tag = complete = true`) before the Paperless write.
-///
-/// #410: the previous guard kept this transaction — and with it the advisory
-/// lock and a pooled connection — open across the Paperless PATCH. The
-/// reservation commits immediately instead: once `has_full_completion_tag`
-/// is set, neither candidate discovery nor the auto-selector
-/// (`missing_pipeline_stages_for_inventory`) pick the document up again. If
-/// the Paperless write fails, call [`release_completion_tag_reservation`];
-/// the next Paperless sync re-derives the flag from the real tags either way.
-/// Returns `false` when the document is no longer eligible.
+/// Reserve a candidate under the run-creation lock, without holding the
+/// connection across HTTP. Only a successful remote write sets completion.
+/// The lease expires on interruption. A late release cannot cancel a newer lease.
 pub async fn reserve_completion_tag_reconcile(
     pool: &DbPool,
     paperless_document_id: i32,
     enabled_stages: &[Stage],
-) -> Result<bool> {
+) -> Result<Option<Uuid>> {
     let ocr_enabled = enabled_stages.contains(&Stage::Ocr);
     let metadata_enabled = enabled_stages.contains(&Stage::Metadata);
     if !ocr_enabled && !metadata_enabled {
-        return Ok(false);
+        return Ok(None);
     }
 
     let mut tx = pool.begin().await?;
     lock_active_run_document_tx(&mut tx, paperless_document_id).await?;
+    let claim = Uuid::now_v7();
     let reserved = sqlx::query(concat!(
         r#"
         update document_inventory
-           set has_full_completion_tag = true,
-               complete = true,
+           set completion_claim_id = $5,
+               completion_claim_until = now() + interval '5 minutes',
                updated_at = now()
          where paperless_document_id = $1
            and not has_full_completion_tag
+           and (completion_claim_until is null or completion_claim_until <= now())
            and coalesce(current_run_status, '') not in (
                  "#,
         sql_active_run_statuses!(),
@@ -534,13 +560,14 @@ pub async fn reserve_completion_tag_reconcile(
     .bind(ocr_enabled)
     .bind(metadata_enabled)
     .bind(TERMINAL_STAGE_STATUSES)
+    .bind(claim)
     .execute(&mut *tx)
     .await
     .context("recheck and reserve completion-tag reconciliation")?
     .rows_affected()
         > 0;
     tx.commit().await?;
-    Ok(reserved)
+    Ok(reserved.then_some(claim))
 }
 
 /// Undo [`reserve_completion_tag_reconcile`] after the Paperless tag write
@@ -548,17 +575,19 @@ pub async fn reserve_completion_tag_reconcile(
 pub async fn release_completion_tag_reservation(
     pool: &DbPool,
     paperless_document_id: i32,
+    claim: Uuid,
 ) -> Result<()> {
     sqlx::query(
         r#"
         update document_inventory
-           set has_full_completion_tag = false,
-               complete = false,
+           set completion_claim_id = null,
+               completion_claim_until = null,
                updated_at = now()
-         where paperless_document_id = $1
+         where paperless_document_id = $1 and completion_claim_id = $2
         "#,
     )
     .bind(paperless_document_id)
+    .bind(claim)
     .execute(pool)
     .await
     .context("release completion-tag reservation")?;
@@ -567,18 +596,25 @@ pub async fn release_completion_tag_reservation(
 
 /// Record that the global completion tag now exists in Paperless, so the
 /// inventory reflects the write without waiting for the next sync. #410
-pub async fn record_full_completion_tag(pool: &DbPool, paperless_document_id: i32) -> Result<()> {
+pub async fn record_full_completion_tag(
+    pool: &DbPool,
+    paperless_document_id: i32,
+    claim: Option<Uuid>,
+) -> Result<()> {
     sqlx::query(
         r#"
         update document_inventory
            set has_full_completion_tag = true,
                complete = true,
+               completion_claim_id = null,
+               completion_claim_until = null,
                updated_at = now()
          where paperless_document_id = $1
-           and not (has_full_completion_tag and complete)
+           and ($2::uuid is null or completion_claim_id = $2)
         "#,
     )
     .bind(paperless_document_id)
+    .bind(claim)
     .execute(pool)
     .await
     .context("record full completion tag")?;
@@ -595,6 +631,32 @@ pub const AUTO_SELECTOR_FAILED_RUN_CAP: i64 = 5;
 /// document again; doubles per consecutive failed run (1h, 2h, 4h, 8h).
 pub const AUTO_SELECTOR_FAILED_COOLOFF_BASE_SECONDS: f64 = 3600.0;
 
+/// Queue from the settings snapshot that was used for this inventory scan.
+/// A worker waiting behind another selector must discard a stale scan after
+/// a settings change, including an archive switch in the same workflow mode.
+pub async fn queue_auto_selection(
+    pool: &DbPool,
+    settings: &RuntimeSettings,
+    max_documents: Option<i64>,
+) -> Result<i64> {
+    if !settings.workflow.mode.auto_select_documents() || settings.workflow.paused {
+        return Ok(0);
+    }
+    queue_pipeline_selection(
+        pool,
+        PipelineSelection {
+            enabled_stages: &settings.workflow.enabled_stages,
+            mode: settings.workflow.mode,
+            trigger_tag: AUTO_SELECTOR_TRIGGER,
+            actor: "worker",
+            rules: &settings.workflow.rules,
+            max_documents,
+            expected_revision: Some(settings.revision.unwrap_or_else(Uuid::nil)),
+        },
+    )
+    .await
+}
+
 pub async fn queue_missing_pipeline(
     pool: &DbPool,
     enabled_stages: &[Stage],
@@ -604,12 +666,47 @@ pub async fn queue_missing_pipeline(
     rules: &WorkflowRules,
     max_documents: Option<i64>,
 ) -> Result<i64> {
+    queue_pipeline_selection(
+        pool,
+        PipelineSelection {
+            enabled_stages,
+            mode,
+            trigger_tag,
+            actor,
+            rules,
+            max_documents,
+            expected_revision: None,
+        },
+    )
+    .await
+}
+
+struct PipelineSelection<'a> {
+    enabled_stages: &'a [Stage],
+    mode: ProcessingMode,
+    trigger_tag: &'a str,
+    actor: &'a str,
+    rules: &'a WorkflowRules,
+    max_documents: Option<i64>,
+    expected_revision: Option<Uuid>,
+}
+
+async fn queue_pipeline_selection(pool: &DbPool, selection: PipelineSelection<'_>) -> Result<i64> {
+    let PipelineSelection {
+        enabled_stages,
+        mode,
+        trigger_tag,
+        actor,
+        rules,
+        mut max_documents,
+        expected_revision,
+    } = selection;
     let include_tags = WorkflowRules::normalized_tags(&rules.include_tags);
     let exclude_tags = WorkflowRules::normalized_tags(&rules.exclude_tags);
     // Eligibility depends on which stages are enabled (Rust-side filter), so we fetch in
     // capped chunks of ~2x budget keyset-paginated by paperless_document_id rather than push
     // a brittle predicate into SQL. When the budget is None, fetch everything in one shot.
-    let chunk_size = max_documents.map(|limit| limit.saturating_mul(2).max(16));
+
     // #401: `stage_needs_work("failed")` is true, so without a cool-off a
     // permanently failing document is re-queued on every selector tick and
     // (ordered by id) can consume the whole hourly/daily budget. Only the
@@ -621,6 +718,26 @@ pub async fn queue_missing_pipeline(
     // discovery completes before document locks are taken so no transaction
     // ever acquires a new document lock after taking the audit-chain lock.
     let mut tx = pool.begin().await?;
+    if apply_failed_cooloff {
+        // Serialize only automatic selectors. READ COMMITTED gives the next
+        // statement a fresh snapshot after another selector commits.
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended('archivist:auto-selector', 0))")
+            .execute(&mut *tx)
+            .await?;
+        let live = get_runtime_settings_from(&mut *tx).await?;
+        if live.workflow.paused
+            || live.workflow.mode != mode
+            || expected_revision.is_some_and(|expected| live.revision != Some(expected))
+        {
+            tx.rollback().await?;
+            return Ok(0);
+        }
+        let safety = super::stats::workflow_safety_status_on(&mut *tx, &live).await?;
+        if let Some(remaining) = selector_document_budget(&safety) {
+            max_documents = Some(max_documents.unwrap_or(remaining).min(remaining));
+        }
+    }
+    let chunk_size = max_documents.map(|limit| limit.saturating_mul(2).max(16));
     let mut candidates: Vec<(i32, Vec<Stage>)> = Vec::new();
     let mut last_seen: i32 = i32::MIN;
     loop {
@@ -641,8 +758,13 @@ pub async fn queue_missing_pipeline(
                    di.has_full_completion_tag
               from document_inventory di
              where coalesce(di.current_run_status, '') not in ({active_runs})
-               and ($1::text[] = '{{}}' or di.current_tags && $1::text[])
-               and not (di.current_tags && $2::text[])
+               and (di.completion_claim_until is null or di.completion_claim_until <= now())
+               and ($1::text[] = '{{}}' or exists (
+                 select 1 from unnest($1::text[]) as r(name), unnest(di.current_tags) as t(name)
+                  where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
+               and ($2::text[] = '{{}}' or not exists (
+                 select 1 from unnest($2::text[]) as r(name), unnest(di.current_tags) as t(name)
+                  where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
                and di.paperless_document_id > $3
                -- #401: failed-run cool-off for the auto-selector only.
                and (not $4 or not exists (
@@ -743,11 +865,12 @@ pub async fn queue_missing_pipeline(
             audit_events.push(event);
         }
     }
+    let created = audit_events.len() as i64;
     for event in audit_events {
         append_audit_tx(&mut tx, event).await?;
     }
     tx.commit().await?;
-    Ok(candidates.len() as i64)
+    Ok(created)
 }
 
 pub(crate) struct InventoryStageState {
@@ -766,9 +889,8 @@ pub(crate) fn missing_pipeline_stages_for_inventory(
         return Vec::new();
     }
 
-    enabled_stages
-        .iter()
-        .copied()
+    Stage::business_sequence(enabled_stages)
+        .into_iter()
         .filter(|stage| match stage {
             Stage::Ocr => !state.has_ocr_completion_tag && stage_needs_work(&state.ocr_status),
             // The consolidated stage's own status column decides. The six
@@ -839,8 +961,8 @@ pub struct MetadataReviewItem {
     pub created_at: DateTime<Utc>,
 }
 
-/// The most recent `audit_events` row carrying `event_type = 'document.patch_applied'`
-/// for the run. Its `after` payload is the patch the worker pushed to Paperless,
+/// The most recent confirmed metadata write for the run, with the fields
+/// from all successful metadata patches combined into `after`,
 /// keyed by `title` / `correspondent` (id) / `document_type` (id) / `created`
 /// (document_date) / `tags` (Vec<i32>) / `custom_fields` (redacted summary).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -984,27 +1106,34 @@ pub async fn metadata_review_items_for_run(
         .collect()
 }
 
-/// Most recent `audit_events.document.patch_applied` row for the run.
-///
-/// Used to detect that the metadata patch made it all the way to Paperless and
-/// to derive `latest_run.applied_at`. The `after` payload mirrors the
-/// `DocumentPatch` shape the worker pushed (title/tags/correspondent/
-/// document_type/created/custom_fields).
+/// Confirmed or reconciled metadata writes, including historical events.
+/// An OCR write on the same run must not set the metadata timestamp. A run
+/// can contain multiple independently reviewed metadata patches.
 pub async fn latest_apply_audit_for_run(
     pool: &DbPool,
     run_id: Uuid,
 ) -> Result<Option<MetadataApplyAudit>> {
     let row = sqlx::query(
         r#"
-        select id,
-               run_id,
-               after,
-               outcome,
-               created_at
-          from audit_events
-         where run_id = $1
-           and event_type = 'document.patch_applied'
-         order by created_at desc
+        with writes as (
+          select e.id, e.run_id, e.outcome, e.created_at, e.chain_position,
+                 case when e.metadata #>> '{context,business_tags}' = 'false'
+                      then e.after - 'tags' else e.after end as after
+            from audit_events e
+            left join jobs j on j.id = e.job_id and j.run_id = e.run_id
+           where e.run_id = $1 and e.outcome = 'success'
+             and e.event_type in ('document.patch_confirmed', 'document.patch_reconciled', 'document.patch_applied')
+             and jsonb_typeof(e.after) = 'object'
+             and (j.stage in ('metadata', 'title', 'correspondent', 'document_type', 'document_date', 'tags', 'fields')
+                  or (e.job_id is null and not (e.after ? 'content')
+                      and e.after ?| array['title','created','correspondent','document_type','tags','custom_fields']))
+        )
+        select id, run_id, outcome, created_at,
+               (select jsonb_object_agg(f.key, f.value order by w.chain_position)
+                  from writes w cross join lateral jsonb_each(w.after) f) as after
+          from writes
+         where after ?| array['title','created','correspondent','document_type','tags','custom_fields']
+         order by chain_position desc
          limit 1
         "#,
     )

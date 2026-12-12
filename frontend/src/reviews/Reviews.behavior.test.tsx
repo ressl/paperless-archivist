@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, type ReviewItem } from '../api/client';
+import { api, ApiError, type ReviewItem } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
 
 expect.extend(toHaveNoViolations);
@@ -13,6 +13,7 @@ vi.mock('../api/client', async () => {
     api: {
       ...actual.api,
       reviews: vi.fn(),
+      editReview: vi.fn(async () => ({ ok: true })),
       approveReview: vi.fn(async () => ({ ok: true })),
       rejectReview: vi.fn(async () => ({ ok: true })),
       batchReview: vi.fn(async (ids: string[]) => ({ ok: true, succeeded: ids, failed: [] })),
@@ -193,10 +194,33 @@ describe('<Reviews> behaviour', () => {
     expect(screen.getByText('Document 102')).toBeInTheDocument();
   });
 
+  it('can edit all fields in a composite metadata proposal', async () => {
+    const suggested_patch = { title: 'Original', correspondent: 1, document_type: 3, created: '2025-03-04' };
+    reviewsMock.mockResolvedValue(page([{ ...r1, stage: 'metadata', suggested_patch }]));
+    await renderReviews();
+    const input = await screen.findByDisplayValue('Original');
+    expect(card(101).querySelectorAll('[data-review-edit]')).toHaveLength(4);
+    fireEvent.change(input, { target: { value: 'Corrected' } });
+    fireEvent.click(within(card(101)).getByRole('button', { name: 'Apply edited' }));
+    await waitFor(() => expect(api.editReview).toHaveBeenCalledWith(r1.id, { ...suggested_patch, title: 'Corrected' }));
+  });
+
+  it('reloads the queue after a single approval conflict', async () => {
+    reviewsMock.mockResolvedValue(page([r1]));
+    vi.mocked(api.approveReview).mockRejectedValueOnce(new ApiError('changed', 409));
+    const { setError } = await renderReviews();
+    await screen.findByText('Document 101');
+    fireEvent.click(within(card(101)).getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(reviewsMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(setError).toHaveBeenCalledWith('changed'));
+  });
+
   it('confirms auto-fix with the same count it then processes (#421)', async () => {
     reviewsMock.mockResolvedValue(page([r1, r2, r3]));
     vi.mocked(api.autoFixReviewPreview).mockResolvedValue({
       total_pending: 3,
+      preview_token: 'snapshot',
+      skipped: 0,
       would_apply: 2,
       would_reject: 1,
       sample: []
@@ -211,7 +235,7 @@ describe('<Reviews> behaviour', () => {
     expect(await axe(dialog)).toHaveNoViolations();
 
     fireEvent.click(within(dialog).getByRole('button', { name: /Auto-Fix all/ }));
-    await waitFor(() => expect(api.autoFixReviewBulk).toHaveBeenCalledWith(3));
+    await waitFor(() => expect(api.autoFixReviewBulk).toHaveBeenCalledWith(3, 'snapshot'));
     await waitFor(() => expect(setSuccess).toHaveBeenCalledWith(expect.stringMatching(/2 applied, 1 rejected/)));
   });
 
@@ -219,6 +243,8 @@ describe('<Reviews> behaviour', () => {
     reviewsMock.mockResolvedValue(page([r1, r2]));
     vi.mocked(api.autoFixReviewPreview).mockResolvedValue({
       total_pending: 2,
+      preview_token: 'snapshot',
+      skipped: 0,
       would_apply: 2,
       would_reject: 0,
       sample: []

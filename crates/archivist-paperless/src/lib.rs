@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -6,6 +7,7 @@ use bytes::Bytes;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use thiserror::Error;
 use url::Url;
 
@@ -457,11 +459,11 @@ impl PaperlessClient {
     pub async fn ensure_tag(&self, name: &str) -> Result<PaperlessTag> {
         // Unicode-aware case folding so e.g. "Ärzte" and "ärzte" collapse to the
         // same tag instead of creating a near-duplicate in the German catalog.
-        let wanted = name.to_lowercase();
+        let wanted = archivist_core::fold_catalog_name(name);
         let tags = self.list_tags().await?;
         if let Some(tag) = tags
             .into_iter()
-            .find(|tag| tag.name.to_lowercase() == wanted)
+            .find(|tag| archivist_core::fold_catalog_name(&tag.name) == wanted)
         {
             return Ok(tag);
         }
@@ -489,7 +491,7 @@ impl PaperlessClient {
                         .list_tags()
                         .await?
                         .into_iter()
-                        .find(|tag| tag.name.to_lowercase() == wanted)
+                        .find(|tag| archivist_core::fold_catalog_name(&tag.name) == wanted)
                     {
                         return Ok(tag);
                     }
@@ -512,11 +514,11 @@ impl PaperlessClient {
     /// creating a near-duplicate, and the post-failure refetch handles a
     /// concurrent create (#271).
     pub async fn ensure_correspondent(&self, name: &str) -> Result<PaperlessNamedEntity> {
-        let wanted = name.to_lowercase();
+        let wanted = archivist_core::fold_catalog_name(name);
         let existing = self.list_correspondents().await?;
         if let Some(entity) = existing
             .into_iter()
-            .find(|entity| entity.name.to_lowercase() == wanted)
+            .find(|entity| archivist_core::fold_catalog_name(&entity.name) == wanted)
         {
             return Ok(entity);
         }
@@ -539,7 +541,7 @@ impl PaperlessClient {
                         .list_correspondents()
                         .await?
                         .into_iter()
-                        .find(|entity| entity.name.to_lowercase() == wanted)
+                        .find(|entity| archivist_core::fold_catalog_name(&entity.name) == wanted)
                     {
                         return Ok(entity);
                     }
@@ -561,7 +563,7 @@ impl PaperlessClient {
         remove_ids: &[i32],
     ) -> Result<PaperlessDocumentDetail> {
         let current = self.get_document(id).await?;
-        let mut tag_ids = current.tags;
+        let mut tag_ids = current.tags.clone();
         tag_ids.retain(|tag_id| !remove_ids.contains(tag_id));
         for tag_id in add_ids {
             if !tag_ids.contains(tag_id) {
@@ -570,6 +572,12 @@ impl PaperlessClient {
         }
         tag_ids.sort_unstable();
         tag_ids.dedup();
+        let mut old = current.tags.clone();
+        old.sort_unstable();
+        old.dedup();
+        if tag_ids == old {
+            return Ok(current);
+        }
         self.patch_document(
             id,
             &DocumentPatch {
@@ -709,6 +717,48 @@ pub struct PaperlessDocumentSummary {
     pub original_file_name: Option<String>,
 }
 
+/// Preserve value and nested-array semantics while ignoring the order of
+/// top-level Paperless custom fields, which are keyed by field id.
+pub fn canonical_custom_fields(value: &Value) -> Value {
+    let mut canonical = canonical_json(value);
+    if let Value::Array(items) = &mut canonical
+        && items
+            .iter()
+            .all(|item| item.get("field").is_some() || item.get("id").is_some())
+    {
+        items.sort_by_key(|item| {
+            item.get("field")
+                .or_else(|| item.get("id"))
+                .map(Value::to_string)
+                .unwrap_or_default()
+        });
+    }
+    canonical
+}
+
+fn canonical_json(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let sorted = object
+                .iter()
+                .map(|(key, value)| (key.clone(), canonical_json(value)))
+                .collect::<BTreeMap<_, _>>();
+            Value::Object(Map::from_iter(sorted))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn document_date_equals(actual: Option<&str>, expected: &str) -> bool {
+    actual.is_some_and(|value| {
+        value == expected
+            || (expected.len() == 10
+                && value.get(..10) == Some(expected)
+                && value.as_bytes().get(10) == Some(&b'T'))
+    })
+}
+
 /// Return true when every field requested by `patch` already has the intended
 /// value on the latest Paperless representation. Unrequested fields are
 /// deliberately ignored: reconciliation proves our side effect landed without
@@ -756,15 +806,13 @@ pub fn document_matches_patch(document: &PaperlessDocumentDetail, patch: &Docume
     if patch
         .created
         .as_ref()
-        .is_some_and(|value| document.created.as_ref() != Some(value))
+        .is_some_and(|value| !document_date_equals(document.created.as_deref(), value))
     {
         return false;
     }
-    if patch
-        .custom_fields
-        .as_ref()
-        .is_some_and(|value| document.custom_fields != *value)
-    {
+    if patch.custom_fields.as_ref().is_some_and(|value| {
+        canonical_custom_fields(&document.custom_fields) != canonical_custom_fields(value)
+    }) {
         return false;
     }
     true
@@ -792,6 +840,23 @@ pub struct PaperlessDocumentDetail {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconciliation_accepts_equivalent_date_and_custom_field_order() {
+        let document: super::PaperlessDocumentDetail = serde_json::from_value(serde_json::json!({
+            "id": 7, "tags": [], "created": "2026-02-15T00:00:00Z",
+            "custom_fields": [{"field":2,"value":[1,2]}, {"field":1,"value":"a"}]
+        }))
+        .unwrap();
+        let mut patch: super::DocumentPatch = serde_json::from_value(serde_json::json!({
+            "created": "2026-02-15",
+            "custom_fields": [{"field":1,"value":"a"}, {"field":2,"value":[1,2]}]
+        }))
+        .unwrap();
+        assert!(super::document_matches_patch(&document, &patch));
+        patch.custom_fields.as_mut().unwrap()[1]["value"] = serde_json::json!([2, 1]);
+        assert!(!super::document_matches_patch(&document, &patch));
+    }
+
     use super::*;
     use serde_json::json;
 

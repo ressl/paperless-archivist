@@ -60,12 +60,11 @@ export function parseFieldMappings(value: string): RuntimeSettings['fields']['ma
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const [fieldName, enabled = 'enabled', aliases = '', instructions = ''] = line
-        .split('|')
-        .map((part) => part.trim());
+      const [fieldName, enabled = 'enabled', aliases = '', ...rest] = line.split('|');
+      const instructions = rest.join('|').trim();
       return {
-        field_name: fieldName,
-        enabled: enabled.toLowerCase() !== 'disabled',
+        field_name: fieldName.trim(),
+        enabled: enabled.trim().toLowerCase() !== 'disabled',
         aliases: aliases.split(';').map((alias) => alias.trim()).filter(Boolean),
         instructions: instructions || null
       };
@@ -125,6 +124,9 @@ export function catalogModelOptions(
           label: modelOptionLabel(option)
         }));
   if (!syncedModels) {
+    if (value && !base.some((option) => option.value === value)) {
+      return [{ value, label: value }, ...base];
+    }
     return base;
   }
   const liveNames = new Set(syncedModels.map((model) => model.name));

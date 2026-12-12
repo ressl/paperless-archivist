@@ -106,7 +106,10 @@ picks a varied set of N documents (default 20) across correspondents, document
 types, dates, and file sizes, downloads them to `dev-samples/` (gitignored),
 and re-uploads each one to the local Paperless. The original `title`,
 `created` date, correspondent, document type, and tags are carried over so the
-archivist sees realistic metadata.
+archivist sees realistic metadata. The seed command exits with status 1 if any
+selected document fails to download, upload, finish ingestion or receive its
+metadata. Check the per-document errors before retrying. Successful imports
+remain in the local archive.
 
 The upstream URL and API token are read from the shell environment only —
 nothing source-sensitive is ever written to disk:

@@ -664,6 +664,7 @@ Security settings are managed in the Settings UI:
 
 - audit retention days
 - AI artifact retention days
+- terminal run retention days (`security.runs_retention_days`)
 - AI artifact storage mode: `redacted`, `metadata_only`, or `full`
 - API token expiry requirement, default TTL, and maximum TTL
 
@@ -680,6 +681,18 @@ events keep their original run/job UUIDs even after those source rows are pruned
 the IDs are immutable hash inputs. Migration 0058 prevents future retention from
 changing them. It does not repair any hashes already broken by earlier pruning;
 preserve that evidence and use a pre-pruning backup for investigation.
+
+Dashboard snapshots follow audit retention. OCR cache entries and pipeline
+provider calls follow artifact retention. Terminal runs expire by creation
+time. Removing one also removes its jobs, artifacts and provider calls, even
+when the artifact window is longer. The retention response counts these rows
+in the corresponding categories.
+
+Migration 0062 separates recorded pipeline calls from the artifacts used for
+review. Usage includes classifier and consensus responses, individual OCR
+page calls and metadata responses. Older rows contribute the usage stored in
+their artifacts. Unrecorded historical calls cannot be reconstructed. A
+cached OCR page generates no new provider usage.
 
 API tokens are shown once, stored hashed, scoped, expiring by policy, and can be
 rotated without keeping the old raw token. Rotation revokes the old token,

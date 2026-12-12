@@ -22,6 +22,7 @@ export const defaultDashboardRanges: Array<{ key: DashboardRange; label: string 
 export const defaultStageStatus = ['ocr', 'metadata'].map((stage) => ({
   stage,
   complete: 0,
+  p95_duration_ms: null,
   pending: 0,
   failed: 0,
   waiting_review: 0,
@@ -109,18 +110,17 @@ export const chartTooltipFormatter = (
 
 export function buildStageMatrix(stats: DashboardStats | null): StageMatrixRow[] {
   const stages = stats?.stage_status?.length ? stats.stage_status : defaultStageStatus;
-  const usageByStage = new Map<string, { total_avg: number; count: number; max_p95: number }>();
+  const usageByStage = new Map<string, { total_avg: number; count: number }>();
   for (const usage of stats?.provider_usage ?? []) {
-    const slot = usageByStage.get(usage.stage) ?? { total_avg: 0, count: 0, max_p95: 0 };
+    const slot = usageByStage.get(usage.stage) ?? { total_avg: 0, count: 0 };
     slot.total_avg += usage.avg_duration_ms * usage.request_count;
     slot.count += usage.request_count;
-    slot.max_p95 = Math.max(slot.max_p95, usage.p95_duration_ms);
     usageByStage.set(usage.stage, slot);
   }
   return stages.map((stage) => {
     const usage = usageByStage.get(stage.stage);
     const avg_ms = usage && usage.count > 0 ? usage.total_avg / usage.count : 0;
-    const p95_ms = usage?.max_p95 ?? 0;
+    const p95_ms = stage.p95_duration_ms ?? 0;
     const throughput_per_hour = avg_ms > 0 ? 3_600_000 / avg_ms : 0;
     const queued = stage.pending;
     const bottleneck_score = throughput_per_hour > 0 ? queued / throughput_per_hour : queued > 0 ? Number.POSITIVE_INFINITY : 0;

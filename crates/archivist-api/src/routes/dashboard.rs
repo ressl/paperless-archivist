@@ -23,11 +23,8 @@ pub(crate) async fn dashboard(
     let now = Utc::now();
     let start = dashboard_range_start(&state.pool, range, now).await?;
     let mut stats = get_dashboard_stats(&state.pool, range, &counts, now, start).await?;
-    enrich_dashboard_costs(&mut stats, &settings);
-
     let bucket_entries = provider_bucket_entries(&state.pool, start, now, range).await?;
-    let bucket_labels = dashboard_bucket_labels(start, now, range);
-    enrich_provider_sparklines(&mut stats, &bucket_entries, &bucket_labels, &settings);
+    enrich_dashboard_costs(&mut stats, &settings, &bucket_entries);
     let budget = dashboard_cost_budget(&state.pool, &settings, now).await?;
 
     Ok(Json(
@@ -40,7 +37,7 @@ pub(crate) async fn dashboard(
 /// (UTC). `None` when no budget is configured. The cost uses the same
 /// estimate as the dashboard KPIs (recorded AI usage x per-provider token
 /// prices), so Document Chat answers, which are not recorded as AI
-/// artifacts, are not included.
+/// pipeline calls, are not included.
 pub(crate) async fn dashboard_cost_budget(
     pool: &DbPool,
     settings: &RuntimeSettings,
@@ -53,7 +50,7 @@ pub(crate) async fn dashboard_cost_budget(
         .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
         .single()
         .unwrap_or(now);
-    let mut usage = archivist_db::provider_usage(pool, month_start).await?;
+    let mut usage = archivist_db::provider_usage_between(pool, month_start, now).await?;
     enrich_provider_usage_costs(&mut usage, settings);
     let month_to_date = month_to_date_cost(&usage);
     Ok(Some(cost_budget_json(
@@ -345,7 +342,7 @@ pub(crate) async fn statistics(
         .iter()
         .map(|p| {
             (
-                p.name.clone(),
+                p.name.to_ascii_lowercase(),
                 (
                     p.cost_per_1m_input_tokens_usd,
                     p.cost_per_1m_output_tokens_usd,
@@ -406,7 +403,7 @@ pub(crate) async fn statistics(
         let mut any = false;
         let mut sum = 0.0;
         for (name, agg) in &by_provider {
-            if let Some(c) = agg.cost(cost_map.get(name)) {
+            if let Some(c) = agg.cost(cost_map.get(&name.to_ascii_lowercase())) {
                 any = true;
                 sum += c;
             }
@@ -450,11 +447,28 @@ pub(crate) async fn statistics(
             "cancelled": cancel,
         })).collect::<Vec<_>>(),
         "by_provider": by_provider.iter().map(|(name, agg)| {
-            agg.to_json("provider", name, agg.cost(cost_map.get(name)))
+            agg.to_json("provider", name, agg.cost(cost_map.get(&name.to_ascii_lowercase())))
         }).collect::<Vec<_>>(),
         "by_model": by_model.iter().map(|(name, agg)| agg.to_json("model", name, None)).collect::<Vec<_>>(),
         "by_stage": by_stage.iter().map(|(name, agg)| agg.to_json("stage", name, None)).collect::<Vec<_>>(),
     })))
+}
+
+fn provider_cost(
+    settings: &RuntimeSettings,
+    name: &str,
+    input_tokens: i64,
+    output_tokens: i64,
+) -> Option<f64> {
+    let provider = settings
+        .ai
+        .providers
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(name))?;
+    Some(
+        input_tokens as f64 / 1_000_000.0 * provider.cost_per_1m_input_tokens_usd?
+            + output_tokens as f64 / 1_000_000.0 * provider.cost_per_1m_output_tokens_usd?,
+    )
 }
 
 pub(crate) fn enrich_provider_usage_costs(
@@ -462,171 +476,172 @@ pub(crate) fn enrich_provider_usage_costs(
     settings: &RuntimeSettings,
 ) {
     for item in usage {
-        let Some(provider) = settings
-            .ai
-            .providers
-            .iter()
-            .find(|provider| provider.name == item.provider)
-        else {
-            continue;
-        };
-        let input_cost = provider.cost_per_1m_input_tokens_usd;
-        let output_cost = provider.cost_per_1m_output_tokens_usd;
-        item.estimated_cost_usd = match (input_cost, output_cost) {
-            (Some(input), Some(output)) => Some(
-                (item.input_tokens as f64 / 1_000_000.0 * input)
-                    + (item.output_tokens as f64 / 1_000_000.0 * output),
-            ),
-            _ => None,
-        };
-    }
-}
-
-pub(crate) fn enrich_dashboard_costs(stats: &mut DashboardStats, settings: &RuntimeSettings) {
-    enrich_provider_usage_costs(&mut stats.provider_usage, settings);
-
-    let total_cost: f64 = stats
-        .provider_usage
-        .iter()
-        .filter_map(|item| item.estimated_cost_usd)
-        .sum();
-    stats.kpis.cost_in_range_usd = if stats
-        .provider_usage
-        .iter()
-        .any(|p| p.estimated_cost_usd.is_some())
-    {
-        Some(total_cost)
-    } else {
-        None
-    };
-
-    let mut weighted_input_cost = 0.0_f64;
-    let mut weighted_input_tokens = 0_i64;
-    let mut weighted_output_cost = 0.0_f64;
-    let mut weighted_output_tokens = 0_i64;
-    for item in &stats.provider_usage {
-        let Some(provider) = settings
-            .ai
-            .providers
-            .iter()
-            .find(|provider| provider.name == item.provider)
-        else {
-            continue;
-        };
-        if let Some(rate) = provider.cost_per_1m_input_tokens_usd {
-            weighted_input_cost += item.input_tokens as f64 / 1_000_000.0 * rate;
-            weighted_input_tokens += item.input_tokens;
-        }
-        if let Some(rate) = provider.cost_per_1m_output_tokens_usd {
-            weighted_output_cost += item.output_tokens as f64 / 1_000_000.0 * rate;
-            weighted_output_tokens += item.output_tokens;
-        }
-    }
-    let input_rate_per_token = if weighted_input_tokens > 0 {
-        weighted_input_cost / weighted_input_tokens as f64
-    } else {
-        0.0
-    };
-    let output_rate_per_token = if weighted_output_tokens > 0 {
-        weighted_output_cost / weighted_output_tokens as f64
-    } else {
-        0.0
-    };
-    let cost_known = weighted_input_tokens > 0 || weighted_output_tokens > 0;
-    for bucket in &mut stats.cost_series {
-        if !cost_known {
-            bucket.cost_usd = None;
-            continue;
-        }
-        if bucket.input_tokens + bucket.output_tokens == 0 {
-            bucket.cost_usd = Some(0.0);
-            continue;
-        }
-        bucket.cost_usd = Some(
-            bucket.input_tokens as f64 * input_rate_per_token
-                + bucket.output_tokens as f64 * output_rate_per_token,
+        item.estimated_cost_usd = provider_cost(
+            settings,
+            &item.provider,
+            item.input_tokens,
+            item.output_tokens,
         );
     }
-
-    stats.cost_breakdown_by_provider = stats
-        .provider_usage
-        .iter()
-        .map(|item| DashboardProviderCostSummary {
-            provider: item.provider.clone(),
-            model: item.model.clone(),
-            cost_usd: item.estimated_cost_usd,
-            request_count: item.request_count,
-            input_tokens: item.input_tokens,
-            output_tokens: item.output_tokens,
-            sparkline: Vec::new(),
-        })
-        .collect();
 }
 
-pub(crate) fn enrich_provider_sparklines(
-    stats: &mut archivist_core::DashboardStats,
-    entries: &[ProviderBucketEntry],
-    labels: &[(DateTime<Utc>, String)],
+pub(crate) fn enrich_dashboard_costs(
+    stats: &mut DashboardStats,
     settings: &RuntimeSettings,
+    entries: &[ProviderBucketEntry],
 ) {
-    let bucket_count = labels.len();
-    if bucket_count == 0 {
-        return;
-    }
-    // Build the bucket -> index map once; the hot loops below iterate `entries`
-    // many times and previously rescanned `labels` linearly for every entry.
-    let bucket_index: HashMap<DateTime<Utc>, usize> = labels
-        .iter()
-        .enumerate()
-        .map(|(idx, (bucket, _))| (*bucket, idx))
-        .collect();
-    let bucket_index_of =
-        |bucket: DateTime<Utc>| -> Option<usize> { bucket_index.get(&bucket).copied() };
-    let rate_for = |provider_name: &str| -> Option<(f64, f64)> {
-        let provider = settings
-            .ai
-            .providers
-            .iter()
-            .find(|p| p.name == provider_name)?;
-        match (
-            provider.cost_per_1m_input_tokens_usd,
-            provider.cost_per_1m_output_tokens_usd,
-        ) {
-            (Some(input), Some(output)) => Some((input, output)),
-            _ => None,
-        }
-    };
+    enrich_provider_usage_costs(&mut stats.provider_usage, settings);
+    stats.kpis.cost_in_range_usd = month_to_date_cost(&stats.provider_usage);
+    stats.cost_breakdown_by_provider = priced_series(
+        &mut stats.provider_usage,
+        &mut stats.cost_series,
+        settings,
+        entries,
+    );
+}
 
-    for summary in stats.cost_breakdown_by_provider.iter_mut() {
-        let mut buckets: Vec<Option<f64>> = vec![None; bucket_count];
-        let rate = rate_for(&summary.provider);
-        for entry in entries
-            .iter()
-            .filter(|e| e.provider == summary.provider && e.model == summary.model)
-        {
-            let Some(idx) = bucket_index_of(entry.bucket) else {
-                continue;
-            };
-            if let Some((input_rate, output_rate)) = rate {
-                let cost = entry.input_tokens as f64 / 1_000_000.0 * input_rate
-                    + entry.output_tokens as f64 / 1_000_000.0 * output_rate;
-                let slot = &mut buckets[idx];
-                *slot = Some(slot.unwrap_or(0.0) + cost);
+fn priced_series(
+    rows: &mut [ProviderUsageStats],
+    series: &mut [archivist_core::DashboardCostBucket],
+    settings: &RuntimeSettings,
+    entries: &[ProviderBucketEntry],
+) -> Vec<DashboardProviderCostSummary> {
+    let any_price = rows.iter().any(|row| row.estimated_cost_usd.is_some());
+    let bucket_count = series.len();
+    let bucket_index: HashMap<DateTime<Utc>, usize> = series
+        .iter_mut()
+        .enumerate()
+        .map(|(idx, bucket)| {
+            bucket.cost_usd = (bucket.request_count == 0 && any_price).then_some(0.0);
+            (bucket.bucket, idx)
+        })
+        .collect();
+
+    // The cost panel has one row per provider/model. Latency histories stay
+    // stage-specific, even when both stages share the same model.
+    let mut summaries = std::collections::BTreeMap::new();
+    let mut usage_index = HashMap::new();
+    for (idx, usage) in rows.iter_mut().enumerate() {
+        usage.latency_history = vec![None; bucket_count];
+        usage_index.insert(
+            (
+                usage.provider.clone(),
+                usage.model.clone(),
+                usage.stage.clone(),
+            ),
+            idx,
+        );
+        let summary = summaries
+            .entry((usage.provider.clone(), usage.model.clone()))
+            .or_insert_with(|| DashboardProviderCostSummary {
+                provider: usage.provider.clone(),
+                model: usage.model.clone(),
+                request_count: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_usd: None,
+                sparkline: vec![None; bucket_count],
+            });
+        summary.request_count += usage.request_count;
+        summary.input_tokens += usage.input_tokens;
+        summary.output_tokens += usage.output_tokens;
+        if let Some(cost) = usage.estimated_cost_usd {
+            *summary.cost_usd.get_or_insert(0.0) += cost;
+        }
+    }
+
+    for entry in entries {
+        let Some(&idx) = bucket_index.get(&entry.bucket) else {
+            continue;
+        };
+        if let Some(&row) = usage_index.get(&(
+            entry.provider.clone(),
+            entry.model.clone(),
+            entry.stage.clone(),
+        )) {
+            rows[row].latency_history[idx] = entry.avg_duration_ms;
+        }
+        if let Some(cost) = provider_cost(
+            settings,
+            &entry.provider,
+            entry.input_tokens,
+            entry.output_tokens,
+        ) {
+            *series[idx].cost_usd.get_or_insert(0.0) += cost;
+            if let Some(summary) = summaries.get_mut(&(entry.provider.clone(), entry.model.clone()))
+            {
+                *summary.sparkline[idx].get_or_insert(0.0) += cost;
             }
         }
-        summary.sparkline = buckets;
     }
+    summaries.into_values().collect()
+}
 
-    for usage in stats.provider_usage.iter_mut() {
-        let mut buckets: Vec<Option<f64>> = vec![None; bucket_count];
-        for entry in entries.iter().filter(|e| {
-            e.provider == usage.provider && e.model == usage.model && e.stage == usage.stage
-        }) {
-            let Some(idx) = bucket_index_of(entry.bucket) else {
-                continue;
+#[cfg(test)]
+mod cost_tests {
+    use super::*;
+
+    #[test]
+    fn each_bucket_uses_its_own_provider_prices_and_shared_model_rows_have_one_sparkline() {
+        let mut settings = RuntimeSettings::default();
+        let provider = |name: &str, rate: f64| AiProviderSettings {
+            name: name.to_owned(),
+            cost_per_1m_input_tokens_usd: Some(rate),
+            cost_per_1m_output_tokens_usd: Some(0.0),
+            ..AiProviderSettings::ollama_default()
+        };
+        settings.ai.providers = vec![provider("Fast", 1.0), provider("Deep", 9.0)];
+        let a = Utc::now();
+        let b = a + chrono::Duration::hours(1);
+        let mut series = [a, b].map(|bucket| archivist_core::DashboardCostBucket {
+            bucket,
+            label: String::new(),
+            cost_usd: None,
+            request_count: if bucket == a { 2 } else { 1 },
+            input_tokens: 1_000_000,
+            output_tokens: 0,
+        });
+        let call =
+            |bucket, provider: &str, stage: &str, input_tokens, latency| ProviderBucketEntry {
+                bucket,
+                provider: provider.to_owned(),
+                model: "common".into(),
+                stage: stage.to_owned(),
+                input_tokens,
+                output_tokens: 0,
+                avg_duration_ms: Some(latency),
+                request_count: 1,
             };
-            buckets[idx] = entry.avg_duration_ms;
-        }
-        usage.latency_history = buckets;
+        let entries = [
+            call(a, "fast", "ocr", 750_000, 50.0),
+            call(a, "fast", "metadata", 250_000, 25.0),
+            call(b, "deep", "metadata", 1_000_000, 200.0),
+        ];
+        let mut rows = entries.each_ref().map(|entry| ProviderUsageStats {
+            provider: entry.provider.clone(),
+            model: entry.model.clone(),
+            stage: entry.stage.clone(),
+            request_count: entry.request_count,
+            avg_duration_ms: entry.avg_duration_ms.unwrap(),
+            p95_duration_ms: 0,
+            input_tokens: entry.input_tokens,
+            output_tokens: entry.output_tokens,
+            estimated_cost_usd: None,
+            feedback_count: 0,
+            positive_feedback: 0,
+            negative_feedback: 0,
+            acceptance_rate: None,
+            latency_history: Vec::new(),
+        });
+        enrich_provider_usage_costs(&mut rows, &settings);
+        let summary = priced_series(&mut rows, &mut series, &settings, &entries);
+        assert_eq!(month_to_date_cost(&rows), Some(10.0));
+        assert_eq!(series.map(|bucket| bucket.cost_usd), [Some(1.0), Some(9.0)]);
+        assert_eq!(summary.len(), 2);
+        let fast = summary.iter().find(|row| row.provider == "fast").unwrap();
+        assert_eq!(fast.request_count, 2);
+        assert_eq!(fast.sparkline, vec![Some(1.0), None]);
+        assert_eq!(rows[0].latency_history, vec![Some(50.0), None]);
+        assert_eq!(rows[1].latency_history, vec![Some(25.0), None]);
     }
 }

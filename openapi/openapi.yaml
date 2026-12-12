@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Paperless Archivist API
-  version: 1.19.1
+  version: 1.20.0
 servers:
   - url: /
 security:
@@ -754,6 +754,7 @@ components:
       required: [paperless, ai, security, notifications, workflow, ocr, tagging, metadata, fields, ui]
       additionalProperties: false
       properties:
+        revision: { type: string, format: uuid, description: "Echo the current revision on PUT to reject stale settings." }
         paperless: { $ref: "#/components/schemas/PaperlessSettings" }
         ai: { $ref: "#/components/schemas/AiSettings" }
         security: { $ref: "#/components/schemas/SecuritySettings" }
@@ -1069,6 +1070,7 @@ components:
       description: Backward-compatible partial settings document accepted by Serde defaults.
       additionalProperties: false
       properties:
+        revision: { type: string, format: uuid, description: "Echo the current revision on PUT to reject stale settings." }
         paperless: { $ref: "#/components/schemas/PaperlessSettingsInput" }
         ai: { $ref: "#/components/schemas/AiSettingsInput" }
         security: { $ref: "#/components/schemas/SecuritySettingsInput" }
@@ -1084,6 +1086,7 @@ components:
       required: [settings]
       properties:
         settings: { $ref: "#/components/schemas/RuntimeSettingsInput" }
+        paperless_token_for_active_archive: { type: boolean }
         paperless_token:
           type: [string, "null"]
         notification_webhook_url:
@@ -1243,6 +1246,7 @@ components:
       required: [stage, complete, pending, failed, waiting_review, running]
       properties:
         stage: { type: string }
+        p95_duration_ms: { type: [integer, "null"], format: int64 }
         complete: { type: integer, format: int64 }
         pending: { type: integer, format: int64 }
         failed: { type: integer, format: int64 }
@@ -1904,17 +1908,23 @@ components:
           ai_artifacts_deleted,
           ocr_page_cache_deleted,
           pipeline_runs_deleted,
+          provider_calls_deleted,
+          jobs_deleted,
+          dashboard_snapshots_deleted,
         ]
       properties:
         audit_events_deleted: { type: integer, format: int64 }
         ai_artifacts_deleted: { type: integer, format: int64 }
         ocr_page_cache_deleted: { type: integer, format: int64 }
+        provider_calls_deleted: { type: integer, format: int64 }
+        jobs_deleted: { type: integer, format: int64 }
+        dashboard_snapshots_deleted: { type: integer, format: int64 }
         pipeline_runs_deleted:
           type: integer
           format: int64
           description: >-
-            Terminal pipeline runs pruned past runs_retention_days; their jobs
-            and AI artifacts are deleted with them via CASCADE.
+            Runs older than runs_retention_days that have reached a terminal state.
+            The totals for jobs and AI artifacts include rows deleted with those runs.
     RecoveryCandidate:
       type: object
       additionalProperties: false
@@ -1970,6 +1980,7 @@ components:
         content: { type: string }
         output_schema: true
         active: { type: boolean }
+        experiment_group: { type: [string, "null"], enum: ["A", "B", null] }
         created_at: { type: string, format: date-time }
     PromptUsage:
       type: object
@@ -2038,9 +2049,11 @@ components:
     QueueCountResponse:
       type: object
       additionalProperties: false
-      required: [queued]
+      required: [queued, created, reused]
       properties:
-        queued: { type: integer, format: int64, minimum: 0 }
+        queued: { type: integer, format: int64, minimum: 0, description: Total unique documents including existing runs }
+        created: { type: integer, format: int64, minimum: 0 }
+        reused: { type: integer, format: int64, minimum: 0 }
     RerunBatchRequest:
       type: object
       additionalProperties: false
@@ -2054,12 +2067,14 @@ components:
         stages:
           type: array
           minItems: 1
-          items: { $ref: "#/components/schemas/Stage" }
+          items: { type: string, enum: [ocr, metadata] }
     RerunFailedBatchResponse:
       type: object
       additionalProperties: false
-      required: [queued, candidates]
+      required: [queued, candidates, created, reused]
       properties:
+        created: { type: integer, format: int64, minimum: 0 }
+        reused: { type: integer, format: int64, minimum: 0 }
         queued: { type: integer, format: int64, minimum: 0 }
         candidates: { type: integer, format: int64, minimum: 0 }
     ReviewAutoFixRequest:
@@ -2070,6 +2085,13 @@ components:
           type: [integer, "null"]
           format: int64
           description: Requested batch size; the runtime clamps values to the range 1 through 2000.
+    ReviewAutoFixBulkRequest:
+      type: object
+      additionalProperties: false
+      required: [preview_token]
+      properties:
+        limit: { type: [integer, "null"], format: int64 }
+        preview_token: { type: string, description: Snapshot returned by auto-fix-preview }
     ReviewAutoFixPreviewSample:
       type: object
       additionalProperties: false
@@ -2085,8 +2107,10 @@ components:
     ReviewAutoFixPreviewResponse:
       type: object
       additionalProperties: false
-      required: [total_pending, would_apply, would_reject, sample]
+      required: [preview_token, total_pending, would_apply, would_reject, skipped, sample]
       properties:
+        preview_token: { type: string }
+        skipped: { type: integer, format: int64, minimum: 0 }
         total_pending: { type: integer, format: int64, minimum: 0 }
         would_apply: { type: integer, format: int64, minimum: 0 }
         would_reject: { type: integer, format: int64, minimum: 0 }
@@ -2440,7 +2464,7 @@ components:
       properties:
         name: { type: string }
         size_vram_bytes: { type: [integer, "null"], format: int64 }
-        # Optional: when the model was last accessed (epoch seconds).
+        # Omitted for runtimes that report only a model eviction deadline.
         last_used_at: { type: [string, "null"], format: date-time }
     MetadataTrace:
       type: object
@@ -2797,6 +2821,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RuntimeSettings" }
+        "409":
+          description: Settings have changed since the supplied revision
   /api/settings/test-paperless:
     post:
       x-archivist-permission: read_settings
@@ -2879,9 +2905,11 @@ paths:
                 name: { type: string }
                 content: { type: string }
                 output_schema: true
+                experiment_group: { type: [string, "null"], enum: ["A", "B", null] }
                 activate: { type: boolean }
       responses:
         "200": { description: Created prompt }
+        "400": { $ref: "#/components/responses/BadRequest" }
   /api/prompts/usage:
     get:
       x-archivist-permission: read_settings
@@ -3568,10 +3596,21 @@ paths:
               properties:
                 stages:
                   type: array
-                  items: { $ref: "#/components/schemas/Stage" }
+                  minItems: 1
+                  items: { type: string, enum: [ocr, metadata] }
                 mode: { $ref: "#/components/schemas/ProcessingMode" }
       responses:
-        "200": { description: Created or reused run }
+        "200":
+          description: Created or reused run
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [run_id, created]
+                properties:
+                  run_id: { type: string, format: uuid }
+                  created: { type: boolean }
+        "400": { $ref: "#/components/responses/BadRequest" }
   /api/batches/ocr:
     post:
       x-archivist-permission: write_batches
@@ -3675,7 +3714,7 @@ paths:
         required: true
         content:
           application/json:
-            schema: { $ref: "#/components/schemas/ReviewAutoFixRequest" }
+            schema: { $ref: "#/components/schemas/ReviewAutoFixBulkRequest" }
       responses:
         "200":
           description: Applied, rejected, and per-item failure counts
@@ -3685,6 +3724,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: Missing or stale preview token }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnprocessableEntity" }

@@ -150,6 +150,7 @@ export type DashboardComparison = {
 
 export type DashboardStageStatus = {
   stage: string;
+  p95_duration_ms?: number | null;
   complete: number;
   pending: number;
   failed: number;
@@ -552,6 +553,10 @@ export type RetentionResult = {
   audit_events_deleted: number;
   ai_artifacts_deleted: number;
   ocr_page_cache_deleted: number;
+  pipeline_runs_deleted: number;
+  provider_calls_deleted: number;
+  jobs_deleted: number;
+  dashboard_snapshots_deleted: number;
 };
 
 export type Prompt = {
@@ -562,6 +567,7 @@ export type Prompt = {
   content: string;
   output_schema?: unknown;
   active: boolean;
+  experiment_group?: 'A' | 'B' | null;
   created_at: string;
 };
 
@@ -927,6 +933,7 @@ export const api = {
       body: JSON.stringify({
         settings,
         paperless_token: paperlessToken || null,
+        paperless_token_for_active_archive: true,
         provider_secrets: providerSecrets || null,
         notification_webhook_url: notificationWebhookUrl || null
       })
@@ -1007,18 +1014,18 @@ export const api = {
   queueOcr: () => request<{ queued: number }>('/api/batches/ocr', { method: 'POST' }),
   queueFull: () => request<{ queued: number }>('/api/batches/full', { method: 'POST' }),
   bulkRerun: (document_ids: number[], stages: Stage[]) =>
-    request<{ queued: number }>('/api/batches/rerun', {
+    request<{ queued: number; created: number; reused: number }>('/api/batches/rerun', {
       method: 'POST',
       body: JSON.stringify({ document_ids, stages })
     }),
   rerunFailed: () =>
-    request<{ queued: number; candidates: number }>('/api/batches/rerun-failed', {
+    request<{ queued: number; candidates: number; created: number; reused: number }>('/api/batches/rerun-failed', {
       method: 'POST'
     }),
-  triggerDocument: (paperless_document_id: number, stages: Stage[], mode: ProcessingMode) =>
-    request<{ run_id: string }>(`/api/documents/${paperless_document_id}/trigger`, {
+  triggerDocument: (paperless_document_id: number, stages: Stage[]) =>
+    request<{ run_id: string; created: boolean }>(`/api/documents/${paperless_document_id}/trigger`, {
       method: 'POST',
-      body: JSON.stringify({ stages, mode })
+      body: JSON.stringify({ stages })
     }),
   // `paperless_base`: browser-facing Paperless URL for source links (#449).
   chatSessions: (options?: RequestOptions) =>
@@ -1055,14 +1062,14 @@ export const api = {
   approveReview: (id: string) => request<{ ok: boolean }>(`/api/reviews/${id}/approve`, { method: 'POST' }),
   rejectReview: (id: string) => request<{ ok: boolean }>(`/api/reviews/${id}/reject`, { method: 'POST' }),
   autoFixReviewPreview: (limit?: number) =>
-    request<{ total_pending: number; would_apply: number; would_reject: number; sample: unknown[] }>(
+    request<{ preview_token: string; total_pending: number; would_apply: number; would_reject: number; skipped: number; sample: unknown[] }>(
       '/api/reviews/auto-fix-preview',
       { method: 'POST', body: JSON.stringify({ limit }) }
     ),
-  autoFixReviewBulk: (limit?: number) =>
+  autoFixReviewBulk: (limit: number, preview_token: string) =>
     request<{ applied: number; rejected: number; errors: unknown[] }>('/api/reviews/auto-fix', {
       method: 'POST',
-      body: JSON.stringify({ limit }),
+      body: JSON.stringify({ limit, preview_token }),
     }),
   autoFixReviewSingle: (id: string) =>
     request<{ action: 'applied' | 'rejected' }>(`/api/reviews/${id}/auto-fix`, { method: 'POST' }),
@@ -1148,7 +1155,7 @@ export const api = {
   prompts: (options?: RequestOptions) => request<{ items: Prompt[] }>('/api/prompts', options),
   promptUsage: (options?: RequestOptions) => request<{ items: PromptUsage[] }>('/api/prompts/usage', options),
   promptExperiments: (options?: RequestOptions) => request<{ items: PromptExperiment[] }>('/api/prompts/experiments', options),
-  createPrompt: (input: { stage: Stage; name: string; content: string; output_schema?: unknown; activate?: boolean }) =>
+  createPrompt: (input: { stage: Stage; name: string; content: string; output_schema?: unknown; experiment_group?: Prompt['experiment_group']; activate?: boolean }) =>
     request<{ id: string }>('/api/prompts', {
       method: 'POST',
       body: JSON.stringify(input)

@@ -48,6 +48,7 @@ fn main() {
             ("Total".to_owned(), Some("monetary".to_owned())),
         ],
         &MetadataFieldFlags::ALL,
+        archivist_ai::MetadataCatalogPolicy::default(),
         &language,
         5,
         10,
@@ -82,6 +83,7 @@ fn main() {
         ],
         &["Invoice Number".to_owned(), "Total".to_owned()],
         &MetadataFieldFlags::ALL,
+        archivist_ai::MetadataCatalogPolicy::default(),
         5,
         10,
     )

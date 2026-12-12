@@ -369,7 +369,7 @@ pub(crate) async fn inventory_export(
     )
     .await?;
 
-    let (tx, rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16);
+    let (tx, rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(16 + 1);
     let pool = state.pool.clone();
     tokio::spawn(async move {
         let _slot = slot;
@@ -437,7 +437,11 @@ pub(crate) async fn run_inventory_export(
     tx: AuditExportSender,
     deadline: std::time::Duration,
 ) {
-    let error_tx = tx.clone();
+    // Reserve the terminal error slot before the first data chunk. A slow
+    // reader can fill every data slot without turning a timeout into EOF.
+    let Ok(error_slot) = tx.clone().reserve_owned().await else {
+        return;
+    };
     if tokio::time::timeout(deadline, write_inventory_export(pool, &query, format, tx))
         .await
         .is_err()
@@ -446,7 +450,7 @@ pub(crate) async fn run_inventory_export(
             deadline_seconds = deadline.as_secs(),
             "inventory export aborted at its deadline"
         );
-        let _ = error_tx.try_send(Err(std::io::Error::other(
+        let _ = error_slot.send(Err(std::io::Error::other(
             "inventory export exceeded its time limit",
         )));
     }
@@ -614,11 +618,11 @@ pub(crate) fn inventory_debug_context(
 ) -> Value {
     let include_tags = WorkflowRules::normalized_tags(&settings.workflow.rules.include_tags);
     let exclude_tags = WorkflowRules::normalized_tags(&settings.workflow.rules.exclude_tags);
-    let current_tags = item
-        .current_tags
-        .iter()
-        .map(|tag| tag.to_ascii_lowercase())
-        .collect::<Vec<_>>();
+    let has_rule_tag = |tag: &String| {
+        item.current_tags
+            .iter()
+            .any(|name| archivist_core::catalog_names_equal(name.trim(), tag))
+    };
     let reason = if settings.workflow.paused {
         "workflow_paused"
     } else if item.complete {
@@ -627,11 +631,9 @@ pub(crate) fn inventory_debug_context(
         matches!(status, "queued" | "running" | "waiting_review" | "applying")
     }) {
         "already_active"
-    } else if !exclude_tags.is_empty() && exclude_tags.iter().any(|tag| current_tags.contains(tag))
-    {
+    } else if !exclude_tags.is_empty() && exclude_tags.iter().any(has_rule_tag) {
         "excluded_by_tag"
-    } else if !include_tags.is_empty() && !include_tags.iter().any(|tag| current_tags.contains(tag))
-    {
+    } else if !include_tags.is_empty() && !include_tags.iter().any(has_rule_tag) {
         "missing_include_tag"
     } else if item.needs_review {
         "waiting_review"

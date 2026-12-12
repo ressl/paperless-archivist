@@ -6,7 +6,7 @@
 //! marks it in flight immediately before the request, and reconciles ambiguous
 //! outcomes with a GET. An existing in-flight intent is never patched again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::{Display, Formatter};
 use std::time::Instant;
 
@@ -14,15 +14,15 @@ use anyhow::{Context, Result, anyhow};
 use archivist_core::DocumentPatch;
 use archivist_db::{
     ApplyIntentInput, ApplyIntentRecord, DbConnection, DbPool, fail_apply_intent,
-    finalize_apply_intent, finalize_failed_apply_intent, get_apply_intent,
-    get_recoverable_apply_intent_by_source_key, get_review_status,
-    list_recoverable_review_apply_intents_for_archive, mark_apply_intent_confirmed,
-    mark_apply_intent_in_flight, mark_review_applied, mark_review_auto_applied,
-    prepare_apply_intent, reconcile_apply_intent, release_transient_apply_intent,
-    revert_review_from_applying, try_lock_apply_source,
+    finalize_apply_intent, get_apply_intent, get_recoverable_apply_intent_by_source_key,
+    get_review_status, list_recoverable_review_apply_intents_for_archive,
+    mark_apply_intent_confirmed, mark_apply_intent_in_flight, mark_review_applied,
+    mark_review_auto_applied, prepare_apply_intent, reconcile_apply_intent, release_review_claim,
+    release_transient_apply_intent, try_lock_apply_source,
 };
 use archivist_paperless::{
-    PaperlessClient, PaperlessDocumentDetail, PaperlessError, document_matches_patch,
+    PaperlessClient, PaperlessDocumentDetail, PaperlessError, canonical_custom_fields,
+    document_date_equals, document_matches_patch,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -43,9 +43,8 @@ pub struct ApplyRequest {
     pub before: Option<Value>,
     pub metadata: Value,
     pub review_revert_status: Option<String>,
-    /// Present only for the first execution of a review-backed apply. The
-    /// resolved patch is persisted in the durable intent; recovery therefore
-    /// leaves this `None` and reconciles that exact body.
+    /// The first execution merges against this snapshot. Replays use the
+    /// immutable body and its separately persisted dispatch snapshot.
     pub review_precondition: Option<ReviewApplyPrecondition>,
     /// Retry once without custom fields when Paperless explicitly rejects that
     /// part of the request with HTTP 400. The rejected attempt remains audited.
@@ -89,9 +88,7 @@ pub fn review_apply_baseline_for_archive(
     baseline
 }
 
-/// Field-scoped optimistic-concurrency input for review-backed applies.
-/// Direct worker applies deliberately omit it because they are generated and
-/// applied in one lease-owned operation rather than waiting for a reviewer.
+/// Field-scoped snapshot taken before a model call or a human review.
 #[derive(Debug, Clone)]
 pub struct ReviewApplyPrecondition {
     pub baseline: Value,
@@ -102,6 +99,61 @@ pub struct ReviewApplyPrecondition {
 pub struct ReviewTagOperations {
     pub additions: Vec<i32>,
     pub removals: Vec<i32>,
+}
+
+/// Keep manual approval, automatic approval and job completion on the same
+/// workflow tag policy. A drain can reuse its catalog across multiple reviews.
+pub async fn ensure_tag_cached(
+    client: &PaperlessClient,
+    cache: &mut Vec<archivist_paperless::PaperlessTag>,
+    name: &str,
+) -> Result<archivist_paperless::PaperlessTag> {
+    if let Some(tag) = cache
+        .iter()
+        .find(|t| archivist_core::catalog_names_equal(&t.name, name))
+    {
+        return Ok(tag.clone());
+    }
+    let created = client.ensure_tag(name).await?;
+    if !cache.iter().any(|t| t.id == created.id) {
+        cache.push(created.clone());
+    }
+    Ok(created)
+}
+
+pub async fn completion_tag_operations(
+    client: &PaperlessClient,
+    catalog: &mut Vec<archivist_paperless::PaperlessTag>,
+    tags: &archivist_core::WorkflowTags,
+    stage: archivist_core::Stage,
+    final_stage: bool,
+) -> Result<ReviewTagOperations> {
+    let mut operations = ReviewTagOperations::default();
+    for name in tags
+        .completion_tag_for_stage(stage)
+        .into_iter()
+        .chain(final_stage.then_some(tags.completion_processed.as_str()))
+        .filter(|name| !name.trim().is_empty())
+    {
+        operations
+            .additions
+            .push(ensure_tag_cached(client, catalog, name).await?.id);
+    }
+    let mut triggers = tags.trigger_tags_requesting_stage(stage);
+    if final_stage {
+        triggers.push(&tags.trigger_process);
+    }
+    for tag in catalog {
+        if triggers
+            .iter()
+            .any(|name| archivist_core::catalog_names_equal(&tag.name, name))
+        {
+            operations.removals.push(tag.id);
+        }
+    }
+    operations.additions.sort_unstable();
+    operations.additions.dedup();
+    Ok(operations)
 }
 
 /// A safe, user-actionable refusal to overwrite fields changed after review
@@ -234,7 +286,11 @@ pub fn resolve_review_patch(
     {
         desired.document_type = None;
     }
-    if desired.created.as_ref() == current.created.as_ref() {
+    if desired
+        .created
+        .as_deref()
+        .is_some_and(|date| document_date_equals(current.created.as_deref(), date))
+    {
         desired.created = None;
     }
     if desired.custom_fields.as_ref().is_some_and(|value| {
@@ -347,37 +403,6 @@ fn fingerprint_custom_fields(value: &Value) -> String {
     fingerprint(&canonical_custom_fields(value))
 }
 
-fn canonical_custom_fields(value: &Value) -> Value {
-    let mut canonical = canonical_json(value);
-    if let Value::Array(items) = &mut canonical
-        && items
-            .iter()
-            .all(|item| item.get("field").is_some() || item.get("id").is_some())
-    {
-        items.sort_by_key(|item| {
-            item.get("field")
-                .or_else(|| item.get("id"))
-                .map(Value::to_string)
-                .unwrap_or_default()
-        });
-    }
-    canonical
-}
-
-fn canonical_json(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let sorted = object
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical_json(value)))
-                .collect::<BTreeMap<_, _>>();
-            Value::Object(Map::from_iter(sorted))
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical_json).collect()),
-        other => other.clone(),
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum ApplyExecution {
     Confirmed {
@@ -447,12 +472,47 @@ pub fn patch_hash(patch: &DocumentPatch) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
 }
 
+/// Serialize read/modify/write tag maintenance with all document applies.
+pub async fn update_document_tags(
+    pool: &DbPool,
+    client: &PaperlessClient,
+    document_id: i32,
+    additions: &[i32],
+    removals: &[i32],
+) -> Result<()> {
+    let key = format!("document:{}:{document_id}", client.archive_identity());
+    let guard = try_lock_apply_source(pool, &key)
+        .await?
+        .ok_or(ApplySourceBusy)?;
+    let result = client
+        .add_and_remove_tags(document_id, additions, removals)
+        .await;
+    guard.release().await?;
+    result.map(|_| ())
+}
+
 pub async fn apply_document(
     pool: &DbPool,
     client: &PaperlessClient,
+    request: ApplyRequest,
+) -> Result<ApplyExecution> {
+    apply_document_with_objects(pool, client, request, None).await
+}
+
+pub async fn apply_document_with_objects(
+    pool: &DbPool,
+    client: &PaperlessClient,
     mut request: ApplyRequest,
+    objects: Option<(&PendingNewObjects, NewObjectPolicy<'_>)>,
 ) -> Result<ApplyExecution> {
     let archive = client.archive_identity();
+    // Pending catalog objects add business tags later. Keep the original
+    // workflow operations separate so we can identify marker-only writes.
+    let workflow_tags = request
+        .review_precondition
+        .as_ref()
+        .map(|p| p.tag_operations.clone())
+        .unwrap_or_default();
     if let Some(bound) = request.metadata.get(ARCHIVE_IDENTITY_KEY)
         && bound.as_str() != Some(archive.as_str())
     {
@@ -473,20 +533,61 @@ pub async fn apply_document(
         {
             return Err(ApplySourceBusy.into());
         }
-        if let Some(precondition) = request.review_precondition.take() {
+        if let Some(precondition) = &request.review_precondition {
             ensure_review_archive(&precondition.baseline, client)?;
-            let current = client
-                .get_document(request.paperless_document_id)
-                .await
-                .context("read latest Paperless document for review concurrency check")?;
+        }
+        if let Some(id) = request.review_id {
+            archivist_db::ensure_review_claim(guard.connection(), id, &request.metadata).await?;
+        }
+        let mut current = client
+            .get_document(request.paperless_document_id)
+            .await
+            .context("read latest Paperless document for concurrency check")?;
+        if let Some(mut precondition) = request.review_precondition.take() {
+            if let Some((pending, policy)) = objects.filter(|(p, _)| !p.is_empty()) {
+                // Check *all* intended fields before creating catalog objects.
+                // A proposed correspondent has no numeric id yet.
+                resolve_review_patch(
+                    &precondition.baseline,
+                    request.patch.clone(),
+                    &current,
+                    &precondition.tag_operations,
+                )?;
+                if policy.allow_new_correspondents
+                    && pending.correspondent.is_some()
+                    && request.patch.correspondent.is_none()
+                    && precondition.baseline.get("correspondent")
+                        != Some(&json!(current.correspondent))
+                {
+                    return Err(ReviewApplyConflict {
+                        fields: vec!["correspondent".to_owned()],
+                    }
+                    .into());
+                }
+                let ids =
+                    materialize_pending_new_objects(client, pending, policy, &mut request.patch)
+                        .await?;
+                precondition.tag_operations.additions.extend(ids);
+                current = client.get_document(request.paperless_document_id).await?;
+            }
             request.patch = resolve_review_patch(
                 &precondition.baseline,
                 request.patch,
                 &current,
                 &precondition.tag_operations,
             )?;
-            request.before = Some(audit_before_for_patch(&current, &request.patch));
         }
+        request.metadata["business_tags"] =
+            json!(request.patch.tags.as_deref().is_some_and(|written| {
+                let mut markers_only = BTreeSet::from_iter(current.tags.iter().copied());
+                markers_only.extend(workflow_tags.additions);
+                for removed in workflow_tags.removals {
+                    markers_only.remove(&removed);
+                }
+                markers_only != BTreeSet::from_iter(written.iter().copied())
+            }));
+        request.metadata["dispatch_baseline"] = review_apply_baseline(&current);
+        request.before = Some(audit_before_for_patch(&current, &request.patch));
         apply_document_inner(guard.connection(), client, request, false).await
     }
     .await;
@@ -500,6 +601,34 @@ pub async fn resume_apply_source(
     pool: &DbPool,
     client: &PaperlessClient,
     source_key: &str,
+) -> Result<Option<ApplyExecution>> {
+    resume_source(pool, client, source_key, None, true).await
+}
+
+pub async fn resume_job_apply(
+    pool: &DbPool,
+    client: &PaperlessClient,
+    source_key: &str,
+    lease_owner: &str,
+    allow_dispatch: bool,
+) -> Result<Option<ApplyExecution>> {
+    resume_source(pool, client, source_key, Some(lease_owner), allow_dispatch).await
+}
+
+pub async fn reconcile_job_source(
+    pool: &DbPool,
+    client: &PaperlessClient,
+    source_key: &str,
+) -> Result<Option<ApplyExecution>> {
+    resume_source(pool, client, source_key, None, false).await
+}
+
+async fn resume_source(
+    pool: &DbPool,
+    client: &PaperlessClient,
+    source_key: &str,
+    lease_owner: Option<&str>,
+    allow_dispatch: bool,
 ) -> Result<Option<ApplyExecution>> {
     let Some(mut guard) = try_lock_apply_source(pool, source_key).await? else {
         return Err(ApplySourceBusy.into());
@@ -517,7 +646,24 @@ pub async fn resume_apply_source(
         {
             return Err(ApplySourceBusy.into());
         }
-        let request = request_from_intent(&intent)?;
+        let mut request = request_from_intent(&intent)?;
+        if intent.state == "prepared" {
+            if !allow_dispatch {
+                if lease_owner.is_some() {
+                    fail_apply_intent(
+                        guard.connection(),
+                        intent.attempt_id,
+                        &intent.owner_id,
+                        "automatic dispatch disabled before retry",
+                    )
+                    .await?;
+                }
+                return Ok(None);
+            }
+            if let Some(owner) = lease_owner {
+                request.owner_id = owner.to_owned();
+            }
+        }
         apply_document_inner(guard.connection(), client, request, false)
             .await
             .map(Some)
@@ -527,12 +673,35 @@ pub async fn resume_apply_source(
     result
 }
 
+/// Replaying a persisted body is safe only while the fields it replaces
+/// still have their dispatch values. In particular an absolute tags array
+/// cannot be replayed on top of a different set of tags.
+fn changed_dispatch_fields(
+    intent: &ApplyIntentRecord,
+    current: &PaperlessDocumentDetail,
+) -> Vec<String> {
+    let snapshot = intent.metadata.get("dispatch_baseline");
+    let now = review_apply_baseline(current);
+    intent
+        .patch
+        .as_object()
+        .into_iter()
+        .flat_map(|p| p.keys())
+        .filter(|key| {
+            let expected = snapshot.and_then(|s| s.get(key.as_str()));
+            expected.is_none() || expected != now.get(key.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
 async fn apply_document_inner(
     connection: &mut DbConnection,
     client: &PaperlessClient,
     mut request: ApplyRequest,
     mut custom_fields_dropped: bool,
 ) -> Result<ApplyExecution> {
+    let mut check_replay = request.metadata.get("dispatch_baseline").is_none();
     loop {
         let patch = serde_json::to_value(&request.patch)
             .context("serialize Paperless patch for apply intent")?;
@@ -597,10 +766,58 @@ async fn apply_document_inner(
                 )
                 .await;
             }
-            "prepared" => {}
+            "prepared" => {
+                if let Some(review_id) = intent.review_id {
+                    archivist_db::ensure_review_claim(
+                        &mut *connection,
+                        review_id,
+                        &intent.metadata,
+                    )
+                    .await?;
+                }
+                if check_replay
+                    || request.metadata.get("dispatch_baseline")
+                        != intent.metadata.get("dispatch_baseline")
+                {
+                    let document = client.get_document(intent.paperless_document_id).await?;
+                    let fields = changed_dispatch_fields(&intent, &document);
+                    if !fields.is_empty() {
+                        let conflict = ReviewApplyConflict { fields };
+                        fail_apply_intent(
+                            &mut *connection,
+                            intent.attempt_id,
+                            &intent.owner_id,
+                            &conflict.to_string(),
+                        )
+                        .await?;
+                        return Err(conflict.into());
+                    }
+                }
+            }
             state => return Err(anyhow!("unknown Paperless apply state {state}")),
         }
 
+        // The recovery sweep can resume a prepared drain long after the
+        // original tick. An operator may have disabled automatic writes.
+        if intent.source == "autopilot_drain" {
+            let live = archivist_db::get_runtime_settings_from(&mut *connection).await?;
+            if live.workflow.dry_run
+                || live.workflow.paused
+                || !live.workflow.mode.auto_apply_validated_suggestions()
+                || live.paperless.archive_identity().as_deref()
+                    != Some(client.archive_identity().as_str())
+            {
+                let message = "automatic review dispatch disabled before PATCH";
+                fail_apply_intent(
+                    &mut *connection,
+                    intent.attempt_id,
+                    &intent.owner_id,
+                    message,
+                )
+                .await?;
+                return Err(anyhow!(message));
+            }
+        }
         if !mark_apply_intent_in_flight(&mut *connection, intent.attempt_id, &request.owner_id)
             .await?
         {
@@ -608,7 +825,7 @@ async fn apply_document_inner(
                 .await?
                 .ok_or_else(|| anyhow!("Paperless apply intent disappeared after claim race"))?;
             if current.state == "prepared" {
-                continue;
+                return Err(ApplySourceBusy.into());
             }
             return resume_existing(
                 &mut *connection,
@@ -621,14 +838,14 @@ async fn apply_document_inner(
         }
 
         let started = Instant::now();
-        match client
+        let result = client
             .patch_document(request.paperless_document_id, &request.patch)
-            .await
-        {
+            .await;
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        match result {
             Ok(document) => {
                 let response = serde_json::to_value(document)
                     .context("serialize confirmed Paperless response")?;
-                let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
                 if mark_apply_intent_confirmed(
                     &mut *connection,
                     intent.attempt_id,
@@ -660,11 +877,12 @@ async fn apply_document_inner(
                 Ok(document) if document_matches_patch(&document, &request.patch) => {
                     let response = serde_json::to_value(document)
                         .context("serialize reconciled Paperless response")?;
-                    if reconcile_apply_intent(
+                    if archivist_db::reconcile_apply_intent_with_duration(
                         &mut *connection,
                         intent.attempt_id,
                         &request.owner_id,
                         Some(response),
+                        Some(duration_ms),
                     )
                     .await?
                     {
@@ -706,16 +924,17 @@ async fn apply_document_inner(
                         )
                         .await?
                     {
-                        return Err(anyhow!(
-                            "transient Paperless PATCH failure; attempt {} will be retried: {patch_error:#}",
+                        return Err(patch_error.context(format!(
+                            "transient Paperless PATCH failure; attempt {} will be retried",
                             intent.attempt_id
-                        ));
+                        )));
                     }
-                    fail_apply_intent(
+                    archivist_db::fail_apply_intent_with_duration(
                         &mut *connection,
                         intent.attempt_id,
                         &request.owner_id,
                         &message,
+                        Some(duration_ms),
                     )
                     .await?;
 
@@ -725,16 +944,17 @@ async fn apply_document_inner(
                     {
                         request.patch.custom_fields = None;
                         request.allow_custom_fields_fallback = false;
+                        check_replay = true;
                         custom_fields_dropped = true;
                         continue;
                     }
                     return Err(anyhow!(message));
                 }
                 Err(read_error) => {
-                    return Err(anyhow!(
-                        "Paperless PATCH outcome is ambiguous and reconciliation failed; attempt {} remains in flight: patch={patch_error:#}; get={read_error:#}",
+                    return Err(read_error.context(format!(
+                        "Paperless PATCH outcome is ambiguous and reconciliation failed; attempt {} remains in flight: patch={patch_error:#}",
                         intent.attempt_id
-                    ));
+                    )));
                 }
             },
         }
@@ -812,7 +1032,7 @@ async fn recover_review_apply_intent(
         return Ok(ReviewIntentRecovery::AlreadyFinalized);
     }
     if intent.state == "failed" {
-        settle_failed_review(&mut *connection, &intent).await?;
+        settle_failed_review(&mut *connection, &intent, None).await?;
         return Ok(ReviewIntentRecovery::FailedSettled);
     }
     let request = request_from_intent(&intent)?;
@@ -825,7 +1045,10 @@ async fn recover_review_apply_intent(
             if let Some(current) = get_apply_intent(&mut *connection, attempt_id).await?
                 && current.state == "failed"
             {
-                settle_failed_review(&mut *connection, &current).await?;
+                let fields = error
+                    .downcast_ref::<ReviewApplyConflict>()
+                    .map(ReviewApplyConflict::fields);
+                settle_failed_review(&mut *connection, &current, fields).await?;
                 return Ok(ReviewIntentRecovery::FailedSettled);
             }
             Err(error)
@@ -836,6 +1059,12 @@ async fn recover_review_apply_intent(
 fn request_from_intent(intent: &ApplyIntentRecord) -> Result<ApplyRequest> {
     let patch: DocumentPatch = serde_json::from_value(intent.patch.clone())
         .context("decode persisted Paperless apply patch")?;
+    // The intent remains the source of the original dispatch snapshot. An
+    // absent request snapshot forces a fresh read for prepared replays.
+    let mut metadata = intent.metadata.clone();
+    if let Some(object) = metadata.as_object_mut() {
+        object.remove("dispatch_baseline");
+    }
     Ok(ApplyRequest {
         source: intent.source.clone(),
         source_key: intent.source_key.clone(),
@@ -849,7 +1078,7 @@ fn request_from_intent(intent: &ApplyIntentRecord) -> Result<ApplyRequest> {
         review_id: intent.review_id,
         patch,
         before: intent.before.clone(),
-        metadata: intent.metadata.clone(),
+        metadata,
         review_revert_status: intent.review_revert_status.clone(),
         review_precondition: None,
         allow_custom_fields_fallback: false,
@@ -895,41 +1124,34 @@ async fn settle_applied_review(
 async fn settle_failed_review(
     connection: &mut DbConnection,
     intent: &ApplyIntentRecord,
+    fields: Option<&[String]>,
 ) -> Result<()> {
     let review_id = intent
         .review_id
-        .ok_or_else(|| anyhow!("review apply intent has no review ID"))?;
-    // The API settles a human failure itself and a later decision may then
-    // re-prepare the same intent (#389). Never act on a stale snapshot: that
-    // would revert a review whose fresh attempt is already in progress.
-    let current = get_apply_intent(&mut *connection, intent.attempt_id).await?;
-    if !current.is_some_and(|current| current.state == "failed" && current.finalized_at.is_none()) {
-        return Ok(());
-    }
-    let current_status = get_review_status(&mut *connection, review_id)
-        .await?
-        .ok_or_else(|| anyhow!("review apply intent references a missing review"))?;
-    // #439: one revert transition for both owners; only the target differs.
+        .context("review apply intent has no review ID")?;
+    let claim = intent
+        .metadata
+        .get("apply_claim_id")
+        .and_then(Value::as_str)
+        .map(Uuid::parse_str)
+        .transpose()?;
     let revert_to = match intent.source.as_str() {
         "human_review" => intent
             .review_revert_status
             .as_deref()
-            .ok_or_else(|| anyhow!("failed human review intent has no safe revert status"))?,
+            .context("failed human review intent has no safe revert status")?,
         "autopilot_drain" => "pending",
         source => return Err(anyhow!("unknown review apply source {source}")),
     };
-    if current_status == "applying" {
-        revert_review_from_applying(&mut *connection, review_id, revert_to).await?;
-    }
-    let expected = intent.review_revert_status.as_deref().unwrap_or("pending");
-    let status = get_review_status(&mut *connection, review_id).await?;
-    if status.as_deref() != Some(expected) {
-        return Err(anyhow!(
-            "failed review intent expected review status {expected}, got {}",
-            status.as_deref().unwrap_or("missing")
-        ));
-    }
-    finalize_failed_apply_intent(&mut *connection, intent.attempt_id).await?;
+    release_review_claim(
+        connection,
+        review_id,
+        claim,
+        revert_to,
+        Some(intent.attempt_id),
+        fields,
+    )
+    .await?;
     Ok(())
 }
 
@@ -1198,8 +1420,10 @@ pub async fn materialize_pending_new_objects(
     if policy.allow_new_tags && !pending.tags.is_empty() {
         let catalog = client.list_tags().await?;
         for name in &pending.tags {
-            let wanted = name.to_lowercase();
-            let id = match catalog.iter().find(|tag| tag.name.to_lowercase() == wanted) {
+            let id = match catalog
+                .iter()
+                .find(|tag| archivist_core::catalog_names_equal(&tag.name, name))
+            {
                 Some(existing) => existing.id,
                 None => client.ensure_tag(name).await?.id,
             };

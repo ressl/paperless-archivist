@@ -129,6 +129,19 @@ describe('<Prompts> provider selection and version comparison', () => {
     );
   });
 
+  it('discards stale comparison replies after switching input', async () => {
+    await renderMetadataPrompts();
+    let resolve!: (result: PromptTestResponse) => void;
+    testPrompt.mockReturnValueOnce(new Promise<PromptTestResponse>((done) => { resolve = done; }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Test both versions' }));
+    await waitFor(() => expect(testPrompt).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test sample text' }), { target: { value: 'different' } });
+    resolve(response('stale', 'model'));
+    await screen.findByRole('button', { name: 'Test both versions' });
+    expect(testPrompt).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('region', { name: 'Side-by-side results' })).toBeNull();
+  });
+
   it('runs two versions against the same input and shows a field diff', async () => {
     const { container } = await renderMetadataPrompts();
     const compare = screen.getByRole('combobox', { name: 'Compare against' }) as HTMLSelectElement;

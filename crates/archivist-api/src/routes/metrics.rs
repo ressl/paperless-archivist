@@ -63,8 +63,8 @@ pub(crate) async fn metrics(
             "# HELP paperless_archivist_jobs_failed Failed jobs\n",
             "# TYPE paperless_archivist_jobs_failed gauge\n",
             "paperless_archivist_jobs_failed {}\n",
-            "# HELP paperless_archivist_jobs_succeeded Succeeded jobs\n",
-            "# TYPE paperless_archivist_jobs_succeeded counter\n",
+            "# HELP paperless_archivist_jobs_succeeded Retained succeeded jobs\n",
+            "# TYPE paperless_archivist_jobs_succeeded gauge\n",
             "paperless_archivist_jobs_succeeded {}\n",
             "# HELP paperless_archivist_reviews_pending Pending review items\n",
             "# TYPE paperless_archivist_reviews_pending gauge\n",
@@ -102,7 +102,7 @@ pub(crate) async fn metrics(
             "# HELP paperless_archivist_provider_quota_total Provider quota-exhausted events (monotone counter)\n",
             "# TYPE paperless_archivist_provider_quota_total counter\n",
             "paperless_archivist_provider_quota_total {}\n",
-            // model_errors_total is a live COUNT over the (non-prunable) `jobs`
+            // model_errors_total is a live COUNT over the `jobs`
             // table; it can decrease as rows are reprocessed, so it stays a gauge.
             "# HELP paperless_archivist_model_errors_total Jobs with model-stage error messages\n",
             "# TYPE paperless_archivist_model_errors_total gauge\n",
@@ -115,16 +115,16 @@ pub(crate) async fn metrics(
             "# HELP paperless_archivist_apply_failure_total Failed Paperless apply operations (monotone counter)\n",
             "# TYPE paperless_archivist_apply_failure_total counter\n",
             "paperless_archivist_apply_failure_total {}\n",
-            "# HELP paperless_archivist_apply_latency_ms_sum Sum of observed Paperless apply latency in milliseconds (retained in audit log)\n",
+            "# HELP paperless_archivist_apply_latency_ms_sum Sum of observed Paperless apply latency in milliseconds (last 24h)\n",
             "# TYPE paperless_archivist_apply_latency_ms_sum gauge\n",
             "paperless_archivist_apply_latency_ms_sum {}\n",
-            "# HELP paperless_archivist_apply_latency_ms_count Count of observed Paperless apply latency samples (retained in audit log)\n",
+            "# HELP paperless_archivist_apply_latency_ms_count Count of observed Paperless apply latency samples (last 24h)\n",
             "# TYPE paperless_archivist_apply_latency_ms_count gauge\n",
             "paperless_archivist_apply_latency_ms_count {}\n",
-            "# HELP paperless_archivist_apply_latency_ms_p95 Lifetime p95 of observed Paperless apply latency in milliseconds (over retained audit events)\n",
+            "# HELP paperless_archivist_apply_latency_ms_p95 p95 of observed Paperless apply latency in milliseconds (last 24h)\n",
             "# TYPE paperless_archivist_apply_latency_ms_p95 gauge\n",
             "paperless_archivist_apply_latency_ms_p95 {}\n",
-            // Per-stage latency gauges sourced from ai_artifacts.duration_ms over
+            // Per-stage latency gauges sourced from pipeline_ai_usage.duration_ms over
             // a recent 24h window (see metrics_snapshot). They can decrease as the
             // window rolls forward, so they are gauges, not counters.
             "# HELP paperless_archivist_ocr_latency_ms_count Count of OCR-stage latency samples observed in the last 24h\n",
@@ -139,7 +139,7 @@ pub(crate) async fn metrics(
             "# HELP paperless_archivist_metadata_latency_ms_p95 p95 of metadata-stage latency in milliseconds over the last 24h\n",
             "# TYPE paperless_archivist_metadata_latency_ms_p95 gauge\n",
             "paperless_archivist_metadata_latency_ms_p95 {}\n",
-            "# HELP paperless_archivist_oldest_queued_age_seconds Age in seconds of the oldest queued job (now() - min(run_after) over status='queued')\n",
+            "# HELP paperless_archivist_oldest_queued_age_seconds Seconds since the oldest queued job became due (zero if none due)\n",
             "# TYPE paperless_archivist_oldest_queued_age_seconds gauge\n",
             "paperless_archivist_oldest_queued_age_seconds {}\n"
         ),

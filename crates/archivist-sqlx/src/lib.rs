@@ -12,6 +12,7 @@ pub use sqlx_core::executor::Executor;
 pub use sqlx_core::migrate;
 pub use sqlx_core::pool::PoolConnection;
 pub use sqlx_core::query::{query, query_with};
+pub use sqlx_core::query_as::query_as;
 pub use sqlx_core::query_builder::QueryBuilder;
 pub use sqlx_core::query_scalar::{query_scalar, query_scalar_with};
 pub use sqlx_core::raw_sql::{RawSql, raw_sql};

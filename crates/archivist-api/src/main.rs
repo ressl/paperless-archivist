@@ -12,7 +12,8 @@ use archivist_ai::{
     schema_for_metadata,
 };
 use archivist_apply::{
-    ApplyRequest, ReviewApplyConflict, ReviewApplyPrecondition, ReviewTagOperations, apply_document,
+    ApplyRequest, ReviewApplyConflict, ReviewApplyPrecondition, ReviewTagOperations,
+    apply_document_with_objects,
 };
 use archivist_config::AppConfig;
 use archivist_core::{
@@ -30,9 +31,9 @@ use archivist_db::{
     MetadataReviewItem, MetadataRunHeader, NotFoundError, OidcUserInput, ProviderBucketEntry,
     ReviewDecisionError, ReviewItemRecord, UserIdentityConflictError, append_audit,
     apply_security_retention, connect, consume_oidc_login_state, count_reviews,
-    create_document_chat_session, create_oidc_login_state, create_run_with_jobs_with_priority,
-    create_runs_for_documents, create_session, create_user_with_roles, dashboard_bucket_labels,
-    dashboard_range_start, document_chat_session_visible, failed_document_ids, find_api_token,
+    create_document_chat_session, create_oidc_login_state, create_run_with_disposition,
+    create_runs_counted, create_session, create_user_with_roles, dashboard_range_start,
+    document_chat_session_visible, failed_document_ids, find_api_token,
     find_or_create_paperless_bridge_user, find_paperless_bridge_user, find_session,
     find_user_for_login, get_backlog_counts, get_dashboard_live_status, get_dashboard_stats,
     get_runtime_settings, has_any_user, hash_token, insert_document_chat_message,
@@ -47,11 +48,12 @@ use archivist_db::{
     recover_stuck_runs, recovery_candidates, resolve_secret, review_decision,
     revoke_session_by_admin, rotate_api_token, search_document_chat_candidates, set_user_enabled,
     set_user_roles, statistics_throughput_rows, statistics_usage_rows,
-    update_paperless_sync_cursor, update_runtime_settings, update_user_password_hash,
-    upsert_encrypted_secret, upsert_inventory_item, upsert_oidc_user,
-    upsert_paperless_custom_field, upsert_paperless_named_entity, upsert_paperless_tag,
-    verify_audit_integrity, with_audit_request_context,
+    update_paperless_sync_cursor, update_user_password_hash, upsert_inventory_item,
+    upsert_oidc_user, upsert_paperless_custom_field, upsert_paperless_named_entity,
+    upsert_paperless_tag, verify_audit_integrity, with_audit_request_context,
 };
+#[cfg(test)]
+use archivist_db::{update_runtime_settings, upsert_encrypted_secret};
 use archivist_paperless::{PaperlessClient, PaperlessTag};
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};

@@ -40,6 +40,12 @@ describe('reviewEditStateFromPatch', () => {
 });
 
 describe('buildEditedReviewPatch', () => {
+  it('requires a choice before replacing an unresolved proposal', () => {
+    const patch = { document_type: '' };
+    expect(buildEditedReviewPatch(patch, reviewEditStateFromPatch(patch))).toBeNull();
+    expect(buildEditedReviewPatch(patch, { document_type: '12' })).toEqual({ document_type: 12 });
+  });
+
   it('passes through trimmed string edits', () => {
     const patch: ReviewPatchRecord = { title: 'Old' };
     const edit: ReviewEditState = { title: '  New title  ', created: '2026-05-01' };

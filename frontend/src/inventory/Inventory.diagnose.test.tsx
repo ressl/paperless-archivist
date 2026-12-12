@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ApiError, api, type InventoryItem } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
 
@@ -51,6 +51,27 @@ describe('<Inventory> diagnose error handling (#432)', () => {
     await openDiagnose(setError);
     expect(await screen.findByText('No metadata run has executed for this document yet.')).toBeInTheDocument();
     expect(setError).not.toHaveBeenCalledWith(expect.stringContaining('not found'));
+  });
+
+  it('ignores the old 404 after closing and reopening the same document', async () => {
+    let rejectFirst!: (reason: unknown) => void;
+    traceMock.mockReturnValueOnce(new Promise((_, reject) => { rejectFirst = reject; }));
+    traceMock.mockResolvedValueOnce({
+      paperless_document_id: 7,
+      current_state: { title: 'New state', tags: [] },
+      latest_run: {
+        run_id: 'run-7', stage: 'metadata', status: 'succeeded',
+        created_at: '2026-10-01T00:00:00Z', per_field_outcomes: []
+      }
+    });
+    const setError = vi.fn();
+    await openDiagnose(setError);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByTitle('Diagnose metadata'));
+    expect(await screen.findByText('New state')).toBeInTheDocument();
+    await act(async () => rejectFirst(new ApiError('old response', 404)));
+    expect(screen.queryByText('No metadata run has executed for this document yet.')).not.toBeInTheDocument();
+    expect(screen.getByText('New state')).toBeInTheDocument();
   });
 
   it('reports other failures even if the text mentions "no metadata run"', async () => {

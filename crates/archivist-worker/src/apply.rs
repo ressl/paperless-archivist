@@ -3,20 +3,20 @@
 
 use anyhow::Result;
 use archivist_apply::{
-    ApplyExecution, ApplyRequest, apply_document, resume_apply_source,
+    ApplyExecution, ApplyRequest, ReviewApplyPrecondition, apply_document_with_objects,
     review_apply_baseline_for_archive,
 };
 use archivist_core::{AuditEventInput, DocumentPatch, OldTagStrategy, RuntimeSettings, Stage};
 use archivist_db::{
     DbPool, JobRecord, append_audit, complete_job, create_review_item, is_last_active_job,
 };
-use archivist_paperless::{PaperlessClient, PaperlessDocumentDetail};
+use archivist_paperless::{PaperlessClient, PaperlessDocumentDetail, document_date_equals};
 use serde_json::json;
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::drain::ensure_tag_cached;
 use crate::hash_text;
+use archivist_apply::ensure_tag_cached;
 
 /// Tag set a validated suggestion produces under the configured
 /// `old_tag_strategy` (#411). `protected` holds ids that no strategy may
@@ -73,7 +73,7 @@ pub(crate) async fn tags_for_old_tag_strategy(
             .include_tags
             .iter()
             .chain(rules.exclude_tags.iter())
-            .any(|rule| rule.trim().eq_ignore_ascii_case(name.trim()))
+            .any(|rule| archivist_core::catalog_names_equal(rule.trim(), name.trim()))
     };
     let protected: std::collections::HashSet<i32> = document
         .tags
@@ -114,6 +114,7 @@ pub(crate) async fn handle_patch_result(
     paperless: &PaperlessClient,
     settings: &RuntimeSettings,
     job: &JobRecord,
+    document: &PaperlessDocumentDetail,
     patch: DocumentPatch,
     warnings: Vec<String>,
     review_metadata: Option<serde_json::Value>,
@@ -127,8 +128,7 @@ pub(crate) async fn handle_patch_result(
     // recorded for audit/UX context. dry_run always forces review regardless of mode.
     let auto_apply = settings.workflow.mode.auto_apply_validated_suggestions();
     if !auto_apply || settings.workflow.dry_run {
-        let document = paperless.get_document(job.paperless_document_id).await?;
-        let baseline = review_apply_baseline_for_archive(&document, paperless);
+        let baseline = review_apply_baseline_for_archive(document, paperless);
         let mut review_patch = serde_json::to_value(patch)?;
         if let Some(metadata) = review_metadata
             && let Some(object) = review_patch.as_object_mut()
@@ -183,17 +183,19 @@ pub(crate) async fn handle_patch_result(
         return Ok(());
     }
     let final_run_stage = is_last_active_job(pool, job.run_id, job.id).await?;
-    let execution = apply_patch_with_workflow_tags(
+    apply_patch_with_workflow_tags(
         pool,
         paperless,
         settings,
         job,
+        document,
         patch,
+        &archivist_apply::PendingNewObjects::default(),
         final_run_stage,
         lease_owner,
     )
     .await?;
-    if complete_job(
+    if !complete_job(
         pool,
         job,
         lease_owner,
@@ -201,8 +203,6 @@ pub(crate) async fn handle_patch_result(
     )
     .await?
     {
-        archivist_db::finalize_apply_intent(pool, execution.attempt_id()).await?;
-    } else {
         warn!(
             job_id = %job.id,
             document_id = job.paperless_document_id,
@@ -236,133 +236,111 @@ fn terminal_trigger_tag_plan(
     (removals, Vec::new())
 }
 
-/// #400: a job that ends without applying a patch (skip, omission, all fields
-/// invalid, permanent failure) must still retire its trigger tags, otherwise
-/// the trigger poll re-creates a run for the same unchanged document every
-/// minute. Best-effort: errors are logged, and the poller additionally skips
-/// documents whose latest run is terminal and newer than their Paperless
-/// `modified` timestamp. In dry-run nothing is written to Paperless; the
-/// poller guard alone prevents the loop there.
-pub(crate) async fn retire_trigger_tags_after_terminal_outcome(
+/// Deliver only committed transitions. A lost job lease never enqueues a
+/// request. Interrupted deliveries remain eligible for an idempotent retry.
+pub(crate) async fn deliver_workflow_tags(
     pool: &DbPool,
-    paperless: &PaperlessClient,
-    settings: &RuntimeSettings,
-    job: &JobRecord,
-    failed: bool,
-) {
+    config: &archivist_config::AppConfig,
+) -> Result<()> {
+    let settings = archivist_db::get_runtime_settings(pool).await?;
     if settings.workflow.dry_run {
-        info!(
-            document_id = job.paperless_document_id,
-            "dry-run: leaving trigger tags in Paperless after terminal outcome"
-        );
-        return;
+        return Ok(());
     }
-    let result: Result<()> = async {
-        let final_run_stage = failed || is_last_active_job(pool, job.run_id, job.id).await?;
-        let (remove_names, add_names) =
-            terminal_trigger_tag_plan(&settings.workflow.tags, job.stage, final_run_stage, failed);
-        let mut catalog = paperless.list_tags().await?;
-        let removals: Vec<i32> = catalog
-            .iter()
-            .filter(|tag| {
-                remove_names
-                    .iter()
-                    .any(|name| tag.name.eq_ignore_ascii_case(name))
-            })
-            .map(|tag| tag.id)
-            .collect();
-        let mut additions = Vec::new();
-        for name in add_names {
-            additions.push(ensure_tag_cached(paperless, &mut catalog, name).await?.id);
+    let archive =
+        archivist_core::paperless_archive_identity(settings.paperless.active_connection().0)
+            .map_err(anyhow::Error::msg)?;
+    let Some(mut update) = archivist_db::claim_workflow_tag_update(pool, &archive).await? else {
+        return Ok(());
+    };
+    let paperless = crate::paperless::paperless_client(pool, config, &settings).await?;
+    let mut catalog = paperless.list_tags().await?;
+    for index in 0..50 {
+        if index > 0 {
+            let live = archivist_db::get_runtime_settings(pool).await?;
+            if serde_json::to_value(&live)? != serde_json::to_value(&settings)? {
+                break;
+            }
+            let Some(next) = archivist_db::claim_workflow_tag_update(pool, &archive).await? else {
+                break;
+            };
+            update = next;
         }
-        let document = paperless.get_document(job.paperless_document_id).await?;
-        let needs_change = document.tags.iter().any(|id| removals.contains(id))
-            || additions.iter().any(|id| !document.tags.contains(id));
-        if needs_change {
-            paperless
-                .add_and_remove_tags(job.paperless_document_id, &additions, &removals)
-                .await?;
+        let tags = &settings.workflow.tags;
+        let operations = if update.outcome == "completed" {
+            archivist_apply::completion_tag_operations(
+                &paperless,
+                &mut catalog,
+                tags,
+                update.stage,
+                update.final_stage,
+            )
+            .await?
+        } else {
+            let (remove, add) = terminal_trigger_tag_plan(
+                tags,
+                update.stage,
+                update.final_stage,
+                update.outcome == "failed",
+            );
+            let removals = catalog
+                .iter()
+                .filter(|tag| {
+                    remove
+                        .iter()
+                        .any(|name| archivist_core::catalog_names_equal(&tag.name, name))
+                })
+                .map(|tag| tag.id)
+                .collect();
+            let mut additions = Vec::new();
+            for name in add.into_iter().filter(|name| !name.trim().is_empty()) {
+                additions.push(ensure_tag_cached(&paperless, &mut catalog, name).await?.id);
+            }
+            archivist_apply::ReviewTagOperations {
+                additions,
+                removals,
+            }
+        };
+        match archivist_apply::update_document_tags(
+            pool,
+            &paperless,
+            update.document_id,
+            &operations.additions,
+            &operations.removals,
+        )
+        .await
+        {
+            Ok(()) => archivist_db::acknowledge_workflow_tag_update(pool, &update).await?,
+            Err(error) => warn!(job_id = %update.job_id, %error, "workflow tag delivery deferred"),
         }
-        Ok(())
     }
-    .await;
-    if let Err(error) = result {
-        warn!(
-            document_id = job.paperless_document_id,
-            error = %error,
-            failed,
-            "could not retire trigger tags after terminal outcome; poller guard prevents a requeue loop"
-        );
-    }
+    Ok(())
 }
 
-/// Mirror of `fail_job`'s retry decision so the caller knows whether the
-/// failure it just recorded was terminal (#400).
-pub(crate) fn failure_is_terminal(
-    job: &JobRecord,
-    retryable: bool,
-    retry_ceiling: Option<i32>,
-) -> bool {
-    let ceiling = retry_ceiling
-        .map(|ceiling| ceiling.max(job.max_attempts))
-        .unwrap_or(job.max_attempts);
-    !(retryable && job.attempts < ceiling)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply_patch_with_workflow_tags(
     pool: &DbPool,
     paperless: &PaperlessClient,
     settings: &RuntimeSettings,
     job: &JobRecord,
+    document: &PaperlessDocumentDetail,
     mut patch: DocumentPatch,
+    pending: &archivist_apply::PendingNewObjects,
     final_run_stage: bool,
     lease_owner: &str,
 ) -> Result<ApplyExecution> {
     let source_key = format!("job:{}", job.id);
-    if let Some(execution) = resume_apply_source(pool, paperless, &source_key).await? {
-        return Ok(execution);
-    }
-    let document = paperless.get_document(job.paperless_document_id).await?;
-    let tags = paperless.list_tags().await?;
-    let mut tag_ids = patch.tags.clone().unwrap_or_else(|| document.tags.clone());
-
-    if let Some(completion_name) = settings.workflow.tags.completion_tag_for_stage(job.stage) {
-        let completion = paperless.ensure_tag(completion_name).await?;
-        if !tag_ids.contains(&completion.id) {
-            tag_ids.push(completion.id);
-        }
-    }
-    if final_run_stage {
-        let full = paperless
-            .ensure_tag(&settings.workflow.tags.completion_processed)
-            .await?;
-        if !tag_ids.contains(&full.id) {
-            tag_ids.push(full.id);
-        }
-    }
-    // #400: retire every trigger that requested this stage (incl. the legacy
-    // per-field metadata triggers), not just the stage's primary trigger.
-    for trigger_name in settings
-        .workflow
-        .tags
-        .trigger_tags_requesting_stage(job.stage)
-        .into_iter()
-        .chain(final_run_stage.then_some(settings.workflow.tags.trigger_process.as_str()))
-    {
-        if let Some(trigger) = tags
-            .iter()
-            .find(|tag| tag.name.eq_ignore_ascii_case(trigger_name))
-        {
-            tag_ids.retain(|id| *id != trigger.id);
-        }
-    }
-
-    tag_ids.sort_unstable();
-    tag_ids.dedup();
-    patch.tags = Some(tag_ids);
-    prune_unchanged_patch_fields(&mut patch, &document);
-    let before_value = audit_before_for_patch(&document, &patch);
-    let execution = apply_document(
+    let mut catalog = paperless.list_tags().await?;
+    let tag_operations = archivist_apply::completion_tag_operations(
+        paperless,
+        &mut catalog,
+        &settings.workflow.tags,
+        job.stage,
+        final_run_stage,
+    )
+    .await?;
+    prune_unchanged_patch_fields(&mut patch, document);
+    let before_value = audit_before_for_patch(document, &patch);
+    let execution = apply_document_with_objects(
         pool,
         paperless,
         ApplyRequest {
@@ -378,9 +356,16 @@ pub(crate) async fn apply_patch_with_workflow_tags(
             before: Some(before_value),
             metadata: json!({ "stage": job.stage }),
             review_revert_status: None,
-            review_precondition: None,
+            review_precondition: Some(ReviewApplyPrecondition {
+                baseline: review_apply_baseline_for_archive(document, paperless),
+                tag_operations,
+            }),
             allow_custom_fields_fallback: true,
         },
+        Some((
+            pending,
+            archivist_apply::NewObjectPolicy::from_settings(settings),
+        )),
     )
     .await?;
     if execution.custom_fields_dropped() {
@@ -490,12 +475,6 @@ fn same_i32_set(left: &[i32], right: &[i32]) -> bool {
     left == right
 }
 
-fn document_date_equals(current: Option<&str>, requested: &str) -> bool {
-    current
-        .map(|value| value.get(..10).unwrap_or(value) == requested)
-        .unwrap_or(false)
-}
-
 fn audit_before_for_patch(
     document: &PaperlessDocumentDetail,
     patch: &DocumentPatch,
@@ -575,6 +554,7 @@ mod tests {
     use serde_json::Value;
 
     use crate::test_support::vision_test_job;
+    use archivist_db::failure_is_terminal;
 
     fn document_detail() -> PaperlessDocumentDetail {
         PaperlessDocumentDetail {

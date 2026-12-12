@@ -503,21 +503,20 @@ pub(crate) async fn apply_retry_prompt(
 /// v1.6.0).
 ///
 /// Reuses the metadata stage's provider+model so operators don't have to
-/// configure a separate classifier endpoint. Returns
-/// `DocTypeCategory::Other` on empty content or any classifier error so
-/// the main pipeline keeps draining; the caller logs the error.
+/// configure a separate classifier endpoint. The caller meters a returned
+/// response separately from the main prompt before using the hint.
 pub(crate) async fn classify_document_type(
     pool: &DbPool,
     config: &AppConfig,
     settings: &RuntimeSettings,
     content: &str,
-) -> Result<archivist_ai::DocTypeCategory> {
+) -> Result<Option<AiResponse>> {
     if content.trim().is_empty() {
-        return Ok(archivist_ai::DocTypeCategory::Other);
+        return Ok(None);
     }
     let request = archivist_ai::prompt_for_doc_type_classify(content);
     let response = chat_for_stage(pool, config, settings, Stage::Metadata, request).await?;
-    Ok(archivist_ai::DocTypeCategory::parse(&response.text))
+    Ok(Some(response))
 }
 
 pub(crate) async fn chat_for_stage(

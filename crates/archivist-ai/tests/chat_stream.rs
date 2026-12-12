@@ -189,6 +189,33 @@ async fn openai_compatible_stream_forwards_deltas_and_sets_stream_flag() {
 }
 
 #[tokio::test]
+async fn ollama_stream_rejects_eof_without_done() {
+    let addr = spawn(Router::new().route(
+        "/api/chat",
+        post(|| async {
+            chunked(
+                "{\"message\":{\"content\":\"partial\"},\"done\":false}\n",
+                "application/x-ndjson",
+            )
+        }),
+    ))
+    .await;
+    let client = OllamaClient::new("ollama-local", &format!("http://{addr}"), None).unwrap();
+    let result = client.chat_stream(chat_request(), &mut |_| {}).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("completion marker")
+    );
+    assert!(
+        parse_chat_stream_line(ChatStreamFormat::OpenAiSse, "data: {")
+            .error
+            .is_some()
+    );
+}
+
+#[tokio::test]
 async fn ollama_stream_reads_ndjson_until_done() {
     async fn handler(State(bodies): State<Captured>, Json(body): Json<Value>) -> Response {
         capture(&bodies, body).await;

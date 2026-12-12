@@ -105,6 +105,8 @@ fn claim_jobs_pass_sql(pass: ClaimPass) -> String {
           update jobs j
              set status = 'running',
                  lease_owner = $2,
+                 tag_archive_identity = $4,
+                 tag_writes_allowed = $5,
                  lease_until = now() + make_interval(secs => $3),
                  attempts = attempts + 1,
                  updated_at = now()
@@ -123,6 +125,63 @@ fn claim_jobs_pass_sql(pass: ClaimPass) -> String {
     )
 }
 
+/// A confirmed write survives a worker crash even on the last attempt. Settle
+/// the local job before the stale-lease and retry passes can run inference again.
+async fn settle_confirmed_jobs_tx(tx: &mut Transaction<'_, Postgres>, limit: i64) -> Result<()> {
+    let rows = sqlx::query(
+        r#"
+        select j.*, r.mode, i.attempt_id
+          from paperless_apply_intents i
+          join jobs j on j.id = i.job_id
+          join pipeline_runs r on r.id = j.run_id
+         where i.review_id is null and i.finalized_at is null
+           and i.state in ('confirmed','reconciled')
+           and (j.status = 'queued' or (j.status = 'running' and j.lease_until < now()))
+         order by j.id for update of j skip locked limit $1
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        let job = JobRecord {
+            id: row.try_get("id")?,
+            run_id: row.try_get("run_id")?,
+            paperless_document_id: row.try_get("paperless_document_id")?,
+            stage: row.try_get::<String, _>("stage")?.parse()?,
+            mode: row.try_get::<String, _>("mode")?.parse()?,
+            status: row.try_get("status")?,
+            attempts: row.try_get("attempts")?,
+            max_attempts: row.try_get("max_attempts")?,
+            payload: row.try_get("payload")?,
+        };
+        let owner: Option<String> = row.try_get("lease_owner")?;
+        let attempt: Uuid = row.try_get("attempt_id")?;
+        complete_job_tx(
+            tx,
+            &job,
+            owner.as_deref(),
+            json!({"recovered_attempt_id": attempt}),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The last lease can also expire after dispatch but before confirmation.
+/// A read-only reconciliation decides whether to settle or fail that job.
+pub async fn exhausted_apply_sources(pool: &DbPool, archive: &str) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "select i.source_key from paperless_apply_intents i join jobs j on j.id = i.job_id
+          where j.status = 'running' and j.lease_until < now() and j.attempts >= j.max_attempts
+            and i.review_id is null and i.state = 'in_flight' and i.finalized_at is null
+            and i.metadata->>'archive_identity' = $1 order by i.updated_at limit 100",
+    )
+    .bind(archive)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// #402: fail `running` jobs whose lease expired after they had already used
 /// their last attempt. Such a job took the worker down (OOM kill, abort) before
 /// `fail_job` could enforce the retry budget; reclaiming it again would just
@@ -139,6 +198,11 @@ async fn fail_exhausted_stale_jobs_tx(
            where status = 'running'
              and lease_until < now()
              and attempts >= max_attempts
+             and not exists (
+               select 1 from paperless_apply_intents i where i.job_id = jobs.id
+                 and i.review_id is null and i.finalized_at is null
+                 and i.state in ('confirmed','reconciled','in_flight')
+             )
            order by lease_until
            for update skip locked
            limit $1
@@ -215,16 +279,20 @@ async fn apply_permanent_job_failure_tx(
     stage: Stage,
     error: &str,
 ) -> Result<()> {
-    set_inventory_stage_status_tx(
-        tx,
-        paperless_document_id,
-        stage,
-        "failed",
-        Some(error),
-        false,
-        Some(run_id),
-    )
-    .await?;
+    // Legacy queues can contain the non-executable orchestration stage.
+    if stage.inventory_status_column().is_some() {
+        set_inventory_stage_status_tx(
+            tx,
+            paperless_document_id,
+            stage,
+            "failed",
+            Some(error),
+            false,
+            Some(run_id),
+        )
+        .await?;
+        enqueue_terminal_tags_tx(tx, job_id, "failed").await?;
+    }
     transition_run_tx(tx, run_id, RunTransition::Failed, Some(error)).await?;
     // `set_inventory_stage_status_tx` already flipped the badge to `failed`;
     // the mirror keeps it equal to the run should the run not have been
@@ -290,6 +358,18 @@ pub async fn claim_jobs(
     lease_owner: &str,
     lease_seconds: i64,
 ) -> Result<Vec<JobRecord>> {
+    claim_jobs_for_archive(pool, limit, lease_owner, lease_seconds, None, false).await
+}
+
+/// Bind deferred Paperless writes to the archive and dry-run policy used at claim.
+pub async fn claim_jobs_for_archive(
+    pool: &DbPool,
+    limit: i64,
+    lease_owner: &str,
+    lease_seconds: i64,
+    archive: Option<&str>,
+    allow_tag_writes: bool,
+) -> Result<Vec<JobRecord>> {
     // v1.4.0: `priority` now carries the cross-run (age-derived) value while `stage_priority`
     // enforces within-run stage ordering. The inner subquery uses stage_priority so all jobs
     // of one run share the same `priority` value without losing OCR -> Metadata ordering. The
@@ -309,6 +389,7 @@ pub async fn claim_jobs(
     let mut tx = pool.begin().await?;
     // #402: a job whose lease expired after it already consumed its last attempt (worker
     // OOM-killed or crashed mid-job) is failed here instead of being reclaimed forever.
+    settle_confirmed_jobs_tx(&mut tx, limit.max(1)).await?;
     fail_exhausted_stale_jobs_tx(&mut tx, limit.max(1)).await?;
     let mut rows = Vec::new();
     for pass in [ClaimPass::StaleLease, ClaimPass::Retry, ClaimPass::Queued] {
@@ -323,6 +404,8 @@ pub async fn claim_jobs(
             .bind(remaining)
             .bind(lease_owner)
             .bind(lease_seconds as f64)
+            .bind(archive)
+            .bind(allow_tag_writes)
             .fetch_all(&mut *tx)
             .await?;
         rows.extend(pass_rows);
@@ -487,6 +570,45 @@ pub async fn complete_job(
     result: Value,
 ) -> Result<bool> {
     let mut tx = pool.begin().await?;
+    let completed = complete_job_tx(&mut tx, job, Some(lease_owner), result).await?;
+    tx.commit().await?;
+    Ok(completed)
+}
+
+/// Report what Paperless actually accepted, including when the original
+/// worker died before it could hand off its result.
+fn confirmed_job_result(stage: Stage, keys: &[String], mut result: Value) -> Value {
+    if !result.is_object() {
+        return result;
+    }
+    match stage {
+        Stage::Ocr => result["applied"] = json!(keys.iter().any(|key| key == "content")),
+        Stage::Metadata => {
+            let fields: Vec<_> = [
+                ("title", "title"),
+                ("document_type", "document_type"),
+                ("correspondent", "correspondent"),
+                ("created", "document_date"),
+                ("tags", "tags"),
+                ("custom_fields", "fields"),
+            ]
+            .into_iter()
+            .filter_map(|(key, label)| keys.iter().any(|k| k == key).then_some(label))
+            .collect();
+            result["applied"] = json!(!fields.is_empty());
+            result["fields"] = json!(fields);
+        }
+        Stage::Apply => {}
+    }
+    result
+}
+
+async fn complete_job_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &JobRecord,
+    lease_owner: Option<&str>,
+    result: Value,
+) -> Result<bool> {
     let updated = sqlx::query(
         r#"
         update jobs
@@ -497,25 +619,25 @@ pub async fn complete_job(
                error_message = null,
                updated_at = now()
          where id = $1
-           and lease_owner = $3
+           and ((status = 'running' and lease_owner = $3)
+                or (status = 'queued' and $3 is null and lease_owner is null))
         "#,
     )
     .bind(job.id)
     .bind(&result)
     .bind(lease_owner)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
     // Lease lost: another replica reclaimed the stale lease and owns this job
     // now. Roll back without touching inventory/run state so we don't fight the
     // worker that took over.
     if updated.rows_affected() == 0 {
-        tx.rollback().await?;
         return Ok(false);
     }
 
     set_inventory_stage_status_tx(
-        &mut tx,
+        tx,
         job.paperless_document_id,
         job.stage,
         "succeeded",
@@ -530,10 +652,39 @@ pub async fn complete_job(
     // stage via the direct (non-review) full_auto path stayed stuck on
     // 'running' forever ("N stuck run(s)" on the dashboard) although the
     // next-stage jobs were waiting in the queue. #410/#414 via the mirror.
-    settle_run_after_stage_tx(&mut tx, job.run_id).await?;
+    settle_run_after_stage_tx(tx, job.run_id).await?;
+
+    if result.get("skipped").is_some() {
+        enqueue_terminal_tags_tx(tx, job.id, "skipped").await?;
+    }
+    // Job and intent settle atomically, including after a lost worker lease.
+    let confirmed: Option<Vec<String>> = sqlx::query_scalar(
+        "update paperless_apply_intents
+            set state = 'finalized', finalized_at = now(), updated_at = now()
+          where job_id = $1 and review_id is null and finalized_at is null
+            and state in ('confirmed','reconciled')
+          returning array(select jsonb_object_keys(
+            case when metadata->>'business_tags' = 'false' then patch - 'tags' else patch end))",
+    )
+    .bind(job.id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let result = if let Some(keys) = confirmed {
+        let actual = confirmed_job_result(job.stage, &keys, result.clone());
+        if actual != result {
+            sqlx::query("update jobs set result = $2 where id = $1")
+                .bind(job.id)
+                .bind(&actual)
+                .execute(&mut **tx)
+                .await?;
+        }
+        actual
+    } else {
+        result
+    };
 
     append_audit_tx(
-        &mut tx,
+        tx,
         AuditEventInput {
             event_type: "job.succeeded".to_owned(),
             actor_type: "worker".to_owned(),
@@ -551,7 +702,6 @@ pub async fn complete_job(
         },
     )
     .await?;
-    tx.commit().await?;
     Ok(true)
 }
 
@@ -575,6 +725,14 @@ pub async fn is_last_active_job(pool: &DbPool, run_id: Uuid, current_job_id: Uui
     row.try_get("is_last").context("read last active job state")
 }
 
+/// Whether a processing error exhausts the document or infrastructure budget.
+pub fn failure_is_terminal(job: &JobRecord, retryable: bool, retry_ceiling: Option<i32>) -> bool {
+    let ceiling = retry_ceiling
+        .unwrap_or(job.max_attempts)
+        .max(job.max_attempts);
+    !retryable || job.attempts >= ceiling
+}
+
 /// Mark a job failed (or schedule a retry), but only if `lease_owner` still owns
 /// the lease. Returns `true` when our row matched and `false` when the lease was
 /// lost to a replica that reclaimed it. As with `complete_job`, callers must
@@ -595,10 +753,7 @@ pub async fn fail_job(
     // failing permanently. `None` keeps the normal budget; the ceiling never
     // *lowers* it. Bounded (not unbounded like the cooldown release) so a
     // permanently-broken gateway still fails eventually. #305.
-    let ceiling = retry_ceiling
-        .map(|c| c.max(job.max_attempts))
-        .unwrap_or(job.max_attempts);
-    let retry = retryable && job.attempts < ceiling;
+    let retry = !failure_is_terminal(job, retryable, retry_ceiling);
     let status = if retry { "queued" } else { "failed" };
     let base_delay = (2_i64.pow(job.attempts.clamp(0, 6) as u32)) * 30;
     // +/-25% uniform jitter avoids thundering-herd retries when many workers
@@ -617,6 +772,11 @@ pub async fn fail_job(
                updated_at = now()
          where id = $1
            and lease_owner = $5
+           and not exists (
+             select 1 from paperless_apply_intents i where i.job_id = jobs.id
+               and i.review_id is null and i.finalized_at is null
+               and (i.state in ('confirmed','reconciled') or ($2 = 'failed' and i.state = 'in_flight'))
+           )
         "#,
     )
     .bind(job.id)
@@ -635,7 +795,10 @@ pub async fn fail_job(
         return Ok(false);
     }
 
-    if !retry {
+    if retry {
+        transition_run_tx(&mut tx, job.run_id, RunTransition::LeaseReleased, None).await?;
+        mirror_run_status_tx(&mut tx, &[job.run_id], None).await?;
+    } else {
         apply_permanent_job_failure_tx(
             &mut tx,
             job.id,
@@ -767,6 +930,7 @@ pub async fn recovery_candidates(
                'stale_lease' as reason
           from jobs j
          where j.status = 'running'
+           and j.attempts < j.max_attempts
            and j.lease_until < now() - make_interval(secs => $1)
         union all
         select r.id as run_id,
@@ -827,6 +991,7 @@ pub async fn recover_stale_leases(
           select id, run_id, paperless_document_id
             from jobs
            where status = 'running'
+             and attempts < max_attempts
              and lease_until < now() - make_interval(secs => $1)
            for update
         )

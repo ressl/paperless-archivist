@@ -78,6 +78,107 @@ async fn job_status(pool: &DbPool, job_id: Uuid) -> (String, Option<String>) {
     (row.get("status"), row.get("error_message"))
 }
 
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn confirmed_last_attempt_resumes_only_the_next_stage() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    let run_id = seed_run(&pool, 11).await;
+    let job_id = crash_ocr_job(&pool, run_id, 3).await;
+    sqlx::query(
+        r#"insert into paperless_apply_intents
+          (source, source_key, owner_type, owner_id, paperless_document_id, run_id, job_id, patch_hash, patch, state)
+          values ('worker_auto', $1, 'worker', 'dead-worker', 11, $2, $3, 'hash', '{"content":"done"}', 'confirmed')"#,
+    )
+    .bind(format!("job:{job_id}")).bind(run_id).bind(job_id)
+    .execute(&pool).await.unwrap();
+    let jobs = claim_jobs(&pool, 1, "new-worker", 300).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].stage, Stage::Metadata);
+    assert_eq!(
+        job_status(&pool, job_id).await,
+        ("succeeded".to_owned(), None)
+    );
+    let intent: String =
+        sqlx::query_scalar("select state from paperless_apply_intents where job_id = $1")
+            .bind(job_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(intent, "finalized");
+    let recovered: serde_json::Value = sqlx::query_scalar("select result from jobs where id = $1")
+        .bind(job_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(recovered["applied"], true);
+
+    // The next stage's only write is its completion marker. It survives a
+    // crash as a completed job with no changed metadata fields.
+    let metadata_id = jobs[0].id;
+    sqlx::query("update jobs set lease_until = now() - interval '1 minute' where id = $1")
+        .bind(metadata_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"insert into paperless_apply_intents
+          (source, source_key, owner_type, owner_id, paperless_document_id, run_id, job_id, patch_hash, patch, metadata, state)
+          values ('worker_auto', $1, 'worker', 'new-worker', 11, $2, $3, 'tags', '{"tags":[100]}', '{"business_tags":false}', 'reconciled')"#,
+    )
+    .bind(format!("job:{metadata_id}")).bind(run_id).bind(metadata_id)
+    .execute(&pool).await.unwrap();
+    assert!(claim_jobs(&pool, 1, "next", 300).await.unwrap().is_empty());
+    let result: serde_json::Value =
+        sqlx::query_scalar("select result from jobs where id = $1 and status = 'succeeded'")
+            .bind(metadata_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(result["applied"], false);
+    assert_eq!(result["fields"], serde_json::json!([]));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn manual_recovery_does_not_grant_an_extra_attempt_and_failure_tags_are_durable() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    let run_id = seed_run(&pool, 12).await;
+    let job_id = crash_ocr_job(&pool, run_id, 3).await;
+    sqlx::query(
+        "update jobs set tag_writes_allowed=true, tag_archive_identity='test-archive' where id=$1",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let recovery = archivist_db::recover_stale_leases(&pool, 1, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert_eq!(recovery.stale_leases_requeued, 0);
+    assert!(
+        claim_jobs(&pool, 1, "new-worker", 300)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let update = archivist_db::claim_workflow_tag_update(&pool, "test-archive")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.job_id, job_id);
+    assert_eq!(update.outcome, "failed");
+    assert!(
+        archivist_db::claim_workflow_tag_update(&pool, "test-archive")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// #402: a job whose lease expired after its final attempt is failed (with
 /// run/inventory/siblings following) instead of being reclaimed again, while a
 /// crashed job with budget left is still reclaimed.

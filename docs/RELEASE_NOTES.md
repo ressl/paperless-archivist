@@ -10,6 +10,36 @@
 
 _No changes yet._
 
+## v1.20.0 — Reliable document processing and review recovery
+
+- Review retries now preserve manual edits and distinguish separate attempts
+  to apply the same change. Workers reconcile confirmed writes after a restart
+  and retry completion tags separately. Retention preserves the references
+  used to verify the audit history.
+- Bulk review cleanup now requires the `preview_token` from
+  `POST /api/reviews/auto-fix-preview`. A missing or outdated preview returns
+  HTTP 409. Clients should fetch a new preview and confirm the selection.
+- The worker tracks its Paperless scan separately from manual inventory sync.
+  Requests that need additional stages wait for the active run to finish.
+  Batch responses distinguish new runs from reused runs.
+- OCR checks that every required page was processed. Metadata prompts can
+  propose new tags and correspondents when enabled. Activation selects one
+  prompt per stage and experiment group. Custom prompt text is preserved.
+- Settings support revision checks and editing the active archive connection.
+  Chat records a complete question and answer together. Usage reports count
+  individual provider calls and retain historical artifact totals.
+- Updated the API client, translations and regression coverage for the
+  review, inventory, audit, settings and prompt workflows.
+
+Back up PostgreSQL before upgrading. Deploy the API and worker together.
+The API applies migrations `0058` through `0062` on startup when upgrading
+from `v1.19.1`. The first worker poll scans the full inventory. Custom
+runtime images need `pdfinfo` for PDF page counts.
+
+To roll back, stop both services, preserve any changes since the backup,
+restore the pre-upgrade database and restart both services at `v1.19.1`.
+Reconcile any Paperless writes made after the backup before resuming work.
+
 ## v1.19.1 — Review apply recovery and edited metadata
 
 - Review apply recovery now shares a PostgreSQL execution lock with active

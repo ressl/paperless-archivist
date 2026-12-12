@@ -8,9 +8,10 @@
 
 use archivist_core::{ProcessingMode, Stage};
 use archivist_db::{
-    DbPool, ai_managed_tag_ids_for_document, claim_jobs, connect, create_review_item,
-    create_run_with_jobs_with_priority, latest_terminal_run_finished_at,
-    list_pending_review_items_for_autopilot_drain, migrate, tag_catalog_entries_for_ids,
+    DbPool, PaperlessTrigger, ai_managed_tag_ids_for_document, claim_jobs, connect,
+    create_review_item, create_run_with_jobs_with_priority, latest_terminal_run_finished_at,
+    list_pending_review_items_for_autopilot_drain, migrate, publish_trigger_scan,
+    schedule_pending_triggers, tag_catalog_entries_for_ids, trigger_cursor,
 };
 use serde_json::json;
 use sqlx::Executor;
@@ -93,6 +94,124 @@ async fn autopilot_drain_skips_review_items_with_validation_errors() {
         .collect();
     names.sort();
     assert_eq!(names, vec!["clean".to_owned(), "soft".to_owned()]);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn a_removed_trigger_cancels_a_deferred_request() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let archive = uuid::Uuid::now_v7().to_string();
+    let settings = archivist_db::get_runtime_settings(&pool).await.unwrap();
+    let start = chrono::Utc::now();
+    pool.execute("insert into document_inventory (paperless_document_id, current_tags) values (12, '{ai-ocr}')").await.unwrap();
+    publish_trigger_scan(
+        &pool,
+        &archive,
+        start,
+        &[PaperlessTrigger {
+            document_id: 12,
+            modified_at: Some(start),
+            stages: vec![Stage::Ocr],
+            trigger_tag: "paperless-trigger".to_owned(),
+        }],
+    )
+    .await
+    .unwrap();
+    pool.execute(
+        "update document_inventory set current_tags = '{}' where paperless_document_id = 12",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        schedule_pending_triggers(&pool, &archive, &settings)
+            .await
+            .unwrap(),
+        0
+    );
+    let left: i64 = sqlx::query_scalar(
+        "select count(*) from paperless_pending_triggers where archive_identity = $1",
+    )
+    .bind(&archive)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let archive = uuid::Uuid::now_v7().to_string();
+    let settings = archivist_db::get_runtime_settings(&pool).await.unwrap();
+    let mode = settings.workflow.mode;
+    let start = chrono::Utc::now();
+    pool.execute("insert into document_inventory (paperless_document_id, current_tags) values (12, '{ai-ocr}')").await.unwrap();
+    let active = create_run_with_jobs_with_priority(
+        &pool,
+        12,
+        &[Stage::Metadata],
+        mode,
+        "manual",
+        "test",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(trigger_cursor(&pool, &archive).await.unwrap().is_none());
+    let requests = [PaperlessTrigger {
+        document_id: 12,
+        modified_at: Some(start - chrono::Duration::minutes(10)),
+        stages: vec![Stage::Ocr],
+        trigger_tag: "paperless-trigger".to_owned(),
+    }];
+    publish_trigger_scan(&pool, &archive, start, &requests)
+        .await
+        .unwrap();
+    assert_eq!(
+        schedule_pending_triggers(&pool, &archive, &settings)
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("update jobs set status = 'succeeded' where run_id = $1")
+        .bind(active)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update pipeline_runs set status = 'succeeded', finished_at = now() where id = $1")
+        .bind(active)
+        .execute(&pool)
+        .await
+        .unwrap();
+    publish_trigger_scan(&pool, &archive, start + chrono::Duration::minutes(1), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        schedule_pending_triggers(&pool, &archive, &settings)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        schedule_pending_triggers(&pool, &archive, &settings)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from jobs where stage = 'ocr' and paperless_document_id = 12"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
 }
 
 #[tokio::test]

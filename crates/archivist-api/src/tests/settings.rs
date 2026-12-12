@@ -52,6 +52,7 @@ fn settings_update_preflight_rejects_before_secret_mapping_changes() {
         .collect::<Vec<_>>();
     let submitted_secrets = HashMap::from([("ollama".to_owned(), "new-secret".to_owned())]);
     let mut request = UpdateSettingsRequest {
+        paperless_token_for_active_archive: false,
         settings,
         paperless_token: Some("paperless-secret".to_owned()),
         notification_webhook_url: Some("https://hooks.example.test".to_owned()),
@@ -94,6 +95,7 @@ fn settings_update_preflight_validates_defaults_added_by_normalization() {
     settings.ai.default_provider = "custom".to_owned();
     settings.ai.ollama_base_url = "   ".to_owned();
     let mut request = UpdateSettingsRequest {
+        paperless_token_for_active_archive: false,
         settings,
         paperless_token: None,
         notification_webhook_url: None,

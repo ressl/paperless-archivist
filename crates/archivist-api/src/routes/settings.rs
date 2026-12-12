@@ -13,6 +13,8 @@ pub(crate) async fn settings(
 pub(crate) struct UpdateSettingsRequest {
     pub(crate) settings: RuntimeSettings,
     pub(crate) paperless_token: Option<String>,
+    #[serde(default)]
+    pub(crate) paperless_token_for_active_archive: bool,
     pub(crate) notification_webhook_url: Option<String>,
     pub(crate) provider_secrets: Option<HashMap<String, String>>,
 }
@@ -45,6 +47,14 @@ pub(crate) fn canonicalize_provider_secrets(
 }
 
 pub(crate) fn prepare_settings_update(request: &mut UpdateSettingsRequest) -> ApiResult<()> {
+    if request
+        .settings
+        .workflow
+        .enabled_stages
+        .contains(&Stage::Apply)
+    {
+        return Err(ApiError::bad_request("apply is not an executable stage"));
+    }
     // Runtime normalization can append provider presets, so it must happen
     // before provider validation and the enabled-URL preflight. Performing it
     // again after those checks could create unchecked persisted providers.
@@ -80,6 +90,31 @@ pub(crate) async fn update_settings(
     // runtime settings and all encrypted-secret mappings untouched.
     prepare_settings_update(&mut request)?;
     let current_settings = get_runtime_settings(&state.pool).await?;
+    request
+        .settings
+        .paperless
+        .sync_legacy_profile(&current_settings.paperless);
+    let supplying_token = request
+        .paperless_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let paperless = &mut request.settings.paperless;
+    let profile_target = if supplying_token
+        && request.paperless_token_for_active_archive
+        && !paperless.mirrors_global_connection()
+    {
+        paperless
+            .archive_profiles
+            .iter()
+            .position(|p| p.enabled && p.name.eq_ignore_ascii_case(&paperless.active_archive))
+    } else {
+        None
+    };
+    if let Some(index) = profile_target {
+        // A fresh profile-specific token will replace this reference in the
+        // transaction below. Other profiles and the global token stay intact.
+        paperless.archive_profiles[index].token_secret_id = None;
+    }
     let new_provider_secrets: HashSet<String> = request
         .provider_secrets
         .iter()
@@ -91,10 +126,7 @@ pub(crate) async fn update_settings(
         &current_settings,
         &request.settings,
         &new_provider_secrets,
-        request
-            .paperless_token
-            .as_deref()
-            .is_some_and(|token| !token.trim().is_empty()),
+        supplying_token && profile_target.is_none(),
         request
             .notification_webhook_url
             .as_deref()
@@ -178,27 +210,53 @@ pub(crate) async fn update_settings(
         }
     }
 
+    // Validate the version again under the same lock as partial updates.
+    // Never persist secrets from an obsolete settings form.
+    let mut tx = state.pool.begin().await?;
+    let locked = archivist_db::lock_runtime_settings_tx(&mut tx).await?;
+    if locked.revision != current_settings.revision
+        || (request.settings.revision.is_some() && request.settings.revision != locked.revision)
+    {
+        return Err(ApiError::conflict(
+            "Settings changed. Reload the current settings before saving.",
+        ));
+    }
     if let Some(token) = request
         .paperless_token
         .filter(|token| !token.trim().is_empty())
     {
-        let secret_id = upsert_encrypted_secret(
-            &state.pool,
+        let key = profile_target.map(|index| {
+            let profile = &request.settings.paperless.archive_profiles[index];
+            format!(
+                "paperless-archive-{}",
+                hash_token(&profile.name.to_ascii_lowercase())
+            )
+        });
+        let secret_id = archivist_db::upsert_encrypted_secret_tx(
+            &mut tx,
             &state.config.secret_key,
-            "paperless-api-token",
+            key.as_deref().unwrap_or("paperless-api-token"),
             &SecretString::from(token),
             actor_id,
         )
         .await?;
-        request.settings.paperless.token_secret_id = Some(secret_id);
+        let paperless = &mut request.settings.paperless;
+        if let Some(index) = profile_target {
+            paperless.archive_profiles[index].token_secret_id = Some(secret_id);
+        } else {
+            if paperless.mirrors_global_connection() {
+                paperless.archive_profiles[0].token_secret_id = None;
+            }
+            paperless.token_secret_id = Some(secret_id);
+        }
     }
     if let Some(provider_secrets) = request.provider_secrets.take() {
         for (provider_name, secret) in provider_secrets {
             if secret.trim().is_empty() {
                 continue;
             }
-            let secret_id = upsert_encrypted_secret(
-                &state.pool,
+            let secret_id = archivist_db::upsert_encrypted_secret_tx(
+                &mut tx,
                 &state.config.secret_key,
                 &format!("ai-provider-{provider_name}-api-key"),
                 &SecretString::from(secret),
@@ -221,8 +279,8 @@ pub(crate) async fn update_settings(
         .take()
         .filter(|value| !value.trim().is_empty())
     {
-        let secret_id = upsert_encrypted_secret(
-            &state.pool,
+        let secret_id = archivist_db::upsert_encrypted_secret_tx(
+            &mut tx,
             &state.config.secret_key,
             "notification-webhook-url",
             &SecretString::from(webhook_url),
@@ -231,23 +289,9 @@ pub(crate) async fn update_settings(
         .await?;
         request.settings.notifications.webhook_url_secret_id = Some(secret_id);
     }
-    // Capture the AI model identity before the save so we can detect a switch
-    // and react to it below. A failed read just disables the optimization.
-    let previous_models = get_runtime_settings(&state.pool)
-        .await
-        .ok()
-        .map(|settings| {
-            (
-                settings.ai.default_provider,
-                settings.ai.default_text_model,
-                settings.ai.default_vision_model,
-            )
-        });
-
-    // The preflight normalized the final provider inventory before any URL or
-    // secret checks. Persist — and below, return — that same normalized object
-    // so the PUT response, audit payload and next GET agree (#313).
-    update_runtime_settings(&state.pool, &request.settings, actor_id).await?;
+    archivist_db::update_runtime_settings_tx(&mut tx, &locked, &mut request.settings, actor_id)
+        .await?;
+    tx.commit().await?;
     info!(%actor_id, "runtime settings updated");
 
     // When the operator switches the AI model/provider, a backlog that an old
@@ -259,13 +303,9 @@ pub(crate) async fn update_settings(
     // retry-backoff horizon) so a model switch does not also collapse the
     // backoff+jitter spacing of unrelated transient retries (#313).
     let new_ai = &request.settings.ai;
-    let model_changed = previous_models
-        .as_ref()
-        .is_some_and(|(provider, text, vision)| {
-            provider != &new_ai.default_provider
-                || text != &new_ai.default_text_model
-                || vision != &new_ai.default_vision_model
-        });
+    let model_changed = locked.ai.default_provider != new_ai.default_provider
+        || locked.ai.default_text_model != new_ai.default_text_model
+        || locked.ai.default_vision_model != new_ai.default_vision_model;
     if model_changed {
         let cleared = archivist_db::clear_all_provider_cooldowns(&state.pool)
             .await

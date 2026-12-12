@@ -73,14 +73,16 @@ export function formatCost(value?: number | null) {
 
 export function formatMttc(value?: number | null) {
   if (value == null || !Number.isFinite(value) || value <= 0) return '-';
-  if (value < 60) return `${Math.round(value)}s`;
-  if (value < 3600) {
-    const minutes = Math.floor(value / 60);
-    const seconds = Math.round(value % 60);
+  const roundedSeconds = Math.round(value);
+  if (roundedSeconds < 60) return `${roundedSeconds}s`;
+  if (roundedSeconds < 3600) {
+    const minutes = Math.floor(roundedSeconds / 60);
+    const seconds = roundedSeconds % 60;
     return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
   }
-  const hours = Math.floor(value / 3600);
-  const minutes = Math.round((value % 3600) / 60);
+  const roundedMinutes = Math.round(value / 60);
+  const hours = Math.floor(roundedMinutes / 60);
+  const minutes = roundedMinutes % 60;
   return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
 }
 

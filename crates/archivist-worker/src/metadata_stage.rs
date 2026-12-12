@@ -16,7 +16,7 @@ use archivist_core::{
 };
 use archivist_db::{
     AiArtifactInput, DbPool, JobRecord, append_audit, complete_job, create_review_item,
-    custom_field_ids_for_names, insert_ai_artifact, is_last_active_job,
+    custom_field_ids_for_names, insert_metered_ai_artifact, is_last_active_job,
     list_allowed_named_entities, list_allowed_tag_names, list_custom_fields,
     named_entity_id_for_name, record_document_language, tag_id_pairs_for_names, tag_ids_for_names,
 };
@@ -25,10 +25,7 @@ use serde_json::json;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::apply::{
-    apply_patch_with_workflow_tags, retire_trigger_tags_after_terminal_outcome,
-    tags_for_old_tag_strategy,
-};
+use crate::apply::{apply_patch_with_workflow_tags, tags_for_old_tag_strategy};
 use crate::failure::{ProcessingFailureClass, classify_processing_failure};
 use crate::lease::job_lease_seconds;
 use crate::providers::{
@@ -77,7 +74,7 @@ async fn handle_terminal_metadata_parse_route(
             serde_json::to_value(diagnostics)?,
         );
     }
-    insert_ai_artifact(
+    insert_metered_ai_artifact(
         pool,
         AiArtifactInput {
             run_id: job.run_id,
@@ -283,6 +280,14 @@ pub(crate) async fn process_metadata(
     // review so the result returns to the reviewer); runtime settings stay
     // untouched.
     let retry_overrides = archivist_core::MetadataRetryOverrides::from_job_payload(&job.payload);
+    anyhow::ensure!(
+        retry_overrides.is_some()
+            || job
+                .payload
+                .get(archivist_core::METADATA_RETRY_OVERRIDES_KEY)
+                .is_none(),
+        "invalid metadata retry overrides"
+    );
     let retry_settings = retry_overrides
         .as_ref()
         .map(|overrides| overrides.apply_to_settings(settings));
@@ -312,9 +317,6 @@ pub(crate) async fn process_metadata(
                 document_id = job.paperless_document_id,
                 "lease lost before completion; another worker owns this job — skipping"
             );
-        } else {
-            // #400: terminal without a patch — retire the trigger tags.
-            retire_trigger_tags_after_terminal_outcome(pool, paperless, settings, job, false).await;
         }
         return Ok(());
     }
@@ -427,7 +429,20 @@ pub(crate) async fn process_metadata(
     // document-type-specific hint. Skips the call gracefully when content is
     // empty or the classifier fails — main prompt then runs without the hint.
     let doc_type_category = match classify_document_type(pool, config, settings, &content).await {
-        Ok(category) => category,
+        Ok(Some(response)) => {
+            archivist_db::record_provider_call(
+                pool,
+                job,
+                "classifier",
+                &response.provider,
+                &response.model,
+                response.duration_ms,
+                &response.raw_response,
+            )
+            .await?;
+            archivist_ai::DocTypeCategory::parse(&response.text)
+        }
+        Ok(None) => archivist_ai::DocTypeCategory::Other,
         // A quota signal must propagate so the provider cooldown is persisted
         // and the stage isn't followed by a second doomed call against the
         // exhausted provider. Everything else degrades to the generic prompt. #280
@@ -460,6 +475,7 @@ pub(crate) async fn process_metadata(
         &allowed_tags,
         &allowed_fields,
         &enabled,
+        archivist_ai::MetadataCatalogPolicy::from(settings),
         &language,
         settings.effective_tuning().max_tags as usize,
         settings.fields.max_fields,
@@ -486,6 +502,7 @@ pub(crate) async fn process_metadata(
         &allowed_tags,
         &allowed_field_names,
         &enabled,
+        archivist_ai::MetadataCatalogPolicy::from(settings),
         settings.effective_tuning().max_tags as usize,
         settings.fields.max_fields,
     );
@@ -514,9 +531,19 @@ pub(crate) async fn process_metadata(
         return Ok(());
     }
     let response = chat_for_stage(pool, config, settings, Stage::Metadata, request.clone()).await?;
+    archivist_db::record_provider_call(
+        pool,
+        job,
+        "metadata",
+        &response.provider,
+        &response.model,
+        response.duration_ms,
+        &response.raw_response,
+    )
+    .await?;
     let parsed = parse_metadata_suggestion(&response.text);
     let parse_diagnostics = parsed.diagnostics;
-    let mut suggestion = parsed.suggestion;
+    let suggestion = parsed.suggestion;
 
     // Omission and contract errors are terminal before consensus/validation:
     // both persist the safe parse artifact, omission completes immediately,
@@ -536,8 +563,6 @@ pub(crate) async fn process_metadata(
     )
     .await?
     {
-        // #400: an omission completes the job without a patch.
-        retire_trigger_tags_after_terminal_outcome(pool, paperless, settings, job, false).await;
         return Ok(());
     }
 
@@ -545,9 +570,8 @@ pub(crate) async fn process_metadata(
     // `ai.consensus_secondary_text_model` is set AND we're heading for an
     // auto-apply (full_auto, not dry_run), fire a focused secondary call
     // against the configured cross-check model asking ONLY for
-    // correspondent + document_date. Drop disagreeing fields from the
-    // primary suggestion so they fall into review instead of being
-    // silently auto-applied with an unverified value.
+    // correspondent + document_date. Keep both answers for the reviewer.
+    // A disagreement becomes a hard validation warning below.
     let consensus_enabled = settings
         .effective_tuning()
         .consensus_secondary_text_model
@@ -576,7 +600,7 @@ pub(crate) async fn process_metadata(
                 &content,
                 &allowed_correspondents,
                 &language,
-                &mut suggestion,
+                &suggestion,
             )
             .await?,
         )
@@ -605,7 +629,7 @@ pub(crate) async fn process_metadata(
         );
     }
 
-    insert_ai_artifact(
+    insert_metered_ai_artifact(
         pool,
         AiArtifactInput {
             run_id: job.run_id,
@@ -635,6 +659,10 @@ pub(crate) async fn process_metadata(
     //                                         a value we are not allowed to overwrite.
     let auto_apply =
         settings.workflow.mode.auto_apply_validated_suggestions() && !settings.workflow.dry_run;
+    let correspondent_disagreed = consensus_outcome
+        .as_ref()
+        .is_some_and(|c| c.correspondent_disagreed);
+    let date_disagreed = consensus_outcome.as_ref().is_some_and(|c| c.date_disagreed);
     let mut composite_patch = DocumentPatch {
         content: None,
         title: None,
@@ -702,9 +730,17 @@ pub(crate) async fn process_metadata(
                     }
                 }
                 Err(errors) => {
+                    // Preserve an exact catalog match for manual approval.
+                    // A missing id is never interpreted as an explicit clear.
+                    let id = named_entity_id_for_name(
+                        pool,
+                        "paperless_document_types",
+                        choice.name.trim(),
+                    )
+                    .await?;
                     review_items.push((
                         json!({
-                            "document_type": "",
+                            "document_type": id.map_or_else(|| json!(""), |value| json!(value)),
                             "standard_metadata": {
                                 "field": "document_type",
                                 "suggested_name": choice.name,
@@ -727,12 +763,16 @@ pub(crate) async fn process_metadata(
         if document.correspondent.is_some() && !settings.metadata.overwrite_existing_correspondent {
             skipped_fields.push("correspondent");
         } else {
-            match validate_choice_suggestion(
-                choice.clone(),
-                &allowed_correspondents,
-                settings
-                    .effective_tuning()
-                    .correspondent_confidence_threshold,
+            match require_agreement(
+                validate_choice_suggestion(
+                    choice.clone(),
+                    &allowed_correspondents,
+                    settings
+                        .effective_tuning()
+                        .correspondent_confidence_threshold,
+                ),
+                correspondent_disagreed,
+                "correspondent",
             ) {
                 Ok(valid) => {
                     let id =
@@ -746,15 +786,25 @@ pub(crate) async fn process_metadata(
                     }
                 }
                 Err(errors) => {
+                    // Preserve an exact catalog match for manual approval.
+                    // A missing id is never interpreted as an explicit clear.
+                    let id = named_entity_id_for_name(
+                        pool,
+                        "paperless_correspondents",
+                        choice.name.trim(),
+                    )
+                    .await?;
                     review_items.push((
                         json!({
-                            "correspondent": "",
+                            "correspondent": id.map_or_else(|| json!(""), |value| json!(value)),
                             "standard_metadata": {
                                 "field": "correspondent",
                                 "suggested_name": choice.name,
                                 "confidence": choice.confidence,
                                 "evidence": choice.evidence,
                                 "current_correspondent": document.correspondent,
+                                "consensus_disagreed": correspondent_disagreed,
+                                "secondary": consensus_outcome.as_ref().and_then(|c| c.correspondent_secondary.as_deref()),
                             }
                         }),
                         json!(errors),
@@ -784,8 +834,34 @@ pub(crate) async fn process_metadata(
             .map(str::trim)
             .filter(|name| !name.is_empty())
     {
-        pending_new_correspondent = Some(new_name.to_owned());
-        applied_fields.push("correspondent");
+        let pending = archivist_apply::PendingNewObjects::new(
+            Vec::new(),
+            Some(new_name.to_owned()),
+            &settings.workflow.tags,
+        );
+        if pending.correspondent.is_none() {
+            skipped_fields.push("correspondent");
+        } else if correspondent_disagreed {
+            let mut patch = json!({
+                "standard_metadata": {
+                    "field": "correspondent",
+                    "suggested_name": new_name,
+                    "new_object": true,
+                    "consensus_disagreed": true,
+                    "secondary": consensus_outcome.as_ref().and_then(|c| c.correspondent_secondary.as_deref()),
+                }
+            });
+            pending.attach_to(&mut patch);
+            review_items.push((
+                patch,
+                json!([archivist_core::ValidationError::DataQuality(
+                    "models disagree on correspondent".to_owned(),
+                )]),
+            ));
+        } else {
+            pending_new_correspondent = pending.correspondent;
+            applied_fields.push("correspondent");
+        }
     }
     let mut pending_new_tags: Vec<String> = Vec::new();
 
@@ -823,11 +899,15 @@ pub(crate) async fn process_metadata(
                     adjusted_date.confidence.unwrap_or(0.0),
                 ));
             }
-            match validate_document_date_suggestion(
-                adjusted_date,
-                settings
-                    .effective_tuning()
-                    .document_date_confidence_threshold,
+            match require_agreement(
+                validate_document_date_suggestion(
+                    adjusted_date,
+                    settings
+                        .effective_tuning()
+                        .document_date_confidence_threshold,
+                ),
+                date_disagreed,
+                "document_date",
             ) {
                 Ok(valid) => {
                     composite_patch.created = Some(valid.date.clone());
@@ -851,6 +931,8 @@ pub(crate) async fn process_metadata(
                                 "evidence": date.evidence,
                                 "warnings": date.warnings,
                                 "current_date": document.created,
+                                "consensus_disagreed": date_disagreed,
+                                "secondary": consensus_outcome.as_ref().and_then(|c| c.date_secondary.as_deref()),
                                 "anchor_warning": date_anchor_warning,
                             }
                         }),
@@ -870,8 +952,9 @@ pub(crate) async fn process_metadata(
         // metadata override so process_metadata stays decoupled from how the
         // legacy per-field tag stage thresholds work.
         let mut tagging_for_meta = settings.tagging.clone();
-        tagging_for_meta.confidence_threshold =
-            settings.effective_tuning().tags_confidence_threshold;
+        let tuning = settings.effective_tuning();
+        tagging_for_meta.confidence_threshold = tuning.tags_confidence_threshold;
+        tagging_for_meta.max_tags = tuning.max_tags as usize;
         match validate_tag_suggestion(
             tags.clone(),
             &allowed_tags,
@@ -880,16 +963,23 @@ pub(crate) async fn process_metadata(
         ) {
             Ok(valid) => {
                 let selected_ids = tag_ids_for_names(pool, &valid.tags).await?;
-                // #411: honour old_tag_strategy for real; workflow and rule
-                // tags always survive.
-                let tag_ids =
-                    tags_for_old_tag_strategy(pool, settings, &document, &selected_ids).await?;
-                composite_patch.tags = Some(tag_ids);
-                // #411: validated new_tags (only non-empty with allow_new_tags)
-                // are applied too — created at apply time (#404).
-                pending_new_tags = valid.new_tags.clone();
+                let proposed = archivist_apply::PendingNewObjects::new(
+                    valid.new_tags,
+                    None,
+                    &settings.workflow.tags,
+                );
                 composite_warnings.extend(valid.warnings);
-                applied_fields.push("tags");
+                if selected_ids.is_empty() && proposed.tags.is_empty() {
+                    // Resolving no valid business tag must not turn a proposal
+                    // into a removal-only operation.
+                    skipped_fields.push("tags");
+                } else {
+                    composite_patch.tags = Some(
+                        tags_for_old_tag_strategy(pool, settings, &document, &selected_ids).await?,
+                    );
+                    pending_new_tags = proposed.tags;
+                    applied_fields.push("tags");
+                }
             }
             Err(errors) => {
                 // Validation failed (e.g. low confidence, count over max_tags). Resolve the raw
@@ -979,29 +1069,43 @@ pub(crate) async fn process_metadata(
                         }
                     }
                 }
-                composite_patch.custom_fields = Some(json!(values));
+                if values.is_empty() {
+                    skipped_fields.push("fields");
+                } else {
+                    composite_patch.custom_fields = Some(json!(values));
+                    applied_fields.push("fields");
+                }
                 composite_warnings.extend(valid.warnings);
-                applied_fields.push("fields");
             }
             Err(errors) => {
                 // Same shape-correctness fix as tags: resolve field NAMES to numeric IDs and
                 // wrap as `[{ "field": id, "value": ... }]` so the approve → patch path can
                 // deserialize `suggested_patch.custom_fields` against Paperless without 500.
-                let values = resolve_custom_field_values_to_ids(pool, &fields.fields).await?;
-                review_items.push((
-                    json!({
-                        "custom_fields": values,
-                        "standard_metadata": {
-                            "field": "fields",
-                            "suggested_names": fields
-                                .fields
+                let eligible = fields
+                    .fields
+                    .into_iter()
+                    .filter(|field| {
+                        !field.value.is_null()
+                            && allowed_field_names
                                 .iter()
-                                .map(|f| f.name.clone())
-                                .collect::<Vec<_>>(),
-                        }
-                    }),
-                    json!(errors),
-                ));
+                                .any(|name| archivist_core::catalog_names_equal(name, &field.name))
+                    })
+                    .collect::<Vec<_>>();
+                let values = resolve_custom_field_values_to_ids(pool, &eligible).await?;
+                if values.is_empty() {
+                    skipped_fields.push("fields");
+                } else {
+                    review_items.push((
+                        json!({
+                            "custom_fields": values,
+                            "standard_metadata": {
+                                "field": "fields",
+                                "suggested_names": eligible.iter().map(|f| &f.name).collect::<Vec<_>>(),
+                            }
+                        }),
+                        json!(errors),
+                    ));
+                }
             }
         }
     }
@@ -1023,18 +1127,9 @@ pub(crate) async fn process_metadata(
         &settings.workflow.tags,
     );
 
-    // Routing:
-    //   * full_auto: apply the validated composite_patch directly even if some
-    //     fields had validation warnings (UnknownTag, UnknownChoice, EmptyOutput
-    //     etc.). The warnings tell the operator WHICH per-field suggestion was
-    //     dropped, but the patch only carries fields that resolved. Creating
-    //     six review items per document in full_auto turns "hands-off mode"
-    //     into a manual-review queue and explodes Paperless API calls 6x.
-    //   * Otherwise (manual_review, auto_select_review, or full_auto + dry_run):
-    //     every field becomes a review item — operator inspects all
-    //     suggestions atomically rather than seeing a half-applied document.
-    //   * If everything was skipped (already-set fields with overwrite disabled),
-    //     we still mark the job complete so the run drains.
+    // A model disagreement always requires review. Other validation
+    // failures follow the operator's fallback setting. Valid siblings
+    // share one baseline and can drain independently in full-auto mode.
     // Final heartbeat before side effects (review inserts / Paperless PATCH):
     // from here on a lost lease must stop this worker, not double-apply.
     if !archivist_db::bump_job_lease(pool, job.id, lease_owner, job_lease_seconds(settings)).await?
@@ -1047,10 +1142,13 @@ pub(crate) async fn process_metadata(
         return Ok(());
     }
     let review_warning_count = review_items.len();
-    if !review_items.is_empty() && !auto_apply {
-        // Manual / dry-run path: demote applied fields to review items too,
-        // so the operator can sign off on the full set rather than seeing
-        // partial application.
+    let route_to_review = !auto_apply
+        || settings.workflow.fallback_to_review_on_validation_failure
+        || correspondent_disagreed
+        || date_disagreed;
+    if !review_items.is_empty() && route_to_review {
+        // Publish all siblings together. Only validated ones are eligible
+        // for automatic application.
         if composite_patch.title.is_some() {
             review_items.push((
                 json!({
@@ -1141,51 +1239,35 @@ pub(crate) async fn process_metadata(
         Ok(())
     } else if !applied_fields.is_empty() {
         if auto_apply {
-            // #404: full_auto + validated is the apply moment, so create the
-            // proposed objects now. A creation failure degrades to applying
-            // the rest of the patch, as before.
-            if !pending_new_objects.is_empty() {
-                match archivist_apply::materialize_pending_new_objects(
-                    paperless,
-                    &pending_new_objects,
-                    archivist_apply::NewObjectPolicy::from_settings(settings),
-                    &mut composite_patch,
-                )
-                .await
-                {
-                    Ok(new_tag_ids) if !new_tag_ids.is_empty() => {
-                        let tags = composite_patch
-                            .tags
-                            .get_or_insert_with(|| document.tags.clone());
-                        tags.extend(new_tag_ids);
-                        tags.sort_unstable();
-                        tags.dedup();
-                    }
-                    Ok(_) => {}
-                    Err(error) => warn!(
-                        document_id = job.paperless_document_id,
-                        error = %error,
-                        "failed to create proposed Paperless objects; applying without them"
-                    ),
-                }
-            }
             let final_run_stage = is_last_active_job(pool, job.run_id, job.id).await?;
             let execution = apply_patch_with_workflow_tags(
                 pool,
                 paperless,
                 settings,
                 job,
+                &document,
                 composite_patch,
+                &pending_new_objects,
                 final_run_stage,
                 lease_owner,
             )
             .await?;
-            if complete_job(
+            let written = execution.applied_patch();
+            applied_fields.retain(|field| match *field {
+                "title" => written.title.is_some(),
+                "correspondent" => written.correspondent.is_some(),
+                "document_type" => written.document_type.is_some(),
+                "document_date" => written.created.is_some(),
+                "tags" => written.tags.is_some(),
+                "fields" => written.custom_fields.is_some(),
+                _ => false,
+            });
+            if !complete_job(
                 pool,
                 job,
                 lease_owner,
                 json!({
-                    "applied": true,
+                    "applied": !applied_fields.is_empty(),
                     "fields": applied_fields,
                     "warnings": composite_warnings,
                     "dropped_field_count": review_warning_count,
@@ -1194,8 +1276,6 @@ pub(crate) async fn process_metadata(
             )
             .await?
             {
-                archivist_db::finalize_apply_intent(pool, execution.attempt_id()).await?;
-            } else {
                 warn!(
                     job_id = %job.id,
                     document_id = job.paperless_document_id,
@@ -1251,10 +1331,6 @@ pub(crate) async fn process_metadata(
                 document_id = job.paperless_document_id,
                 "lease lost before completion; another worker owns this job — skipping"
             );
-        } else {
-            // #400: terminal without a patch — retire the trigger tags.
-            retire_trigger_tags_after_terminal_outcome(pool, paperless, settings, job, false)
-                .await;
         }
         Ok(())
     } else {
@@ -1265,6 +1341,7 @@ pub(crate) async fn process_metadata(
             json!({
                 "skipped": "all metadata fields skipped by model omission or overwrite policy",
                 "skipped_fields": skipped_fields,
+                "warnings": composite_warnings,
                 "parse_diagnostics": parse_diagnostics,
             }),
         )
@@ -1275,12 +1352,31 @@ pub(crate) async fn process_metadata(
                 document_id = job.paperless_document_id,
                 "lease lost before completion; another worker owns this job — skipping"
             );
-        } else {
-            // #400: terminal without a patch — retire the trigger tags.
-            retire_trigger_tags_after_terminal_outcome(pool, paperless, settings, job, false).await;
         }
         Ok(())
     }
+}
+
+fn require_agreement<T>(
+    result: Result<T, Vec<archivist_core::ValidationError>>,
+    disagreed: bool,
+    field: &str,
+) -> Result<T, Vec<archivist_core::ValidationError>> {
+    if !disagreed {
+        return result;
+    }
+    let mut errors = result.err().unwrap_or_default();
+    errors.push(archivist_core::ValidationError::DataQuality(format!(
+        "models disagree on {field}"
+    )));
+    Err(errors)
+}
+
+#[test]
+fn disagreement_requires_review_even_for_a_valid_primary_answer() {
+    assert_eq!(require_agreement(Ok(5), false, "correspondent").unwrap(), 5);
+    let warnings = require_agreement(Ok(5), true, "correspondent").unwrap_err();
+    assert!(json!(warnings)[0].is_object());
 }
 
 /// Outcome of the two-model consensus cross-check. Captured for the
@@ -1301,9 +1397,8 @@ pub(crate) struct ConsensusOutcome {
 ///
 /// Runs a focused secondary LLM call asking ONLY for `correspondent`
 /// and `document_date`. When the secondary answer disagrees with the
-/// primary suggestion's value, that specific field is wiped from the
-/// primary `MetadataSuggestion` so it falls into review instead of
-/// being auto-applied. Disagreements are audited via
+/// primary suggestion, record the disagreement without destroying the
+/// proposal. Validation will route it to review. Disagreements are audited via
 /// `workflow.consensus_disagreement`.
 ///
 /// Comparison rules:
@@ -1322,7 +1417,7 @@ async fn run_consensus_check(
     content: &str,
     allowed_correspondents: &[String],
     language: &archivist_ai::PromptLanguageContext,
-    suggestion: &mut MetadataSuggestion,
+    suggestion: &MetadataSuggestion,
 ) -> Result<ConsensusOutcome> {
     let tuning = settings.effective_tuning();
     let secondary_model = tuning
@@ -1380,18 +1475,34 @@ async fn run_consensus_check(
             return Ok(outcome);
         }
     };
+    archivist_db::record_provider_call(
+        pool,
+        job,
+        "consensus",
+        &response.provider,
+        &secondary_model,
+        response.duration_ms,
+        &response.raw_response,
+    )
+    .await?;
     let answer = archivist_ai::parse_consensus_answer(&response.text);
 
     // Correspondent comparison
-    if let Some(primary) = suggestion.correspondent.clone() {
-        outcome.correspondent_primary = Some(primary.name.clone());
+    if let Some(primary) = suggestion
+        .correspondent
+        .as_ref()
+        .map(|choice| choice.name.as_str())
+        .or_else(|| {
+            suggestion
+                .new_correspondent
+                .as_deref()
+                .filter(|_| settings.metadata.allow_new_correspondents)
+        })
+    {
+        outcome.correspondent_primary = Some(primary.to_owned());
         outcome.correspondent_secondary = Some(answer.correspondent.clone());
-        let primary_norm = primary.name.trim().to_lowercase();
-        let secondary_norm = answer.correspondent.trim().to_lowercase();
-        if !secondary_norm.is_empty() && primary_norm != secondary_norm {
-            outcome.correspondent_disagreed = true;
-            suggestion.correspondent = None;
-        }
+        outcome.correspondent_disagreed = !answer.correspondent.trim().is_empty()
+            && !archivist_core::catalog_names_equal(primary.trim(), answer.correspondent.trim());
     }
 
     // Date comparison
@@ -1406,7 +1517,6 @@ async fn run_consensus_check(
             let diff = (p - s).num_days().abs();
             if diff > tolerance {
                 outcome.date_disagreed = true;
-                suggestion.document_date = None;
             }
         }
     }
@@ -1417,7 +1527,7 @@ async fn run_consensus_check(
             secondary_model = %secondary_model,
             correspondent_disagreed = outcome.correspondent_disagreed,
             date_disagreed = outcome.date_disagreed,
-            "consensus disagreement — dropping disagreeing fields from auto-apply"
+            "consensus disagreement requires manual review"
         );
         append_audit(
             pool,

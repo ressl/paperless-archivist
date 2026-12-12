@@ -73,14 +73,6 @@ export function MetadataSection({
         />
         {t('settings.workflow.allow_new_correspondents')}
       </label>
-      <label className="inline">
-        <input
-          type="checkbox"
-          checked={value.allow_new_document_types}
-          onChange={(event) => onChange({ allow_new_document_types: event.target.checked })}
-        />
-        {t('settings.workflow.allow_new_document_types')}
-      </label>
     </Section>
   );
 }

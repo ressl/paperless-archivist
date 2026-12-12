@@ -110,6 +110,15 @@ async fn retention_prunes_terminal_runs_but_keeps_reviews_and_active_runs() {
     // item survives with run_id nulled.
     let old_done = seed_run(&pool, 1, "succeeded", 400).await;
     seed_job(&pool, old_done, 1, "succeeded").await;
+    // This recent artifact is pruned with the older run.
+    sqlx::query(
+        "insert into ai_artifacts (run_id, stage, provider, model, input_hash)
+                 values ($1, 'metadata', 'test', 'model', 'hash')",
+    )
+    .bind(old_done)
+    .execute(&pool)
+    .await
+    .unwrap();
     let review_id: Uuid = sqlx::query_scalar(
         r#"
         insert into review_items (run_id, paperless_document_id, stage, status, suggested_patch)
@@ -149,6 +158,8 @@ async fn retention_prunes_terminal_runs_but_keeps_reviews_and_active_runs() {
         .await
         .expect("apply retention");
     assert_eq!(result.pipeline_runs_deleted, 1, "only the old terminal run");
+    assert_eq!(result.jobs_deleted, 1);
+    assert_eq!(result.ai_artifacts_deleted, 1);
 
     let remaining_runs: Vec<Uuid> = sqlx::query("select id from pipeline_runs")
         .fetch_all(&pool)

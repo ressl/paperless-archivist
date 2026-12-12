@@ -182,6 +182,26 @@ describe('<SettingsPage> unsaved-changes guard (#423)', () => {
     expect(dispatchBeforeUnload()).toBe(false);
   });
 
+  it('saves the active profile URL and blocks edits until that request completes', async () => {
+    const saved = settingsFixture();
+    saved.paperless.archive_profiles = [
+      { name: 'DEFAULT', enabled: true, base_url: saved.paperless.base_url, token_secret_id: null }
+    ];
+    vi.mocked(api.settings).mockResolvedValueOnce(saved);
+    let resolve!: (settings: RuntimeSettings) => void;
+    vi.mocked(api.saveSettings).mockReturnValueOnce(new Promise<RuntimeSettings>((done) => { resolve = done; }));
+    const { baseUrl } = await renderWithNavigation();
+    const url = 'http://localhost:8000/new';
+    fireEvent.change(baseUrl, { target: { value: url } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(baseUrl).toBeDisabled());
+    const submitted = vi.mocked(api.saveSettings).mock.calls[0][0] as RuntimeSettings;
+    expect(submitted.paperless.base_url).toBe(url);
+    expect(submitted.paperless.archive_profiles[0].base_url).toBe(url);
+    resolve(submitted);
+    await waitFor(() => expect(baseUrl).toBeEnabled());
+  });
+
   it('clears the dirty state after saving so navigation no longer asks', async () => {
     const { baseUrl } = await renderWithNavigation();
     fireEvent.change(baseUrl, { target: { value: 'http://paperless.example.test' } });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, GitCompare, History, Info, Play, RotateCcw, Save } from 'lucide-react';
 import { api, Prompt, PromptExperiment, PromptTestResponse, PromptUsage, Stage } from '../api/client';
 import { promptStageOrder, resolvePromptStageHelp, type PromptStageHelp } from '../data/promptHelp';
@@ -100,9 +100,8 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
   );
   const activePrompt = useMemo(
     () =>
-      [...stagePrompts]
-        .filter((prompt) => prompt.active)
-        .sort((left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime())[0] ?? null,
+      stagePrompts.find((prompt) => prompt.active && !prompt.experiment_group) ??
+      stagePrompts.find((prompt) => prompt.active) ?? null,
     [stagePrompts]
   );
   const selectedPrompt =
@@ -166,6 +165,20 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
     setCompareOutcome(null);
   }, [activePrompt, selectedPrompt?.id, stagePrompts]);
 
+  // Results belong to the precise inputs they were requested with.
+  const testGeneration = useRef(0);
+  const comparisonGeneration = useRef(0);
+  useLayoutEffect(() => {
+    testGeneration.current += 1;
+    comparisonGeneration.current += 1;
+    setTestResult(null);
+    setCompareOutcome(null);
+  }, [selectedStage, selectedPrompt?.id, editorContent, testProvider, testModel, sampleText, sampleDocumentId]);
+  useLayoutEffect(() => {
+    comparisonGeneration.current += 1;
+    setCompareOutcome(null);
+  }, [comparePromptId, comparePrompt?.content]);
+
   // Same stage, input, provider and model for the single and the compare run.
   const buildTestInput = (content: string) => {
     const documentId = sampleDocumentId.trim() ? Number(sampleDocumentId) : null;
@@ -183,6 +196,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
   // local model serves one request at a time) and keep each side's outcome.
   const runComparison = async () => {
     if (!comparePrompt) return;
+    const generation = comparisonGeneration.current;
     setCompareTesting(true);
     setCompareOutcome(null);
     const runOne = async (content: string): Promise<CompareOutcome> => {
@@ -194,8 +208,9 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
     };
     try {
       const left = await runOne(comparePrompt.content);
+      if (generation !== comparisonGeneration.current) return;
       const right = await runOne(editorContent);
-      setCompareOutcome({ left, right });
+      if (generation === comparisonGeneration.current) setCompareOutcome({ left, right });
     } finally {
       setCompareTesting(false);
     }
@@ -247,18 +262,19 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
           {promptStageOrder.map((entry) => {
             const help = resolvePromptStageHelp(entry, t);
             const prompts = items.filter((prompt) => prompt.stage === entry);
-            const active = prompts.find((prompt) => prompt.active);
+            const active = prompts.filter((prompt) => prompt.active).map(promptVersionLabel);
             const usageCount = prompts.reduce((sum, prompt) => sum + (usageByPromptId.get(prompt.id)?.run_count ?? 0), 0);
             return (
               <button
                 type="button"
                 key={entry}
+                disabled={saving}
                 className={selectedStage === entry ? 'active' : ''}
                 onClick={() => requestSelection({ kind: 'stage', stage: entry })}
               >
                 <span>
                   <strong>{help.label}</strong>
-                  <em>{active ? `${active.name} v${active.version}` : t('prompts.no_prompt_yet')}</em>
+                  <em>{active.length ? active.join(' · ') : t('prompts.no_prompt_yet')}</em>
                 </span>
                 <small>{t('prompts.stage_summary', { versions: prompts.length, runs: usageCount })}</small>
               </button>
@@ -287,6 +303,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                 <label>
                   {t('prompts.version')}
                   <select
+                    disabled={saving}
                     value={selectedPrompt?.id ?? ''}
                     onChange={(event) =>
                       requestSelection({ kind: 'prompt', promptId: event.target.value || null })
@@ -302,16 +319,17 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                 </label>
                 <label>
                   {t('prompts.name')}
-                  <input value={editorName} onChange={(event) => setEditorName(event.target.value)} />
+                  <input disabled={saving} value={editorName} onChange={(event) => setEditorName(event.target.value)} />
                 </label>
                 <label className="inline prompt-activate-check">
-                  <input type="checkbox" checked={activate} onChange={(event) => setActivate(event.target.checked)} />
+                  <input disabled={saving} type="checkbox" checked={activate} onChange={(event) => setActivate(event.target.checked)} />
                   {t('prompts.activate_after_save')}
                 </label>
               </div>
               <label className="prompt-editor-field">
                 {t('prompts.content')}
                 <textarea
+                  disabled={saving}
                   value={editorContent}
                   onChange={(event) => setEditorContent(event.target.value)}
                   required
@@ -322,7 +340,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                 <Button
                   variant="primary"
                   icon={<Save size={16} />}
-                  disabled={saving || !editorName.trim() || !editorContent.trim()}
+                  disabled={saving || activating || !editorName.trim() || !editorContent.trim()}
                   onClick={() =>
                     run(setSaving, setError, async () => {
                       const result = await api.createPrompt({
@@ -330,6 +348,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                         name: editorName.trim(),
                         content: editorContent.trimEnd(),
                         output_schema: selectedPrompt?.output_schema,
+                        experiment_group: selectedPrompt?.experiment_group,
                         activate
                       });
                       await load();
@@ -342,7 +361,7 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                 <Button
                   variant="secondary"
                   icon={<RotateCcw size={16} />}
-                  disabled={!selectedPrompt || !promptDirty}
+                  disabled={saving || !selectedPrompt || !promptDirty}
                   onClick={() => {
                     setEditorName(selectedPrompt?.name ?? 'default');
                     setEditorContent(selectedPrompt?.content ?? '');
@@ -354,22 +373,25 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                 <Button
                   variant="secondary"
                   icon={<Check size={16} />}
-                  disabled={activating || !selectedPrompt || selectedPrompt.active}
+                  disabled={saving || activating || !selectedPrompt || selectedPrompt.active}
                   onClick={async () => {
                     if (!selectedPrompt) return;
-                    // Activation switches the prompt every new run of this
-                    // stage uses, so confirm with the exact version (#417).
+                    const replaced = stagePrompts.find((prompt) =>
+                      prompt.active && (prompt.experiment_group ?? null) === (selectedPrompt.experiment_group ?? null)
+                    );
                     const confirmed = await confirm({
                       title: t('prompts.activate_confirm.title'),
                       description: t('prompts.activate_confirm.description', {
                         name: selectedPrompt.name,
                         version: selectedPrompt.version,
-                        stage: stageHelp.label
+                        stage: selectedPrompt.experiment_group
+                          ? `${stageHelp.label} [${selectedPrompt.experiment_group}]`
+                          : stageHelp.label
                       }),
                       confirmLabel: t('prompts.activate_selected'),
                       tone: 'default',
-                      details: activePrompt
-                        ? t('prompts.activate_confirm.replaces', { name: activePrompt.name, version: activePrompt.version })
+                      details: replaced
+                        ? t('prompts.activate_confirm.replaces', { name: replaced.name, version: replaced.version })
                         : undefined
                     });
                     if (!confirmed) return;
@@ -432,12 +454,13 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
               {stagePrompts.map((prompt) => (
                 <button
                   key={prompt.id}
+                  disabled={saving}
                   type="button"
                   className={prompt.id === selectedPrompt?.id ? 'active' : ''}
                   onClick={() => requestSelection({ kind: 'prompt', promptId: prompt.id })}
                 >
                   <span>{prompt.name} v{prompt.version}</span>
-                  <small>{prompt.active ? t('prompts.active_marker') : formatDateTime(prompt.created_at)}</small>
+                  <small>{prompt.experiment_group && `[${prompt.experiment_group}] `}{prompt.active ? t('prompts.active_marker') : formatDateTime(prompt.created_at)}</small>
                 </button>
               ))}
               {stagePrompts.length === 0 && <p className="field-hint">{t('prompts.stage_empty')}</p>}
@@ -489,10 +512,16 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
             variant="primary"
             type="button"
             icon={<Play size={16} />}
-            disabled={testing || !editorContent.trim()}
+            disabled={testing || compareTesting || !editorContent.trim()}
             onClick={() => run(setTesting, setError, async () => {
-              const result = await api.testPrompt(buildTestInput(editorContent));
-              setTestResult(result);
+              const generation = testGeneration.current;
+              setTestResult(null);
+              try {
+                const result = await api.testPrompt(buildTestInput(editorContent));
+                if (generation === testGeneration.current) setTestResult(result);
+              } catch (err) {
+                if (generation === testGeneration.current) throw err;
+              }
             }, t)}
           >
             {testing ? t('prompts.testing') : t('prompts.test_current_editor')}
@@ -619,7 +648,9 @@ export function Prompts({ setError }: { setError: (error: string | null) => void
                   <td>{row.rejected}</td>
                   <td>{row.edited}</td>
                   <td>{row.applied}</td>
-                  <td>{row.total > 0 ? formatPercent(row.approved / row.total, 1) : '-'}</td>
+                  <td>{row.approved + row.rejected + row.edited > 0
+                    ? formatPercent(row.approved / (row.approved + row.rejected + row.edited), 1)
+                    : '-'}</td>
                   <td>{row.mean_confidence == null ? '-' : formatPercent(row.mean_confidence, 1)}</td>
                 </tr>
               ))}
@@ -704,8 +735,13 @@ function PromptCompareResults({
   );
 }
 
+function promptVersionLabel(prompt: Prompt) {
+  const group = prompt.experiment_group ? ` [${prompt.experiment_group}]` : '';
+  return `${prompt.name} v${prompt.version}${group}`;
+}
+
 function promptOptionLabel(prompt: Prompt, t: TFunction) {
-  return `${prompt.name} v${prompt.version}${prompt.active ? ` (${t('prompts.active_marker')})` : ''}`;
+  return `${promptVersionLabel(prompt)}${prompt.active ? ` (${t('prompts.active_marker')})` : ''}`;
 }
 
 function promptTextStats(value: string) {

@@ -63,6 +63,14 @@ describe('<Audit> filters, paging and diff (#448)', () => {
     );
   });
 
+  it('retains pagination when the applied filters do not change', async () => {
+    await renderAudit();
+    await screen.findByRole('button', { name: 'Load older events' });
+    fireEvent.click(screen.getByRole('button', { name: 'Apply filters' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Load older events' }));
+    expect(await screen.findByText('41')).toBeInTheDocument();
+  });
+
   it('sends server-side filters, mirrors them into the URL and pages with the cursor', async () => {
     await renderAudit();
     expect(await screen.findByText('alice')).toBeInTheDocument();

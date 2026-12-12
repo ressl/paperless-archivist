@@ -121,4 +121,53 @@ async fn live_failures_show_current_run_only_not_superseded() {
         !failed_docs.contains(&2),
         "doc 2's superseded failure (re-run to success) must be hidden; got {failed_docs:?}"
     );
+
+    assert_eq!(
+        archivist_db::current_hard_failure_count(&pool)
+            .await
+            .unwrap(),
+        1
+    );
+    for id in 3..=11 {
+        seed_inventory(&pool, id).await;
+        create_run_with_jobs(
+            &pool,
+            id,
+            &[Stage::Ocr],
+            ProcessingMode::ManualReview,
+            "test",
+            "test",
+        )
+        .await
+        .unwrap();
+    }
+    let batch = claim_jobs(&pool, 10, "w", 300).await.unwrap();
+    assert_eq!(batch.len(), 9);
+    for job in &batch {
+        // Eight more terminal failures and one queued retry.
+        fail_job(
+            &pool,
+            job,
+            "w",
+            "busy",
+            job.paperless_document_id == 11,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let live = get_dashboard_live_status(&pool, &settings).await.unwrap();
+    assert_eq!(live.recent_failures.len(), 8);
+    assert_eq!(
+        archivist_db::current_hard_failure_count(&pool)
+            .await
+            .unwrap(),
+        9
+    );
+    let warning = live
+        .needs_attention
+        .iter()
+        .find(|item| item.kind == "provider_error")
+        .unwrap();
+    assert_eq!(warning.count, Some(9));
 }

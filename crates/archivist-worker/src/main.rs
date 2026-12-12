@@ -348,6 +348,15 @@ async fn run_worker(pool: DbPool, config: Arc<AppConfig>) -> Result<()> {
                         supervisor.claim_cycle_completed(Utc::now().timestamp());
                     });
                 }
+                if tick % 3 == 1 {
+                    let pool = pool.clone();
+                    let config = Arc::clone(&config);
+                    tokio::spawn(async move {
+                        if let Err(error) = apply::deliver_workflow_tags(&pool, &config).await {
+                            warn!(%error, "workflow tag delivery failed; will retry");
+                        }
+                    });
+                }
                 if tick % 12 == 3
                     && let Err(error) = timeout(
                         Duration::from_secs(20),
@@ -492,6 +501,12 @@ async fn record_dashboard_snapshot_tick(pool: &DbPool) -> Result<()> {
 async fn recover_review_apply_tick(pool: &DbPool, config: &AppConfig) -> Result<()> {
     let settings = get_runtime_settings(pool).await?;
     let paperless = paperless_client(pool, config, &settings).await?;
+    for source in archivist_db::exhausted_apply_sources(pool, &paperless.archive_identity()).await?
+    {
+        if let Err(error) = archivist_apply::reconcile_job_source(pool, &paperless, &source).await {
+            warn!(%source, %error, "expired job could not be reconciled");
+        }
+    }
     let summary = recover_review_apply_intents(pool, &paperless, 100).await?;
     if summary.examined > 0 {
         info!(
@@ -507,7 +522,11 @@ async fn recover_review_apply_tick(pool: &DbPool, config: &AppConfig) -> Result<
 
 async fn wait_for_schema(pool: &DbPool) -> Result<()> {
     for attempt in 1..=60 {
-        match get_runtime_settings(pool).await {
+        let ready = async {
+            archivist_db::require_worker_schema(pool).await?;
+            get_runtime_settings(pool).await
+        };
+        match ready.await {
             Ok(_) => return Ok(()),
             Err(error) if attempt < 60 => {
                 warn!(attempt, error = %error, "waiting for API database migrations");

@@ -82,6 +82,64 @@ async fn seed_review(pool: &DbPool, status: &str) -> Uuid {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn a_delayed_prepare_or_release_cannot_take_over_a_new_review_claim() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    let review_id = seed_review(&pool, "approved").await;
+    let first = claim_review_for_apply(&pool, review_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut input = intent_input(review_id);
+    input.metadata["apply_claim_id"] = json!(first.apply_claim_id);
+    sqlx::query(
+        "update review_items set reviewed_at = now() - interval '10 minutes' where id = $1",
+    )
+    .bind(review_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(reset_stale_applying_reviews(&pool, 300).await.unwrap(), 1);
+    let second = claim_pending_review_for_autopilot_drain(&pool, review_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.apply_claim_id, second.apply_claim_id);
+    assert!(prepare_apply_intent(&pool, &input).await.is_err());
+    assert!(
+        !archivist_db::release_review_claim(
+            &pool,
+            review_id,
+            first.apply_claim_id,
+            "pending",
+            None,
+            None
+        )
+        .await
+        .unwrap()
+    );
+    let current: (String, Uuid) =
+        sqlx::query_as("select status, apply_claim_id from review_items where id = $1")
+            .bind(review_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        current,
+        ("applying".to_owned(), second.apply_claim_id.unwrap())
+    );
+    let intents: i64 =
+        sqlx::query_scalar("select count(*) from paperless_apply_intents where review_id = $1")
+            .bind(review_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(intents, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn concurrent_apply_claims_are_mutually_exclusive() {
     let Some((_db_lock, pool)) = fresh_pool().await else {
         return;
