@@ -31,6 +31,9 @@ type I18nContextValue = {
   formatNumber: (value: number, options?: Intl.NumberFormatOptions) => string;
   /** Locale-aware percentage of a 0..1 ratio; `fractionDigits` defaults to 0. */
   formatPercent: (value: number, fractionDigits?: number) => string;
+  formatMs: (value: number) => string;
+  formatCost: (value?: number | null) => string;
+  formatDocumentDate: (value?: string | null) => string;
   formatDateTime: (value?: string | null) => string;
   formatRelativeTime: (value?: string | null) => string;
 };
@@ -63,6 +66,12 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       cancelled = true;
     };
   }, [loadedMessages, messageLocale]);
+
+  // Screen readers should pronounce the displayed messages, including the English fallback.
+  const displayedLanguage = loadedMessages[messageLocale] ? messageLocale : fallbackLocale;
+  useEffect(() => {
+    document.documentElement.lang = displayedLanguage;
+  }, [displayedLanguage]);
 
   const t = useCallback<TFunction>(
     (key, values) => {
@@ -109,18 +118,39 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     [locale]
   );
 
-  const formatDateTime = useCallback(
-    (value?: string | null) => {
-      if (!value) return '-';
-      const date = new Date(value);
-      if (!Number.isFinite(date.getTime())) return '-';
-      return new Intl.DateTimeFormat(locale, {
-        dateStyle: 'medium',
-        timeStyle: 'short'
-      }).format(date);
-    },
-    [locale]
-  );
+  const formatCost = useMemo(() => {
+    const dollars = new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD', currencyDisplay: 'narrowSymbol' });
+    return (cost?: number | null) => {
+      if (cost == null || !Number.isFinite(cost)) return '–';
+      return cost > 0 && cost < 0.01 ? `<${dollars.format(0.01)}` : dollars.format(cost);
+    };
+  }, [locale]);
+
+  const formatMs = useMemo(() => {
+    const seconds = new Intl.NumberFormat(locale, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+    return (ms: number) => {
+      if (!Number.isFinite(ms) || ms <= 0) return '–';
+      if (ms < 1) return '<1\u00a0ms';
+      return ms >= 1000 ? `${seconds.format(ms / 1000)} s` : `${Math.round(ms)} ms`;
+    };
+  }, [locale]);
+
+  const formatDocumentDate = useMemo(() => {
+    // Paperless document dates are calendar days, not instants in the viewer's time zone.
+    const days = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeZone: 'UTC' });
+    return (value?: string | null) => {
+      const date = value ? new Date(value) : null;
+      return date && Number.isFinite(date.getTime()) ? days.format(date) : '–';
+    };
+  }, [locale]);
+
+  const formatDateTime = useMemo(() => {
+    const times = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' });
+    return (value?: string | null) => {
+      const date = value ? new Date(value) : null;
+      return date && Number.isFinite(date.getTime()) ? times.format(date) : '-';
+    };
+  }, [locale]);
 
   const formatRelativeTime = useCallback(
     (value?: string | null) => {
@@ -156,10 +186,13 @@ export function I18nProvider({ children }: { children: ReactNode }) {
       t,
       formatNumber,
       formatPercent,
+      formatMs,
+      formatCost,
+      formatDocumentDate,
       formatDateTime,
       formatRelativeTime
     }),
-    [formatDateTime, formatNumber, formatPercent, formatRelativeTime, locale, localeOptions, messageLocale, setLocale, t]
+    [formatMs, formatCost, formatDocumentDate, formatDateTime, formatNumber, formatPercent, formatRelativeTime, locale, localeOptions, messageLocale, setLocale, t]
   );
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;

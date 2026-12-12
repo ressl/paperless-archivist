@@ -103,7 +103,7 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
   const viewsAvailable = views.error == null;
 
   return (
-    <div className="toolbar inventory-views-bar">
+    <div className="toolbar inventory-views-bar" id="inventory-views">
       {viewsAvailable && (
         <>
           <label className="inventory-views-select">
@@ -111,6 +111,7 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
             <select
               aria-label={t('inventory.views.label')}
               value={selectedId}
+              title={items.find((view) => view.id === selectedId)?.name ?? t('inventory.views.label')}
               disabled={busy}
               onChange={(event) => selectView(event.target.value)}
             >
@@ -120,25 +121,7 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
               ))}
             </select>
           </label>
-          {naming ? (
-            <form className="inventory-views-form" onSubmit={saveNew}>
-              <input
-                type="text"
-                value={name}
-                maxLength={80}
-                autoFocus
-                aria-label={t('inventory.views.name')}
-                placeholder={t('inventory.views.name')}
-                onChange={(event) => setName(event.target.value)}
-              />
-              <button type="submit" className="chip-button" disabled={busy || !name.trim()}>
-                <Save size={14} aria-hidden="true" /> {t('generic.save')}
-              </button>
-              <button type="button" className="chip-button" onClick={() => setNaming(false)}>
-                <X size={14} aria-hidden="true" /> {t('generic.cancel')}
-              </button>
-            </form>
-          ) : (
+          {!naming && (
             <button type="button" className="chip-button" disabled={busy} onClick={() => setNaming(true)}>
               <Save size={14} aria-hidden="true" /> {t('inventory.views.save')}
             </button>
@@ -155,12 +138,31 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
           )}
         </>
       )}
-      <a className="button-link" href={api.inventoryExportUrl(params, 'csv')}>
-        <Download size={16} aria-hidden="true" /> {t('inventory.export_csv')}
+      <a className="button-link" aria-label={t('inventory.export_csv')} title={t('inventory.export_csv')} href={api.inventoryExportUrl(params, 'csv')}>
+        <Download size={15} aria-hidden="true" /> CSV
       </a>
-      <a className="button-link" href={api.inventoryExportUrl(params, 'json')}>
-        <Download size={16} aria-hidden="true" /> {t('inventory.export_json')}
+      <a className="button-link" aria-label={t('inventory.export_json')} title={t('inventory.export_json')} href={api.inventoryExportUrl(params, 'json')}>
+        <Download size={15} aria-hidden="true" /> JSON
       </a>
+      {viewsAvailable && naming && (
+        <form className="inventory-views-form" onSubmit={saveNew}>
+          <input
+            type="text"
+            value={name}
+            maxLength={80}
+            autoFocus
+            aria-label={t('inventory.views.name')}
+            placeholder={t('inventory.views.name')}
+            onChange={(event) => setName(event.target.value)}
+          />
+          <button type="submit" className="chip-button" disabled={busy || !name.trim()}>
+            <Save size={14} aria-hidden="true" /> {t('generic.save')}
+          </button>
+          <button type="button" className="chip-button" onClick={() => setNaming(false)}>
+            <X size={14} aria-hidden="true" /> {t('generic.cancel')}
+          </button>
+        </form>
+      )}
       <small className="field-hint inline-notice" role="status" aria-live="polite">{notice}</small>
       {confirmDialog}
     </div>

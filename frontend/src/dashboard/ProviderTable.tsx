@@ -1,15 +1,14 @@
 import { memo, useMemo, useState } from 'react';
 import { DashboardStats } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
-import { formatCost, formatMs, stageLabel } from '../lib/format';
-import { ChartPanel, Sparkline } from './Primitives';
+import { stageLabel } from '../lib/format';
+import { ChartPanel, Sparkline, useSortableColumns } from './Primitives';
 
 type ProviderTableSortKey = 'provider' | 'model' | 'stage' | 'request_count' | 'avg_duration_ms' | 'p95_duration_ms' | 'tokens' | 'cost' | 'feedback' | 'acceptance';
 
 export const ProviderTable = memo(function ProviderTable({ usage }: { usage: DashboardStats['provider_usage'] }) {
-  const { t, formatPercent: formatPercentValue } = useI18n();
-  const [sortKey, setSortKey] = useState<ProviderTableSortKey>('request_count');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const { t, formatMs, formatCost, formatNumber, formatPercent: formatPercentValue } = useI18n();
+  const { sortKey, sortDir, column } = useSortableColumns<ProviderTableSortKey>('request_count');
   const [stageFilter, setStageFilter] = useState<string>('');
   const [providerFilter, setProviderFilter] = useState<string>('');
 
@@ -58,17 +57,6 @@ export const ProviderTable = memo(function ProviderTable({ usage }: { usage: Das
     return arr;
   }, [filtered, sortKey, sortDir]);
 
-  const handleSort = (key: ProviderTableSortKey) => {
-    if (sortKey === key) {
-      setSortDir((dir) => (dir === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortKey(key);
-      setSortDir('desc');
-    }
-  };
-
-  const arrow = (key: ProviderTableSortKey) => (sortKey === key ? (sortDir === 'asc' ? ' ▲' : ' ▼') : '');
-
   return (
     <ChartPanel title={t('dashboard.chart.provider_usage')} wide>
       <div className="provider-filter-bar">
@@ -91,21 +79,21 @@ export const ProviderTable = memo(function ProviderTable({ usage }: { usage: Das
           </select>
         </label>
       </div>
-      <div className="table-wrap compact-table provider-usage-table">
+      <div className="table-wrap data-table sortable-table provider-usage-table">
         <table>
           <thead>
             <tr>
-              <th><button type="button" onClick={() => handleSort('provider')}>{t('dashboard.provider.provider')}{arrow('provider')}</button></th>
-              <th><button type="button" onClick={() => handleSort('model')}>{t('dashboard.provider.model')}{arrow('model')}</button></th>
-              <th><button type="button" onClick={() => handleSort('stage')}>{t('dashboard.provider.stage')}{arrow('stage')}</button></th>
-              <th><button type="button" onClick={() => handleSort('request_count')}>{t('dashboard.provider.requests')}{arrow('request_count')}</button></th>
-              <th><button type="button" onClick={() => handleSort('avg_duration_ms')}>{t('dashboard.provider.avg')}{arrow('avg_duration_ms')}</button></th>
-              <th><button type="button" onClick={() => handleSort('p95_duration_ms')}>{t('dashboard.provider.p95')}{arrow('p95_duration_ms')}</button></th>
+              {column('provider', t('dashboard.provider.provider'))}
+              {column('model', t('dashboard.provider.model'))}
+              {column('stage', t('dashboard.provider.stage'))}
+              {column('request_count', t('dashboard.provider.requests'))}
+              {column('avg_duration_ms', t('dashboard.provider.avg'))}
+              {column('p95_duration_ms', t('dashboard.provider.p95'))}
               <th>{t('dashboard.provider.latency_trend')}</th>
-              <th><button type="button" onClick={() => handleSort('tokens')}>{t('dashboard.provider.tokens')}{arrow('tokens')}</button></th>
-              <th><button type="button" onClick={() => handleSort('cost')}>{t('dashboard.provider.cost')}{arrow('cost')}</button></th>
-              <th><button type="button" onClick={() => handleSort('feedback')}>{t('dashboard.provider.feedback')}{arrow('feedback')}</button></th>
-              <th><button type="button" onClick={() => handleSort('acceptance')}>{t('dashboard.provider.acceptance')}{arrow('acceptance')}</button></th>
+              {column('tokens', t('dashboard.provider.tokens'))}
+              {column('cost', t('dashboard.provider.cost'))}
+              {column('feedback', t('dashboard.provider.feedback'))}
+              {column('acceptance', t('dashboard.provider.acceptance'))}
             </tr>
           </thead>
           <tbody>
@@ -114,23 +102,23 @@ export const ProviderTable = memo(function ProviderTable({ usage }: { usage: Das
             )}
             {sorted.map((item) => (
               <tr key={`${item.provider}-${item.model}-${item.stage}`}>
-                <td>{item.provider}</td>
-                <td>{item.model}</td>
-                <td>{stageLabel(item.stage, t)}</td>
-                <td>{item.request_count}</td>
-                <td>{formatMs(item.avg_duration_ms)}</td>
-                <td>{formatMs(item.p95_duration_ms)}</td>
-                <td>
+                <td data-label={t('dashboard.provider.provider')}>{item.provider}</td>
+                <td data-label={t('dashboard.provider.model')}>{item.model}</td>
+                <td data-label={t('dashboard.provider.stage')}>{stageLabel(item.stage, t)}</td>
+                <td data-label={t('dashboard.provider.requests')}>{formatNumber(item.request_count)}</td>
+                <td data-label={t('dashboard.provider.avg')}>{formatMs(item.avg_duration_ms)}</td>
+                <td data-label={t('dashboard.provider.p95')}>{formatMs(item.p95_duration_ms)}</td>
+                <td data-label={t('dashboard.provider.latency_trend')}>
                   <Sparkline
                     data={item.latency_history ?? []}
-                    label={t('dashboard.provider.latency_trend')}
-                    format={(value) => formatMs(value)}
+                    label={t('dashboard.provider.avg')}
+                    description={formatMs(item.avg_duration_ms)}
                   />
                 </td>
-                <td>{item.input_tokens + item.output_tokens}</td>
-                <td>{formatCost(item.estimated_cost_usd)}</td>
-                <td>{item.positive_feedback}/{item.negative_feedback}</td>
-                <td>{item.acceptance_rate == null ? '-' : formatPercentValue(item.acceptance_rate)}</td>
+                <td data-label={t('dashboard.provider.tokens')}>{formatNumber(item.input_tokens + item.output_tokens)}</td>
+                <td data-label={t('dashboard.provider.cost')}>{formatCost(item.estimated_cost_usd)}</td>
+                <td data-label={t('dashboard.provider.feedback')}>{item.positive_feedback}/{item.negative_feedback}</td>
+                <td data-label={t('dashboard.provider.acceptance')}>{item.acceptance_rate == null ? '-' : formatPercentValue(item.acceptance_rate)}</td>
               </tr>
             ))}
           </tbody>

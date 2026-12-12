@@ -253,6 +253,22 @@ describe('<App> navigation accessibility (#431)', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('closes the mobile menu on Escape and restores focus without changing the page', async () => {
+    await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
+    const menu = screen.getByRole('button', { name: 'Menu' });
+    fireEvent.click(menu);
+    const link = screen.getByRole('link', { name: 'Inventory' });
+    link.focus();
+    fireEvent.keyDown(link, { key: 'Escape' });
+    expect(menu).toHaveAttribute('aria-expanded', 'false');
+    expect(menu).toHaveFocus();
+    expect(document.title).toBe('Dashboard · Paperless Archivist');
+    fireEvent.click(menu);
+    fireEvent.click(link);
+    await heading(/Inventory page/);
+    expect(document.title).toBe('Inventory · Paperless Archivist');
+  });
+
   it('has no axe violations in the shell', async () => {
     const { container } = await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
     await heading(/Dashboard page/);

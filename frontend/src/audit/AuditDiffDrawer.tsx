@@ -63,7 +63,7 @@ export function AuditDiffDrawer({ eventId, onClose }: { eventId: string; onClose
               {rows.length === 0 ? (
                 <p className="field-hint">{t('audit.diff.empty')}</p>
               ) : (
-                <div className="table-wrap">
+                <div className="table-wrap data-table">
                   <table aria-label={t('audit.diff.table')}>
                     <thead>
                       <tr>
@@ -76,8 +76,8 @@ export function AuditDiffDrawer({ eventId, onClose }: { eventId: string; onClose
                       {rows.map((row) => (
                         <tr key={row.path || '(value)'} className={`audit-diff-${row.kind}`}>
                           <th scope="row"><code>{row.path || '-'}</code></th>
-                          <td>{row.kind === 'added' ? '-' : <del>{formatAuditValue(row.before)}</del>}</td>
-                          <td>{row.kind === 'removed' ? '-' : <ins>{formatAuditValue(row.after)}</ins>}</td>
+                          <td data-label={t('audit.diff.before')}>{row.kind === 'added' ? '-' : <del>{formatAuditValue(row.before)}</del>}</td>
+                          <td data-label={t('audit.diff.after')}>{row.kind === 'removed' ? '-' : <ins>{formatAuditValue(row.after)}</ins>}</td>
                         </tr>
                       ))}
                     </tbody>

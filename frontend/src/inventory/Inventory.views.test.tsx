@@ -84,6 +84,30 @@ describe('<Inventory> correspondent/type filters, saved views and export (#447)'
     );
   });
 
+  it('preserves advanced status choices and explicit false filters in the URL, request and export', async () => {
+    window.history.replaceState(null, '', '/inventory?ocr_status=skipped,failed&has_error=false');
+    await renderInventory();
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced filters' }));
+    const ocr = within(screen.getByRole('group', { name: 'OCR status' }));
+    const errors = screen.getByRole('combobox', { name: 'Has error' });
+    expect(errors).toHaveDisplayValue('No');
+    expect(ocr.getByRole('checkbox', { name: 'Skipped' })).toBeChecked();
+    expect(ocr.getByRole('checkbox', { name: 'Failed' })).toBeChecked();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Failed OCR' }));
+    expect(ocr.getByRole('checkbox', { name: 'Skipped' })).toBeChecked();
+    expect(ocr.getByRole('checkbox', { name: 'Failed' })).not.toBeChecked();
+    await waitFor(() => expect(inventoryMock).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ocr_status: ['skipped'], has_error: false })
+    ));
+    expect(window.location.search).toBe('?ocr_status=skipped&has_error=false');
+    expect(screen.getByRole('link', { name: 'Export CSV' })).toHaveAttribute(
+      'href', '/api/inventory/export?ocr_status=skipped&has_error=false&format=csv'
+    );
+    fireEvent.change(errors, { target: { value: '' } });
+    await waitFor(() => expect(window.location.search).toBe('?ocr_status=skipped'));
+  });
+
   it('applies a saved view and saves the current filters as a new one', async () => {
     await renderInventory();
     const picker = await screen.findByRole('combobox', { name: 'Saved views' });

@@ -13,15 +13,15 @@
   --ink: #e8eef4;
   --ink-2: #d3dce5;
   --text: #dbe2e9;
-  --muted: #9eabb8;
-  --line: #2e3b48;
-  --line-strong: #45535f;
-  --surface: #18212b;
-  --surface-2: #1e2934;
-  --surface-3: #26323e;
-  --base: #11181f;
-  --paper: #11181f;
-  --teal: #5cc8be;
+  --muted: #acbdcf;
+  --line: #2b3e54;
+  --line-strong: #425973;
+  --surface: #162333;
+  --surface-2: #1c2b3e;
+  --surface-3: #25374c;
+  --base: #0d1724;
+  --paper: #0d1724;
+  --teal: #5dd9c3;
   --teal-soft: #16383a;
   --brass: #e0b766;
   --brass-soft: #3a2f1a;
@@ -29,7 +29,7 @@
   --danger-soft: #3d2224;
   --info: #86b8ea;
   --info-soft: #1b2f45;
-  --success: #5cc8be;
+  --success: #5dd9c3;
   --success-soft: #16383a;
   --warning: #e0b766;
   --warning-soft: #3a2f1a;
@@ -59,8 +59,8 @@
   --conflict-border: #b45f0a;
   --conflict-bg: #2e2014;
   --conflict-fg: #f5b27a;
-  --sidebar-bg: #0b1117;
-  --accent-bg: #147f7a;
+  --sidebar-bg: #0b1522;
+  --accent-bg: #077a70;
   --on-accent: #ffffff;
   --brass-solid: #8a5f1c;
   --danger-solid: #b3453e;
@@ -75,15 +75,15 @@
     --ink: #e8eef4;
     --ink-2: #d3dce5;
     --text: #dbe2e9;
-    --muted: #9eabb8;
-    --line: #2e3b48;
-    --line-strong: #45535f;
-    --surface: #18212b;
-    --surface-2: #1e2934;
-    --surface-3: #26323e;
-    --base: #11181f;
-    --paper: #11181f;
-    --teal: #5cc8be;
+    --muted: #acbdcf;
+    --line: #2b3e54;
+    --line-strong: #425973;
+    --surface: #162333;
+    --surface-2: #1c2b3e;
+    --surface-3: #25374c;
+    --base: #0d1724;
+    --paper: #0d1724;
+    --teal: #5dd9c3;
     --teal-soft: #16383a;
     --brass: #e0b766;
     --brass-soft: #3a2f1a;
@@ -91,7 +91,7 @@
     --danger-soft: #3d2224;
     --info: #86b8ea;
     --info-soft: #1b2f45;
-    --success: #5cc8be;
+    --success: #5dd9c3;
     --success-soft: #16383a;
     --warning: #e0b766;
     --warning-soft: #3a2f1a;
@@ -121,92 +121,13 @@
     --conflict-border: #b45f0a;
     --conflict-bg: #2e2014;
     --conflict-fg: #f5b27a;
-    --sidebar-bg: #0b1117;
-    --accent-bg: #147f7a;
+    --sidebar-bg: #0b1522;
+    --accent-bg: #077a70;
     --on-accent: #ffffff;
     --brass-solid: #8a5f1c;
     --danger-solid: #b3453e;
     --shadow-sm: 0 1px 2px rgb(0 0 0 / 40%);
     --shadow-md: 0 8px 24px rgb(0 0 0 / 45%);
     --shadow-lg: 0 20px 60px rgb(0 0 0 / 55%);
-  }
-}
-
-/* Rules that still use literal colours (partials owned by other features). */
-:root[data-theme='dark'] .metadata-review-row {
-  background: var(--review-row-bg);
-}
-
-:root[data-theme='dark'] .metadata-review-row.low-confidence {
-  border-color: var(--low-confidence-border);
-  background: var(--low-confidence-bg);
-}
-
-:root[data-theme='dark'] .review-conflict {
-  border-color: var(--conflict-border);
-  background: var(--conflict-bg);
-  color: var(--conflict-fg);
-}
-
-:root[data-theme='dark'] .prompt-stage-rail button.active {
-  border-color: var(--success-border);
-  background: var(--success-bg);
-}
-
-:root[data-theme='dark'] .prompt-version-list button.active {
-  border-color: var(--info-border);
-}
-
-:root[data-theme='dark'] .dirty-pill,
-:root[data-theme='dark'] .prompt-warning-list {
-  color: var(--warning-text);
-}
-
-:root[data-theme='dark'] .prompt-draft-dialog .danger-button {
-  border-color: var(--danger-solid);
-  background: var(--danger-solid);
-}
-
-:root[data-theme='dark'] .cost-sparkline {
-  background: rgb(255 255 255 / 4%);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) .metadata-review-row {
-    background: var(--review-row-bg);
-  }
-
-  :root:not([data-theme='light']) .metadata-review-row.low-confidence {
-    border-color: var(--low-confidence-border);
-    background: var(--low-confidence-bg);
-  }
-
-  :root:not([data-theme='light']) .review-conflict {
-    border-color: var(--conflict-border);
-    background: var(--conflict-bg);
-    color: var(--conflict-fg);
-  }
-
-  :root:not([data-theme='light']) .prompt-stage-rail button.active {
-    border-color: var(--success-border);
-    background: var(--success-bg);
-  }
-
-  :root:not([data-theme='light']) .prompt-version-list button.active {
-    border-color: var(--info-border);
-  }
-
-  :root:not([data-theme='light']) .dirty-pill,
-  :root:not([data-theme='light']) .prompt-warning-list {
-    color: var(--warning-text);
-  }
-
-  :root:not([data-theme='light']) .prompt-draft-dialog .danger-button {
-    border-color: var(--danger-solid);
-    background: var(--danger-solid);
-  }
-
-  :root:not([data-theme='light']) .cost-sparkline {
-    background: rgb(255 255 255 / 4%);
   }
 }

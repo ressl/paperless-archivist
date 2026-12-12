@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Save, UserPlus } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { Cpu, Files, LayoutGrid, Plus, Save, Settings2, Workflow } from 'lucide-react';
 import {
   api,
   AiProviderKind,
@@ -16,6 +16,8 @@ import {
   withModelDefaults
 } from '../modelCatalog';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
+import { ErrorState, LoadingState } from '../lib/states';
+import { useResource } from '../lib/useResource';
 import { ActionButton, PageHeader, errorToString, localizedErrorMessage, run } from '../lib/ui';
 import { LanguageSelector } from '../lib/LanguageSelector';
 import { useConfirm } from '../lib/ConfirmDialog';
@@ -177,8 +179,22 @@ export function validateProviderConfiguration(
   return { providerErrors, defaultProvider, ollamaBaseUrl, referenceErrors, hasErrors };
 }
 
+const settingsGroups = [
+  { key: 'all', label: 'dashboard.range.all', icon: LayoutGrid },
+  { key: 'processing', label: 'settings.category.processing', icon: Workflow },
+  { key: 'documents', label: 'dashboard.metric.documents', icon: Files },
+  { key: 'models', label: 'settings.category.models', icon: Cpu },
+  { key: 'system', label: 'nav.group.system', icon: Settings2 }
+] as const;
+
+type SettingsGroup = typeof settingsGroups[number]['key'];
+
 export function SettingsPage({ setError }: { setError: (error: string | null) => void }) {
   const { t } = useI18n();
+  const [group, setGroup] = useState<SettingsGroup>('all');
+  // Keep all controls mounted so that switching groups preserves drafts,
+  // open disclosures and validation on the whole configuration.
+  const show = (key: SettingsGroup) => group === 'all' || group === key;
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
   const [savedSettings, setSavedSettings] = useState<RuntimeSettings | null>(null);
   const [token, setToken] = useState('');
@@ -264,20 +280,15 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
     void Promise.allSettled(targets.map(({ provider, index }) => loadOllamaModels(index, provider.name)));
   };
 
-  useEffect(() => {
-    api
-      .settings()
-      .then((data) => {
-        const nextSettings = withModelDefaults(data);
-        setProviderBuiltIns(
-          nextSettings.ai.providers.map((provider) => isBuiltInProviderName(provider.name))
-        );
-        setSettings(nextSettings);
-        setSavedSettings(nextSettings);
-        refreshInstalledOllamaModels(nextSettings);
-      })
-      .catch((err) => setError(localizedErrorMessage(err, t)));
-  }, [setError]);
+  const initial = useResource((signal) => api.settings({ signal }), [], {
+    onSuccess: (data) => {
+      const nextSettings = withModelDefaults(data);
+      setProviderBuiltIns(nextSettings.ai.providers.map((provider) => isBuiltInProviderName(provider.name)));
+      setSettings(nextSettings);
+      setSavedSettings(nextSettings);
+      refreshInstalledOllamaModels(nextSettings);
+    }
+  });
 
   // Stable React keys for the provider cards. The name is edited in place,
   // so a name-based key remounted the card (and dropped focus) on every
@@ -289,6 +300,9 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
     return (
       <section className="page">
         <PageHeader title={t('settings.loading_title')} />
+        {initial.error != null ? (
+          <ErrorState title={localizedErrorMessage(initial.error, t)} onRetry={() => void initial.reload()} />
+        ) : <LoadingState />}
       </section>
     );
   }
@@ -632,25 +646,52 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
   };
 
   return (
-    <section className="page">
-      <PageHeader title={t('settings.title')} />
-      <FirstRunWizard steps={firstRunSteps} />
-      <div className="settings-language-row">
+    <section className="page settings-page">
+      <PageHeader title={t('settings.title')}>
         <LanguageSelector compact />
+      </PageHeader>
+      <FirstRunWizard steps={firstRunSteps} />
+      <div className="settings-groups" role="group" aria-label={t('settings.title')}>
+        {settingsGroups.map(({ key, label, icon: Icon }) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={group === key}
+            onClick={() => setGroup(key)}
+          >
+            <Icon size={16} aria-hidden="true" />
+            {t(label)}
+            {key === 'models' && providerValidation.hasErrors && <span className="form-error">!</span>}
+          </button>
+        ))}
       </div>
-      <fieldset className="page" disabled={busy} style={{ border: 0, margin: 0, padding: 0, minWidth: 0 }}>
-        <div className="card-grid card-grid--default">
-          <PaperlessSection
-            value={settings.paperless}
-            onChange={updatePaperless}
-            token={token}
-            onTokenChange={(value) => {
-              setResult(null);
-              setToken(value);
-            }}
-            test={paperlessTest}
-            onTest={runPaperlessTest}
-          />
+      <fieldset className="settings-body" disabled={busy}>
+        <div className="settings-grid processing-settings" hidden={!show('processing')}>
+          <div className="settings-column">
+            <PaperlessSection
+              value={settings.paperless}
+              onChange={updatePaperless}
+              token={token}
+              onTokenChange={(value) => {
+                setResult(null);
+                setToken(value);
+              }}
+              test={paperlessTest}
+              onTest={runPaperlessTest}
+            />
+            <CompletionTagsSection value={settings.workflow.tags} onChange={updateWorkflowTags} />
+          </div>
+          <div className="settings-column">
+            <WorkflowProcessingSection value={settings.workflow} onChange={updateWorkflow} />
+            <OcrSection value={settings.ocr} onChange={updateOcr} />
+          </div>
+        </div>
+        <div className="settings-grid" hidden={!show('documents')}>
+          <TaggingSection value={settings.tagging} onChange={updateTagging} />
+          <FieldsSection value={settings.fields} onChange={updateFields} />
+          <MetadataSection value={settings.metadata} onChange={updateMetadata} />
+        </div>
+        <div className="settings-column" hidden={!show('models')}>
           <AiDefaultsSection
             ai={settings.ai}
             onChange={updateAi}
@@ -665,12 +706,39 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
               ollamaBaseUrl: providerValidation.ollamaBaseUrl
             }}
           />
-          <WorkflowProcessingSection value={settings.workflow} onChange={updateWorkflow} />
-          <OcrSection value={settings.ocr} onChange={updateOcr} />
-          <TaggingSection value={settings.tagging} onChange={updateTagging} />
-          <FieldsSection value={settings.fields} onChange={updateFields} />
-          <MetadataSection value={settings.metadata} onChange={updateMetadata} />
-          <CompletionTagsSection value={settings.workflow.tags} onChange={updateWorkflowTags} />
+          <header className="page-header">
+            <h3>{t('settings.providers')}</h3>
+            <button type="button" title={t('settings.provider.add')} onClick={addProvider}>
+              <Plus size={16} /> {t('settings.provider.add')}
+            </button>
+          </header>
+          <div className="provider-list">
+            {settings.ai.providers.map((provider, index) => (
+              <ProviderCard
+                key={providerKeys[index]}
+                provider={provider}
+                catalog={settings.ai.model_catalog}
+                globals={settings}
+                ollamaState={ollamaModels[index]}
+                secret={providerSecrets[index] ?? ''}
+                onSecretChange={(value) => {
+                  setResult(null);
+                  setProviderSecrets((current) => ({ ...current, [index]: value }));
+                }}
+                onChangeProvider={(patch) => updateProvider(index, patch)}
+                onChangeTuning={(patch) => updateProviderTuning(index, patch)}
+                onResetTuningBlock={(fields) => resetProviderTuningBlock(index, fields)}
+                onRefreshModels={() => loadOllamaModels(index, provider.name)}
+                errors={providerValidation.providerErrors[index]}
+                builtIn={providerBuiltIns[index] ?? false}
+                removalError={providerRemovalErrors[index]}
+                onRemove={() => void removeProvider(index)}
+              />
+            ))}
+          </div>
+          <ModelCatalogEditor catalog={settings.ai.model_catalog} onChange={updateCatalog} />
+        </div>
+        <div className="settings-grid" hidden={!show('system')}>
           <NotificationsSection
             value={settings.notifications}
             onChange={updateNotifications}
@@ -684,37 +752,6 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
           />
           <SecuritySection value={settings.security} onChange={updateSecurity} />
           <UiSection value={settings.ui} onChange={updateUi} />
-        </div>
-        <PageHeader title={t('settings.providers')} />
-        <div className="card-grid card-grid--default">
-          {settings.ai.providers.map((provider, index) => (
-            <ProviderCard
-              key={providerKeys[index]}
-              provider={provider}
-              catalog={settings.ai.model_catalog}
-              globals={settings}
-              ollamaState={ollamaModels[index]}
-              secret={providerSecrets[index] ?? ''}
-              onSecretChange={(value) => {
-                setResult(null);
-                setProviderSecrets((current) => ({ ...current, [index]: value }));
-              }}
-              onChangeProvider={(patch) => updateProvider(index, patch)}
-              onChangeTuning={(patch) => updateProviderTuning(index, patch)}
-              onResetTuningBlock={(fields) => resetProviderTuningBlock(index, fields)}
-              onRefreshModels={() => loadOllamaModels(index, provider.name)}
-              errors={providerValidation.providerErrors[index]}
-              builtIn={providerBuiltIns[index] ?? false}
-              removalError={providerRemovalErrors[index]}
-              onRemove={() => void removeProvider(index)}
-            />
-          ))}
-        </div>
-        <ModelCatalogEditor catalog={settings.ai.model_catalog} onChange={updateCatalog} />
-        <div className="toolbar">
-          <button title={t('settings.provider.add')} onClick={addProvider}>
-            <UserPlus size={16} /> {t('settings.provider.add')}
-          </button>
         </div>
       </fieldset>
       {/* #423: sticky save bar so Save is always reachable on this long page,

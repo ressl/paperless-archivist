@@ -53,37 +53,36 @@ export function formatRelativeTime(value?: string | null) {
   return new Date(value).toLocaleString();
 }
 
-export function formatMs(value: number) {
-  if (!Number.isFinite(value) || value <= 0) return '-';
-  if (value >= 1000) return `${(value / 1000).toFixed(1)}s`;
-  return `${Math.round(value)}ms`;
-}
-
 export function shortId(value: string) {
   return value.slice(0, 8);
 }
 
-export function formatCost(value?: number | null) {
-  if (value == null) return '-';
-  if (value === 0) return '$0.00';
-  if (value < 0.01) return `<$0.01`;
-  if (value >= 100) return `$${Math.round(value)}`;
-  return `$${value.toFixed(2)}`;
+/** A rounded percentage must never imply that every item (or no item) is done. */
+export function progressLabel(fraction: number, formatPercent: (value: number) => string) {
+  if (fraction > 0 && fraction < 0.005) return `<${formatPercent(0.01)}`;
+  if (fraction >= 0.995 && fraction < 1) return `<${formatPercent(1)}`;
+  return formatPercent(fraction);
 }
 
-export function formatMttc(value?: number | null) {
-  if (value == null || !Number.isFinite(value) || value <= 0) return '-';
+export function formatMttc(value?: number | null, locale = 'en') {
+  if (value == null || !Number.isFinite(value) || value <= 0) return '–';
+  const unit = (amount: number, name: string) =>
+    new Intl.NumberFormat(locale, { style: 'unit', unit: name, unitDisplay: 'narrow' })
+      .format(amount).replaceAll(' ', '\u00a0');
+  if (value < 0.001) return `<${unit(1, 'millisecond')}`;
+  if (value < 1) return unit(Math.round(value * 1000), 'millisecond');
+
   const roundedSeconds = Math.round(value);
-  if (roundedSeconds < 60) return `${roundedSeconds}s`;
+  if (roundedSeconds < 60) return unit(roundedSeconds, 'second');
   if (roundedSeconds < 3600) {
-    const minutes = Math.floor(roundedSeconds / 60);
+    const minutes = unit(Math.floor(roundedSeconds / 60), 'minute');
     const seconds = roundedSeconds % 60;
-    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+    return seconds > 0 ? `${minutes} ${unit(seconds, 'second')}` : minutes;
   }
   const roundedMinutes = Math.round(value / 60);
-  const hours = Math.floor(roundedMinutes / 60);
+  const hours = unit(Math.floor(roundedMinutes / 60), 'hour');
   const minutes = roundedMinutes % 60;
-  return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
+  return minutes > 0 ? `${hours} ${unit(minutes, 'minute')}` : hours;
 }
 
 // Tone for a change indicator. `higherIsBetter` says whether a rising value is

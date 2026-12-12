@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ListChecks, RefreshCw, Save, Wrench, X } from 'lucide-react';
 import { api, isApiError, ReviewItem, Stage, type PaperlessNamedOption } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
-import { PageHeader, localizedErrorMessage, run } from '../lib/ui';
+import { localizedErrorMessage, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
 import { EmptyState, ErrorState, LoadingState } from '../lib/states';
 import { stageLabel } from '../lib/format';
@@ -127,13 +127,11 @@ export function Reviews({
       });
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
-      const message = localizedErrorMessage(err, t);
-      setLoadError(message);
-      setError(message);
+      setLoadError(localizedErrorMessage(err, t));
     } finally {
       if (requestId === requestIdRef.current) setLoading(false);
     }
-  }, [limit, setError, t]);
+  }, [limit, t]);
 
   useEffect(() => {
     void load();
@@ -323,41 +321,42 @@ export function Reviews({
   );
 
   return (
-    <section className="page">
-      <PageHeader title={t('review.title')} />
-      <div className="toolbar">
-        <button disabled={items.length === 0} onClick={() => setSelected(allSelected ? [] : items.map((item) => item.id))}>
-          <ListChecks size={16} /> {allSelected ? t('review.clear_selection') : t('review.select_all')}
-        </button>
-        <button disabled={busy || visibleSelected.length === 0} onClick={() => void batch('approve')}>
-          <Check size={16} /> {t('review.approve_selected')}
-        </button>
-        <button disabled={busy || visibleSelected.length === 0} onClick={() => void batch('reject')}>
-          <X size={16} /> {t('review.reject_selected')}
-        </button>
-        <button disabled={busy || items.length === 0} onClick={() => void autoFixAll()} title={t('review.auto_fix_all')}>
-          <Wrench size={16} /> {t('review.auto_fix_all')}
-        </button>
+    <section className="page reviews-page">
+      <header className="page-header">
+        <h2>{t('review.title')}</h2>
         <ShortcutHelpButton onClick={() => setHelpOpen(true)} t={t} />
-        <small className="field-hint">{t('reviews.count', { shown: items.length, total })}</small>
-        {visibleSelected.length > 0 && (
-          <small className="field-hint">{t('review.selected_count', { count: visibleSelected.length })}</small>
-        )}
-      </div>
+      </header>
+      {items.length > 0 && (
+        <div className="toolbar review-toolbar">
+          <button disabled={items.length === 0} onClick={() => setSelected(allSelected ? [] : items.map((item) => item.id))}>
+            <ListChecks size={16} /> {allSelected ? t('review.clear_selection') : t('review.select_all')}
+          </button>
+          <button className="review-batch" disabled={busy || visibleSelected.length === 0} onClick={() => void batch('approve')}>
+            <Check size={16} /> {t('review.approve_selected')}
+          </button>
+          <button className="review-batch" disabled={busy || visibleSelected.length === 0} onClick={() => void batch('reject')}>
+            <X size={16} /> {t('review.reject_selected')}
+          </button>
+          <button disabled={busy || items.length === 0} onClick={() => void autoFixAll()} title={t('review.auto_fix_all')}>
+            <Wrench size={16} /> {t('review.auto_fix_all')}
+          </button>
+          <small className="field-hint">{t('reviews.count', { shown: items.length, total })}</small>
+          {visibleSelected.length > 0 && (
+            <small className="field-hint">{t('review.selected_count', { count: visibleSelected.length })}</small>
+          )}
+        </div>
+      )}
       {focusMissing && (
         <p className="field-hint" role="status">
           {t('review.deep_link_missing')}
         </p>
       )}
-      {items.length === 0 ? (
-        loading ? (
-          <LoadingState label={t('review.loading')} />
-        ) : loadError ? (
-          <ErrorState title={t('review.load_error')} detail={loadError} onRetry={() => void load()} />
-        ) : (
-          <EmptyState message={t('review.empty')} />
-        )
-      ) : (
+      {!loading && loadError && (
+        <ErrorState title={t('review.load_error')} detail={loadError} onRetry={() => void load()} />
+      )}
+      {items.length === 0 && loading && <LoadingState label={t('review.loading')} />}
+      {items.length === 0 && !loading && !loadError && <EmptyState message={t('review.empty')} />}
+      {items.length > 0 && (
         <div className="review-list" aria-busy={loading}>
           {items.map((item) => (
             <ReviewCardMemo
@@ -500,6 +499,8 @@ function ReviewCard({
     ? item.conflict_fields.filter((field): field is string => typeof field === 'string' && field.length > 0)
     : [];
   const rows = standardMetadataRows(item.stage, patch, metadata, t);
+  const original = reviewEditStateFromPatch(patch);
+  const hasEdits = (Object.keys(edit) as (keyof ReviewEditState)[]).some((field) => edit[field] !== original[field]);
 
   return (
     <article
@@ -512,98 +513,105 @@ function ReviewCard({
       <header>
         <label className="inline">
           <input type="checkbox" checked={selected} onChange={handleSelect} />
-          <strong>{item.paperless_title ?? t('review.document', { id: item.paperless_document_id })}</strong>
-          {item.paperless_title && <small className="field-hint">#{item.paperless_document_id}</small>}
+          <span>
+            <strong>{item.paperless_title || t('review.document', { id: item.paperless_document_id })}</strong>
+            <span className="review-document-meta">
+              {item.paperless_title && <span>#{item.paperless_document_id}</span>}
+              <span>{stageLabel(item.stage as Stage, t) ?? item.stage}</span>
+            </span>
+          </span>
         </label>
-        <span>{stageLabel(item.stage as Stage, t) ?? item.stage}</span>
       </header>
 
       <ReviewPreview reviewId={item.id} documentId={item.paperless_document_id} t={t} />
 
-      {conflictFields.length > 0 && (
-        <div className="review-conflict" role="alert">
-          <AlertTriangle size={18} />
-          <div>
-            <span>{t('review.conflict', { fields: conflictFields.join(', ') })}</span>
-            <button disabled={busy} onClick={() => void run(setBusy, setError, async () => {
-              setResolution(null);
-              setResolution(await api.reviewConflictContext(item.id));
-            }, t)}>{t('generic.refresh')}</button>
-            {resolution && Object.entries(resolution.current_fields).map(([field, value]) => (
-              <p key={field}>{stageLabel((field === 'created' ? 'document_date' : field === 'content' ? 'ocr' : field) as Stage, t) ?? field}: {t('review.current', { value: metadataValue(value) ?? t('generic.empty') })}</p>
+      <div className="review-content">
+        {conflictFields.length > 0 && (
+          <div className="review-conflict" role="alert">
+            <AlertTriangle size={18} />
+            <div>
+              <span>{t('review.conflict', { fields: conflictFields.join(', ') })}</span>
+              <button disabled={busy} onClick={() => void run(setBusy, setError, async () => {
+                setResolution(null);
+                setResolution(await api.reviewConflictContext(item.id));
+              }, t)}>{t('generic.refresh')}</button>
+              {resolution && Object.entries(resolution.current_fields).map(([field, value]) => (
+                <p key={field}>{stageLabel((field === 'created' ? 'document_date' : field === 'content' ? 'ocr' : field) as Stage, t) ?? field}: {t('review.current', { value: metadataValue(value) ?? t('generic.empty') })}</p>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {rows.length > 0 && (
+          <div className="metadata-review">
+            {rows.map((row) => (
+              <div className={`metadata-review-row ${row.lowConfidence ? 'low-confidence' : ''}`} key={row.field}>
+                <div>
+                  <strong>{row.label}</strong>
+                  <small>{t('review.current', { value: row.current ?? t('generic.empty') })}</small>
+                </div>
+                <div>
+                  <span>{t('review.suggestion', { value: row.suggested ?? t('generic.empty') })}</span>
+                  {row.confidence !== null && <small>{t('review.confidence', { value: formatPercent(row.confidence) })}</small>}
+                  {row.evidence && <small>{t('review.evidence', { value: row.evidence })}</small>}
+                </div>
+                {row.editableKey && (row.editableKey === 'correspondent' || row.editableKey === 'document_type') && metadataOptions ? (
+                  // #420: pick by name, send the Paperless id.
+                  <div data-review-edit>
+                    <SearchableSelect
+                      label={t('review.edit_field', { field: row.label })}
+                      options={metadataOptions[row.editableKey]}
+                      value={parseReviewId(edit[row.editableKey])}
+                      onChange={(id) => setEdit((current) => ({ ...current, [row.editableKey!]: id === null ? '' : String(id) }))}
+                      noneLabel={t('review.select.none')}
+                      noMatchesLabel={t('review.select.no_matches')}
+                      moreLabel={(count) => t('review.select.more', { count })}
+                      placeholder={t('review.select.placeholder')}
+                    />
+                  </div>
+                ) : row.editableKey ? (
+                  <label data-review-edit>
+                    {t('review.edit')}
+                    <input
+                      aria-label={t('review.edit_field', { field: row.label })}
+                      type={row.editableKey === 'created' ? 'date' : 'text'}
+                      value={edit[row.editableKey] ?? ''}
+                      onChange={(event) => {
+                        const value = event.currentTarget.value;
+                        setEdit((current) => ({ ...current, [row.editableKey!]: value }));
+                      }}
+                      placeholder={row.placeholder}
+                    />
+                  </label>
+                ) : null}
+              </div>
             ))}
           </div>
-        </div>
-      )}
+        )}
 
-      {rows.length > 0 && (
-        <div className="metadata-review">
-          {rows.map((row) => (
-            <div className={`metadata-review-row ${row.lowConfidence ? 'low-confidence' : ''}`} key={row.field}>
-              <div>
-                <strong>{row.label}</strong>
-                <small>{t('review.current', { value: row.current ?? t('generic.empty') })}</small>
-              </div>
-              <div>
-                <span>{t('review.suggestion', { value: row.suggested ?? t('generic.empty') })}</span>
-                {row.confidence !== null && <small>{t('review.confidence', { value: formatPercent(row.confidence) })}</small>}
-                {row.evidence && <small>{t('review.evidence', { value: row.evidence })}</small>}
-              </div>
-              {row.editableKey && (row.editableKey === 'correspondent' || row.editableKey === 'document_type') && metadataOptions ? (
-                // #420: pick by name, send the Paperless id.
-                <div data-review-edit>
-                  <SearchableSelect
-                    label={t('review.edit_field', { field: row.label })}
-                    options={metadataOptions[row.editableKey]}
-                    value={parseReviewId(edit[row.editableKey])}
-                    onChange={(id) => setEdit((current) => ({ ...current, [row.editableKey!]: id === null ? '' : String(id) }))}
-                    noneLabel={t('review.select.none')}
-                    noMatchesLabel={t('review.select.no_matches')}
-                    moreLabel={(count) => t('review.select.more', { count })}
-                    placeholder={t('review.select.placeholder')}
-                  />
-                </div>
-              ) : row.editableKey ? (
-                <label data-review-edit>
-                  {t('review.edit')}
-                  <input
-                    aria-label={t('review.edit_field', { field: row.label })}
-                    type={row.editableKey === 'created' ? 'date' : 'text'}
-                    value={edit[row.editableKey] ?? ''}
-                    onChange={(event) => {
-                      const value = event.currentTarget.value;
-                      setEdit((current) => ({ ...current, [row.editableKey!]: value }));
-                    }}
-                    placeholder={row.placeholder}
-                  />
-                </label>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      )}
+        {warnings.length > 0 && (
+          <div className="review-warnings">
+            {warnings.map((warning) => (
+              <span key={warning}><AlertTriangle size={14} /> {warning}</span>
+            ))}
+          </div>
+        )}
 
-      {warnings.length > 0 && (
-        <div className="review-warnings">
-          {warnings.map((warning) => (
-            <span key={warning}><AlertTriangle size={14} /> {warning}</span>
-          ))}
-        </div>
-      )}
+        {item.debug_context && <DebugContextDetails context={item.debug_context} />}
 
-      <DebugContextDetails context={item.debug_context} />
-
-      <details>
-        <summary>{t('review.raw_patch')}</summary>
-        <pre>{JSON.stringify(item.edited_patch ?? item.suggested_patch, null, 2)}</pre>
-      </details>
+        <details>
+          <summary>{t('review.raw_patch')}</summary>
+          <pre>{JSON.stringify(item.edited_patch ?? item.suggested_patch, null, 2)}</pre>
+        </details>
+        {hasEdits && <p className="review-unsaved" role="status">{t('review.unsaved', { action: t('review.apply_edited') })}</p>}
+      </div>
 
       <footer>
-        <button title={t('review.approve')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={approve} data-review-action="approve" aria-keyshortcuts="a">
+        <button className={hasEdits ? undefined : 'primary-button'} title={t('review.approve')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={approve} data-review-action="approve" aria-keyshortcuts="a">
           <Check size={16} /> {t('review.approve')}
         </button>
         {patch && Object.keys(edit).length > 0 && (
-          <button title={t('review.apply_edited')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={() => void applyEdited()}>
+          <button className={hasEdits ? 'primary-button' : undefined} title={t('review.apply_edited')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={() => void applyEdited()}>
             <Save size={16} /> {t('review.apply_edited')}
           </button>
         )}

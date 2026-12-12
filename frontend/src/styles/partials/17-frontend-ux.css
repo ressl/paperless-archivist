@@ -27,6 +27,8 @@
   gap: var(--space-3);
   width: min(480px, 100%);
   max-height: calc(100vh - 2 * var(--space-4));
+  max-height: calc(100dvh - 2 * var(--space-4));
+  overscroll-behavior: contain;
   overflow: auto;
   padding: var(--space-5);
   border: 1px solid var(--line-strong);
@@ -134,12 +136,18 @@
   position: sticky;
   bottom: 0;
   z-index: 5;
-  margin-top: var(--space-3);
-  padding: var(--space-3) var(--space-4);
+  justify-content: space-between;
+  padding: 12px 16px max(12px, env(safe-area-inset-bottom));
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
   box-shadow: var(--shadow-md);
+}
+
+.settings-validation-summary {
+  flex-basis: 100%;
+  max-height: 20dvh;
+  overflow-y: auto;
 }
 
 .settings-save-state {

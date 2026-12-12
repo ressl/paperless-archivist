@@ -4,14 +4,15 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .primary-button {
   border-color: var(--accent-bg);
   background: var(--accent-bg);
   color: var(--on-accent);
-  font-weight: 700;
+  font-weight: 620;
 }
 
 .secondary-button {
@@ -24,17 +25,16 @@
 .table-wrap {
   overflow: auto;
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
   background: var(--surface);
-}
-
-.compact-table table {
-  min-width: 780px;
 }
 
 .row-actions {
   display: flex;
   gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
 }
 
 .status {
@@ -47,7 +47,7 @@
   background: var(--surface-3);
   color: var(--ink-2);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 620;
 }
 
 .status svg {
@@ -73,3 +73,122 @@
   background: var(--brass-soft);
   color: var(--brass);
 }
+
+/* Data tables keep a single set of controls and headers at all widths.
+   data-label repeats the localised column heading in a stacked row. */
+.data-table { container: records / inline-size; }
+.data-table :is(th, td) { padding: 12px; }
+.data-table .status { overflow-wrap: normal; }
+.data-table th { font-size: 12px; font-weight: 650; }
+.data-table tbody td:first-child { font-weight: 600; }
+.data-table.sortable-table :is(th, td) { padding: 11px 7px; font-size: 12px; }
+.data-table.sortable-table thead button { text-align: start; color: var(--muted); font-size: 12px; font-weight: 600; }
+.data-table.sortable-table th[aria-sort] button { color: var(--teal-fg); }
+.data-table.sortable-table td:not(:first-child) { font-variant-numeric: tabular-nums; }
+
+@container records (max-width: 860px) {
+  .data-table :is(table, tbody, tr, td) { display: block; }
+  .data-table table { width: 100%; }
+  .data-table thead th:not(:has(button)) {
+    position: absolute;
+    clip-path: inset(50%);
+    height: 1px;
+    width: 1px;
+    overflow: hidden;
+    padding: 0;
+  }
+
+  .data-table thead { display: block; }
+  .data-table thead tr:has(button) {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+    padding: 10px;
+  }
+
+  .data-table thead tr th { padding: 0; border: 0; }
+  .data-table thead tr th button {
+    background: var(--surface);
+    min-height: 32px;
+    padding: 5px 9px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+  }
+  .data-table thead th[aria-sort] button { border-color: var(--teal-border); background: var(--teal-soft); }
+
+  .data-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px 24px;
+    padding: 16px;
+  }
+  .data-table tbody tr + tr { border-top: 1px solid var(--line); }
+  .data-table tbody tr td { padding: 0; border: 0; }
+  .data-table tbody td[data-label] {
+    display: flex;
+    gap: 10px;
+    justify-content: space-between;
+    align-items: center;
+    text-align: end;
+    font-size: var(--font-size-sm);
+  }
+
+  .data-table tbody td[data-label]::before {
+    content: attr(data-label);
+    content: attr(data-label) / "";
+    color: var(--muted);
+    font-weight: 500;
+    text-align: start;
+    flex: none;
+    max-width: 46%;
+    font-size: var(--font-size-xs);
+  }
+  .data-table td[colspan], .data-table td:first-child { grid-column: 1 / -1; }
+  .data-table tbody td:empty { display: none; }
+}
+
+@container records (480px <= width <= 860px) {
+  .data-table tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* The stage matrix sits beside the live panel. Keep its metrics close together. */
+@container records (540px <= width <= 860px) {
+  .stage-matrix-table tbody tr { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .stage-matrix-table tbody td[data-label]:not(:first-child) {
+    flex-direction: column;
+    align-items: start;
+    gap: 3px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .stage-matrix-table tbody td[data-label]::before { max-width: none; }
+}
+
+/* Info panels live outside scrolling cards and are positioned by InfoTooltip. */
+.tooltip-shell { display: inline-flex; flex: 0 0 auto; }
+
+.info-tooltip {
+  position: fixed;
+  z-index: 80;
+  display: grid;
+  gap: 8px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  width: min(350px, calc(100% - 24px));
+  padding: 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  color: var(--ink-2);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.info-tooltip.compact { width: min(280px, calc(100% - 24px)); }
+.info-tooltip code { color: var(--teal-fg); font-weight: 700; }
+.info-tooltip em { color: var(--info); font-style: normal; font-weight: 700; }
+.info-tooltip ul { display: grid; gap: 4px; margin: 0; padding-left: 16px; }

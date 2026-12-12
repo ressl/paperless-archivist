@@ -2,7 +2,7 @@
 
 .cost-panel-grid {
   display: grid;
-  grid-template-columns: minmax(220px, 280px) 1fr;
+  grid-template-columns: minmax(0, 280px) minmax(0, 1fr);
   gap: 14px;
   align-items: stretch;
 }
@@ -45,12 +45,12 @@
   margin-top: 8px;
   padding: var(--space-1);
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.6);
+  background: var(--surface-2);
 }
 
 .cost-sparkline span {
   flex: 1;
-  min-width: 2px;
+  min-width: 0;
   background: var(--teal);
   border-radius: 2px 2px 0 0;
 }
@@ -74,13 +74,6 @@
   list-style: none;
 }
 
-.cost-breakdown-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 4px;
-}
-
 .cost-breakdown-label {
   color: var(--ink);
   font-size: 13px;
@@ -88,6 +81,7 @@
 }
 
 .cost-breakdown-row strong {
+  overflow-wrap: normal;
   color: var(--ink);
 }
 
@@ -104,13 +98,6 @@
   border-radius: inherit;
 }
 
-@media (max-width: 1100px) {
-  /* .live-processing-panel position reset now lives on .dashboard-ops-grid.is-compact */
-  .operations-strip {
-    grid-template-columns: 1fr;
-  }
-}
-
 .dashboard-tabs {
   display: inline-flex;
   flex-wrap: wrap;
@@ -122,7 +109,8 @@
 }
 
 .dashboard-tabs button {
-  min-height: 32px;
+  flex: 1;
+  min-height: 36px;
   padding: 4px 12px;
   border-color: transparent;
   background: transparent;
@@ -147,29 +135,6 @@
   }
 }
 
-@media (max-width: 800px) {
-  .drawer {
-    width: 100vw;
-    padding: 14px;
-  }
-  .dashboard-heading {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .dashboard-heading-actions {
-    justify-content: flex-start;
-  }
-  .health-badge {
-    flex-wrap: wrap;
-  }
-  .health-badge .freshness-indicator {
-    padding-left: 0;
-    border-left: none;
-    margin-left: 0;
-    width: 100%;
-  }
-}
-
 .quality-strip {
   display: grid;
   /* self-wrapping so it never overflows/squishes between breakpoints (was a
@@ -177,6 +142,11 @@
   grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   gap: 10px;
   margin: 12px 0;
+}
+
+@container dashboard (max-width: 730px) {
+  .quality-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .quality-strip div:last-child { grid-column: 1 / -1; }
 }
 
 .quality-strip div {
@@ -202,7 +172,7 @@
 
 .dashboard-ops-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 360px);
+  grid-template-columns: minmax(0, 1fr) clamp(300px, 32%, 385px);
   gap: 14px;
   align-items: start;
   min-width: 0;
@@ -239,7 +209,8 @@
   min-width: 0;
   padding: var(--space-4);
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
   background: var(--surface);
 }
 
@@ -250,6 +221,21 @@
      breaking the whole dashboard. `1 / -1` spans all tracks in any grid. */
   grid-column: 1 / -1;
 }
+
+.job-failure-summary {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.job-failure-summary strong { color: var(--ink); margin-inline-start: 4px; }
 
 .chart-panel h3 {
   margin: 0 0 12px;
@@ -269,9 +255,8 @@
   padding: var(--space-4);
 }
 
-.live-processing-panel > header,
-.live-summary,
-.live-job {
+.live-processing-panel > header {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -286,20 +271,36 @@
 
 .live-summary {
   display: grid;
-  /* self-wrapping so it never overflows the narrow live panel on phones
-     (was a rigid repeat(3, 1fr)) */
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  grid-template-columns: repeat(3, minmax(min-content, 1fr));
+  overflow-wrap: normal;
 }
 
 .live-summary div {
   display: grid;
   gap: var(--space-1);
-  padding: 10px;
+  padding: 10px 7px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface);
 }
 
+.live-summary span,
+.live-processing-panel > header > div span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.live-job {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px 8px;
+}
+
+.live-job > div span, .live-job small { font-size: 12px; color: var(--muted); }
+.live-job small { grid-column: 1 / -1; }
+.live-job > .status { max-width: 116px; }
 .live-summary strong {
   color: var(--ink);
   font-size: 20px;
@@ -335,8 +336,8 @@
 }
 
 .live-job small,
-.live-event span,
-.live-failure span,
+.live-event > span,
+.live-failure > span,
 .live-failure small {
   display: block;
   margin-top: 4px;
@@ -363,6 +364,7 @@
 
 .failure-heading .status {
   flex: 0 0 auto;
+  max-width: 48%;
 }
 
 .empty-state.compact {
@@ -374,3 +376,71 @@
 .dashboard-queue-actions {
   padding-top: 2px;
 }
+
+/* Statistics */
+.statistics-page { container: statistics / inline-size; }
+
+.statistics-filters {
+  display: grid;
+  align-items: end;
+  gap: 12px 16px;
+  grid-template-columns: minmax(252px, 1.6fr) repeat(2, minmax(146px, 1fr)) minmax(252px, 1.2fr);
+}
+
+.statistics-filters .range-tabs { background: var(--surface-2); box-shadow: none; }
+.statistics-filters .range-tabs button { padding-inline: 4px; min-height: 31px; font-size: 12px; }
+.statistics-filters .range-tabs button:not(.active) { background: transparent; white-space: normal; }
+.statistics-filters .range-tabs .active { background: var(--accent-bg); color: var(--on-accent); }
+.statistics-filters input { height: 39px; }
+.statistics-summary {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.statistics-kpis { display: grid; gap: 12px; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+.statistics-kpis .metric { border-radius: var(--radius-lg); align-content: space-between; min-width: 0; }
+.statistics-kpis .metric span { font-weight: 550; }
+.statistics-kpis .metric strong { font-size: clamp(20px, 2cqi, 26px); letter-spacing: -.03em; line-height: 1.25; }
+
+@container statistics (max-width: 1040px) {
+  .statistics-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@container statistics (max-width: 900px) {
+  .statistics-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .statistics-filters .form-field:has(.range-tabs) { grid-column: 1 / -1; }
+}
+
+@container statistics (max-width: 540px) {
+  .statistics-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .statistics-kpis .metric, .statistics-filters { padding: 12px; }
+  .statistics-filters { gap: 10px; }
+  .statistics-filters input { padding-inline: 5px; font-size: 13px; }
+  .statistics-kpis .metric span, .statistics-summary { font-size: 12px; }
+}
+
+@container statistics (max-width: 330px) {
+  .statistics-filters { grid-template-columns: minmax(0, 1fr); }
+}
+
+.recharts-cartesian-axis-tick-value { fill: var(--muted); }
+.recharts-cartesian-axis-line, .recharts-cartesian-axis-tick-line, .recharts-cartesian-grid line { stroke: var(--line); }
+.recharts-tooltip-cursor { fill: var(--surface-3); stroke: var(--line-strong); }
+.recharts-wrapper .recharts-default-tooltip {
+  background: var(--surface) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  max-width: min(290px, calc(100vw - 80px));
+  white-space: normal !important;
+}
+
+.recharts-default-tooltip .recharts-tooltip-label { font-size: 13px; font-weight: 650; }
+.recharts-tooltip-wrapper { z-index: 2; }
+.recharts-wrapper .recharts-default-legend { line-height: 1.8; }
+.recharts-wrapper .recharts-legend-item { white-space: nowrap; }
+.recharts-wrapper .recharts-cartesian-axis-tick { font-size: 11.5px; }

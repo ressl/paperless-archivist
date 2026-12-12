@@ -1,3 +1,4 @@
+import { Languages } from 'lucide-react';
 import { useI18n } from '../i18n/I18nProvider';
 
 export function LanguageSelector({ compact }: { compact?: boolean }) {
@@ -6,6 +7,7 @@ export function LanguageSelector({ compact }: { compact?: boolean }) {
   const selectedOption = localeOptions.find((option) => option.tag === selectedBase);
   return (
     <label className={`language-selector${compact ? ' compact' : ''}`}>
+      {!compact && <Languages size={17} aria-hidden="true" />}
       <span>{t('language.selector.label')}</span>
       <select
         value={selectedOption?.tag ?? selectedBase}

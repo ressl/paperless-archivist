@@ -146,6 +146,40 @@ describe('<SettingsPage> unsaved-changes guard (#423)', () => {
     vi.mocked(api.saveSettings).mockClear();
   });
 
+  it('offers a retry after a failed load and only shows the form with loaded settings', async () => {
+    const { SettingsPage } = await import('./SettingsPage');
+    vi.mocked(api.settings).mockRejectedValueOnce(new Error('offline'));
+    render(
+      <I18nProvider>
+        <UnsavedChangesProvider>
+          <SettingsPage setError={() => undefined} />
+        </UnsavedChangesProvider>
+      </I18nProvider>
+    );
+    const error = await screen.findByRole('alert');
+    expect(screen.queryByRole('group', { name: 'Paperless' })).toBeNull();
+    fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+    const paperless = await screen.findByRole('group', { name: 'Paperless' });
+    expect(within(paperless).getByRole('textbox', { name: /^Base URL/ })).toHaveValue('http://localhost:8000');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(dispatchBeforeUnload()).toBe(false);
+  });
+
+  it('keeps unsaved edits and the navigation guard when changing categories', async () => {
+    const { baseUrl } = await renderWithNavigation();
+    const edited = 'https://edited.example.test';
+    fireEvent.change(baseUrl, { target: { value: edited } });
+    const models = screen.getByRole('button', { name: 'AI & models' });
+    fireEvent.click(models);
+    expect(models).toHaveAttribute('aria-pressed', 'true');
+    expect(baseUrl).not.toBeVisible();
+    expect(dispatchBeforeUnload()).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'All' }));
+    expect(baseUrl).toBeVisible();
+    expect(baseUrl).toHaveValue(edited);
+    expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+
   it('navigates away immediately when nothing changed', async () => {
     await renderWithNavigation();
     expect(screen.getByText('All changes saved')).toBeInTheDocument();

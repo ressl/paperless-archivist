@@ -2,6 +2,9 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import { I18nProvider } from '../i18n/I18nProvider';
+import { api } from '../api/client';
+import { KpiRow } from './KpiRow';
+import { ProviderTable } from './ProviderTable';
 import type { Counts, DashboardLiveStatus, DashboardStats, Permissions } from '../api/client';
 
 expect.extend(toHaveNoViolations);
@@ -153,6 +156,7 @@ describe('<Dashboard> render smoke', () => {
   });
 
   afterEach(() => {
+    window.localStorage.removeItem('dashboard.range');
     vi.restoreAllMocks();
   });
 
@@ -162,6 +166,63 @@ describe('<Dashboard> render smoke', () => {
     // since the heading is static).
     const heading = await findByText(/Operations|Dashboard/i, undefined, { timeout: 5000 });
     expect(heading).toBeTruthy();
+  });
+
+  it('keeps failed jobs distinct from document errors and omits comparisons for all time', async () => {
+    const stats: DashboardStats = {
+      ...dashboardFixture.stats,
+      available_ranges: [...dashboardFixture.stats.available_ranges, { key: 'all', label: 'All time' }],
+      comparison: { ...dashboardFixture.stats.comparison, jobs_failed_delta: -6 },
+      throughput_series: [4, 5].map((jobs_failed, index) => ({
+        bucket: `2026-05-16T0${index}:00:00Z`, label: String(index), jobs_failed,
+        jobs_created: 10, jobs_succeeded: 5, runs_created: 0, runs_failed: 0, runs_succeeded: 0
+      }))
+    };
+    vi.mocked(api.dashboard)
+      .mockResolvedValueOnce({ ...dashboardFixture, stats })
+      .mockResolvedValueOnce({ ...dashboardFixture, stats: { ...stats, selected_range: 'all' } });
+    const { container, getByRole, findByText } = await renderDashboard();
+    const failures = (await findByText('Failed documents')).closest('.kpi-tile');
+    expect(failures?.querySelector('strong')).toHaveTextContent('3');
+    expect(failures?.querySelector('.delta')).toBeNull();
+    expect(container.querySelector('.job-failure-summary')).toHaveTextContent('Jobs failed 9');
+    expect(container.querySelector('.job-failure-summary .delta')).toHaveTextContent('-6 vs previous');
+    fireEvent.click(getByRole('button', { name: 'All' }));
+    await waitFor(() => expect(container.querySelector('.job-failure-summary')).toHaveTextContent('Jobs failed 9'));
+    expect(container.querySelector('.job-failure-summary .delta, .kpi-grid .delta')).toBeNull();
+  });
+
+  it('does not present the last range as the new range when loading fails', async () => {
+    const { findByText, container, getByRole } = await renderDashboard();
+    await findByText('1,200');
+    vi.mocked(api.dashboard).mockRejectedValueOnce(new Error('No data for this range'));
+    const week = getByRole('button', { name: '7d' });
+    fireEvent.click(week);
+    expect(week).toHaveAttribute('aria-pressed', 'true');
+    await waitFor(() => expect(container.querySelector('.state-block')).toHaveTextContent(/out of date/i));
+    expect(container.querySelector('.kpi-grid')).toBeNull();
+    expect(container.querySelector('.health-score')).toBeNull();
+
+    fireEvent.click(getByRole('button', { name: '24h' }));
+    expect(await findByText('1,200')).toBeVisible();
+  });
+
+  it('shows the last job update rather than treating it as a start time', async () => {
+    const job: DashboardLiveStatus['active_jobs'][number] = {
+      id: 'job', run_id: 'run', trace_id: 'trace', paperless_document_id: 42, stage: 'ocr',
+      status: 'running', attempts: 1, max_attempts: 3, updated_at: new Date(Date.now() - 120_000).toISOString()
+    };
+    vi.mocked(api.dashboardLive).mockResolvedValueOnce({
+      ...liveFixture,
+      active_jobs: [job],
+      llm: { state: 'running', title: 'LLM processing active', description: '', last_event_at: job.updated_at },
+      paperless: { state: 'error', title: 'Paperless', description: 'Sync incomplete', last_event_at: job.updated_at }
+    });
+    const { findByText, container } = await renderDashboard();
+    expect(await findByText('OCR for document #42')).toBeVisible();
+    expect(container.querySelector('.live-job time')).toHaveAttribute('datetime', job.updated_at);
+    expect(container.querySelector('.live-job')).toHaveTextContent('Updated 2m ago');
+    expect(await findByText('Sync incomplete')).toBeVisible();
   });
 
   it('has no axe violations once the fixture has loaded', async () => {
@@ -265,5 +326,40 @@ describe('<Dashboard> render smoke', () => {
       }
     });
     expect(results).toHaveNoViolations();
+  });
+});
+
+describe('dashboard metric labels', () => {
+  it('only shows 100% when the last document is complete, and no ratio for an empty archive', () => {
+    const view = (complete: number, total = 1200) => (
+      <I18nProvider>
+        <KpiRow stats={dashboardFixture.stats} counts={{ ...dashboardFixture.counts, total_documents: total, complete }} range="24h" />
+      </I18nProvider>
+    );
+    const { container, rerender } = render(view(1199));
+    const ring = container.querySelector('.completion-ring');
+    expect(ring).toHaveTextContent('<100%');
+    rerender(view(1200));
+    expect(ring).toHaveTextContent(/Completion 100%$/);
+    rerender(view(0, 0));
+    expect(ring).not.toHaveTextContent('%');
+  });
+
+  it('describes latency using the actual request average and exposes column sort direction', () => {
+    const usage = [{
+      provider: 'Test', model: 'small', stage: 'metadata', request_count: 5,
+      avg_duration_ms: 4360, p95_duration_ms: 7000, latency_history: [3700, null, 7000],
+      input_tokens: 100, output_tokens: 50, feedback_count: 0, positive_feedback: 0, negative_feedback: 0
+    }];
+    const { getByRole } = render(<I18nProvider><ProviderTable usage={usage} /></I18nProvider>);
+    const chart = getByRole('img', { name: /^Avg: 4\.4\ss$/ });
+    expect(chart.title).toBe(chart.getAttribute('aria-label'));
+    const requests = getByRole('columnheader', { name: 'Requests' });
+    expect(requests).toHaveAttribute('aria-sort', 'descending');
+    fireEvent.click(getByRole('button', { name: 'Requests' }));
+    expect(requests).toHaveAttribute('aria-sort', 'ascending');
+    fireEvent.click(getByRole('button', { name: 'Avg' }));
+    expect(requests).not.toHaveAttribute('aria-sort');
+    expect(getByRole('columnheader', { name: 'Avg' })).toHaveAttribute('aria-sort', 'descending');
   });
 });

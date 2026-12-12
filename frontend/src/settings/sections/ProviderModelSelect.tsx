@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from 'react';
-import { Info, RefreshCw } from 'lucide-react';
+import { InfoTooltip } from '../../lib/ui';
+import { RefreshCw } from 'lucide-react';
 import type { ModelCatalogEntry } from '../../api/client';
 import { useI18n } from '../../i18n/I18nProvider';
 import hardwareRecommendations from '../../hardwareRecommendations.json';
@@ -70,6 +70,7 @@ export function ProviderModelSelect({
       <div className="model-select-row">
         <select
           value={value}
+          title={options.find((option) => option.value === value)?.label ?? value}
           aria-label={`${provider.name} ${capability} model`}
           onChange={(event) => onChange(event.target.value)}
         >
@@ -121,63 +122,17 @@ function OllamaModelStatus({
 }
 
 function HardwareRecommendationInfo() {
-  const [open, setOpen] = useState(false);
-  const wrapperRef = useRef<HTMLSpanElement | null>(null);
-  const tooltipId = useId();
-
-  useEffect(() => {
-    if (!open) return undefined;
-    const closeOnOutsidePointer = (event: PointerEvent) => {
-      if (wrapperRef.current && !wrapperRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('pointerdown', closeOnOutsidePointer);
-    document.addEventListener('keydown', closeOnEscape);
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutsidePointer);
-      document.removeEventListener('keydown', closeOnEscape);
-    };
-  }, [open]);
-
+  const { t } = useI18n();
   if (!recommendationProfile) return null;
 
   return (
-    <span
-      className="tooltip-shell"
-      ref={wrapperRef}
-      onMouseEnter={() => setOpen(true)}
-      onMouseLeave={() => setOpen(false)}
-    >
-      <button
-        className="info-button"
-        type="button"
-        aria-label={`Hardware recommendation for ${recommendationProfile.label}`}
-        aria-describedby={open ? tooltipId : undefined}
-        aria-expanded={open}
-        onFocus={() => setOpen(true)}
-        onClick={(event) => {
-          event.preventDefault();
-          setOpen((current) => !current);
-        }}
-      >
-        <Info size={16} />
-      </button>
-      {open && (
-        <span className="hardware-tooltip" id={tooltipId} role="tooltip">
-          <strong>{recommendationProfile.title}</strong>
-          {recommendationProfile.items.map((item) => (
-            <span key={item.label}>
-              <b>{item.label}:</b> <code>{item.model}</code>
-            </span>
-          ))}
+    <InfoTooltip label={t('settings.hardware_recommendation', { label: recommendationProfile.label })}>
+      <strong>{recommendationProfile.title}</strong>
+      {recommendationProfile.items.map((item) => (
+        <span key={item.label}>
+          <b>{item.label}:</b> <code>{item.model}</code>
         </span>
-      )}
-    </span>
+      ))}
+    </InfoTooltip>
   );
 }

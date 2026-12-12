@@ -59,6 +59,24 @@ describe('<Prompts> activate keeps unsaved edits', () => {
     seedPrompts();
   });
 
+  it('opens the active version after retrying a failed load without offering a blank draft', async () => {
+    const { Prompts } = await import('./Prompts');
+    const { api } = await import('../api/client');
+    vi.mocked(api.prompts).mockRejectedValueOnce(new Error('offline'));
+    render(
+      <I18nProvider>
+        <Prompts setError={() => undefined} />
+      </I18nProvider>
+    );
+    const error = await screen.findByRole('alert');
+    expect(error).toHaveTextContent('Could not load prompts');
+    expect(screen.queryByRole('textbox')).toBeNull();
+    fireEvent.click(within(error).getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByDisplayValue('original v2 content')).toBeVisible();
+    expect(screen.getByRole('combobox', { name: 'Version' })).toHaveValue('p2');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
   it('does not discard a dirty editor when "Activate Selected" reloads (#314)', async () => {
     const { Prompts } = await import('./Prompts');
     render(

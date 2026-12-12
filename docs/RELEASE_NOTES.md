@@ -10,6 +10,22 @@
 
 _No changes yet._
 
+## v1.21.0 — A clearer, responsive workspace
+
+- Reorganised navigation, dashboard metrics and service status. The new light
+  and dark themes cover all pages, including sign-in. Tables adapt to small
+  screens, and mobile chat keeps conversation controls within reach.
+- Separated document errors from failed jobs, corrected time ranges and
+  latency reporting, and made progress rounding and chart labels clearer.
+- Improved inventory filters, review editing, prompt comparisons and settings
+  navigation. Switching settings groups preserves unsaved changes.
+- Added clearer loading, retry and stale-data states, keyboard navigation,
+  accessible labels and translations across the seven interface languages.
+
+Upgrade the API and worker together. There are no new database migrations
+or configuration changes from v1.20.0. Reload open browser tabs to load the
+new assets. To roll back, redeploy both services at v1.20.0 and reload the page.
+
 ## v1.20.0 — Reliable document processing and review recovery
 
 - Review retries now preserve manual edits and distinguish separate attempts

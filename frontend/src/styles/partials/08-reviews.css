@@ -1,78 +1,162 @@
-/* Review queue: review cards, metadata rows, warnings, debug context. */
-
-.review-list {
-  display: grid;
-  gap: var(--space-3);
-}
+/* Review queue. Keep the document and its proposed changes together. */
+.reviews-page { container: reviews / inline-size; }
+.review-toolbar .field-hint:first-of-type { margin-left: auto; }
+.review-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 
 .review-item {
   display: grid;
-  gap: var(--space-3);
-  padding: 14px;
+  grid-template-columns: clamp(108px, 13cqi, 160px) minmax(0, 1fr);
+  grid-template-areas:
+    "title title"
+    "preview content"
+    "actions actions";
+  align-items: start;
+  gap: 16px 20px;
+  padding: clamp(14px, 2.1cqi, 24px);
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
   background: var(--surface);
+  box-shadow: var(--shadow-sm);
+  scroll-margin: 16px;
 }
 
-/* Target of a /reviews/<id> deep link (#424). */
 .review-item--focused {
   border-color: var(--teal);
   box-shadow: 0 0 0 2px var(--teal-soft);
 }
 
-.review-item:focus {
-  outline: 2px solid var(--info);
-  outline-offset: 2px;
-}
+.review-item:focus { outline: 2px solid var(--info); outline-offset: 2px; }
+.review-item:has(> header input:checked) { border-color: var(--teal); }
+.review-item > header { grid-area: title; }
+.review-item > header label { align-items: start; gap: 12px; cursor: pointer; }
+.review-item > header label input { margin-top: 4px; }
+.review-item > header strong { font-size: 16px; color: var(--ink); font-weight: 650; }
 
-.review-item header,
-.review-item footer {
+.review-document-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
+  gap: 8px;
+  margin-top: 3px;
+  font-size: 12px;
+  color: var(--muted);
 }
 
+.review-document-meta span:last-child {
+  color: var(--teal-fg);
+  background: var(--teal-soft);
+  padding: 1px 7px;
+  border-radius: 5px;
+}
+
+.review-content {
+  grid-area: content;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.review-item footer {
+  grid-area: actions;
+  display: flex;
+  align-items: stretch;
+  flex-wrap: wrap;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+}
+
+.review-item footer [data-review-action=reject] { margin-left: auto; color: var(--danger); }
+.review-item summary { cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 550; }
 .review-item pre {
-  margin: 0;
+  margin: 8px 0 0;
   max-height: 280px;
   overflow: auto;
-  padding: var(--space-3);
+  white-space: pre-wrap;
+  font-size: 12px;
+  padding: 12px;
   border-radius: var(--radius-md);
-  background: var(--surface-2);
+  background: var(--code-bg);
   color: var(--ink);
+}
+
+.review-unsaved {
+  margin: 0;
+  color: var(--warning-text);
+  background: var(--warning-bg);
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  padding: 8px 12px;
 }
 
 .metadata-review {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
 }
 
 .metadata-review-row {
   display: grid;
-  grid-template-columns: minmax(160px, 0.8fr) minmax(220px, 1.2fr) minmax(180px, 1fr);
-  gap: var(--space-3);
+  grid-template-columns: minmax(0, .85fr) minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 12px 18px;
   align-items: start;
-  padding: 10px;
+  padding: 16px;
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: #f8fbfb;
+  border-radius: 10px;
+  background: var(--surface-2);
 }
 
 .metadata-review-row.low-confidence {
-  border-color: #e7bb5f;
-  background: #fff8e8;
+  border-color: var(--low-confidence-border);
+  background: var(--low-confidence-bg);
 }
 
-.metadata-review-row div,
-.metadata-review-row label {
+.metadata-review-row > div, .metadata-review-row label {
   display: grid;
-  gap: var(--space-1);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
 }
 
-.metadata-review-row small {
-  color: var(--ink-2);
+.metadata-review-row small { color: var(--muted); font-size: 12px; }
+.metadata-review-row > :nth-child(2):last-child { grid-column: span 2; }
+
+@container reviews (max-width: 920px) {
+  .metadata-review-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .metadata-review-row > [data-review-edit] { grid-column: 1 / -1; }
+  .metadata-review-row > :nth-child(2):last-child { grid-column: auto; }
+  .review-item footer button { flex: auto; }
+  .review-item footer [data-review-action=reject] { margin-left: 0; }
 }
+
+@container reviews (max-width: 670px) {
+  .review-toolbar .field-hint:first-of-type { margin-left: 0; }
+  .review-toolbar .review-batch:disabled { display: none; }
+  .review-item {
+    grid-template-areas:
+      "title preview"
+      "content content"
+      "actions actions";
+    grid-template-columns: minmax(0, 1fr) 84px;
+    gap: 12px;
+  }
+
+  .review-item > header strong { font-size: 14px; }
+  .review-item .review-preview { justify-items: center; }
+  .review-item .review-preview img { max-height: 94px; }
+  .review-item footer {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-top: 12px;
+  }
+  .review-item footer button { padding: 7px; font-size: 12px; min-height: 42px; }
+  .review-item footer button:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+
+@container reviews (max-width: 490px) {
+  .metadata-review-row { grid-template-columns: minmax(0, 1fr); padding: 12px; }
+}
+
 
 .review-warnings {
   display: flex;
@@ -97,10 +181,10 @@
   align-items: flex-start;
   gap: var(--space-2);
   padding: 10px 12px;
-  border: 1px solid #d97706;
+  border: 1px solid var(--conflict-border);
   border-radius: var(--radius-md);
-  background: #fff7ed;
-  color: #9a3412;
+  background: var(--conflict-bg);
+  color: var(--conflict-fg);
   font-size: 13px;
   font-weight: 700;
 }
@@ -118,7 +202,7 @@
 }
 
 .debug-context.compact {
-  min-width: 260px;
+  min-width: 0;
   padding: 0;
   border: 0;
   background: transparent;
@@ -159,7 +243,9 @@
 /* #445: proxied document thumbnail; opens the full preview in a new tab. */
 .review-preview {
   display: inline-grid;
+  grid-area: preview;
   justify-items: start;
+  max-width: 100%;
   gap: var(--space-1);
   width: fit-content;
   color: var(--info);
@@ -170,7 +256,9 @@
 
 .review-preview img {
   display: block;
-  max-width: 160px;
+  max-width: 100%;
+  object-fit: contain;
+  box-shadow: var(--shadow-sm);
   max-height: 220px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);

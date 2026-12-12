@@ -1,5 +1,7 @@
 /* Drawers: shared drawer chrome and the inventory metadata diagnose drawer. */
 
+html:has(.drawer-root, .confirm-dialog-root) { overflow: hidden; }
+
 .drawer-root {
   position: fixed;
   inset: 0;
@@ -17,22 +19,32 @@
   position: absolute;
   top: 0;
   right: 0;
-  width: min(420px, 100vw);
-  height: 100vh;
+  --drawer-inset: clamp(14px, 4vw, 20px);
+  width: min(490px, 100%);
+  height: 100%;
+  height: 100dvh;
   display: grid;
-  grid-template-rows: auto 1fr;
-  gap: var(--space-3);
-  padding: 18px;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--space-4);
+  padding: 0 var(--drawer-inset) max(var(--drawer-inset), env(safe-area-inset-bottom));
   background: var(--surface);
   box-shadow: -8px 0 20px rgba(20, 33, 41, 0.18);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 80px;
 }
 
-.drawer header {
+.drawer > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
   display: flex;
+  gap: 8px;
   justify-content: space-between;
   align-items: center;
-  padding-bottom: 8px;
+  padding: 12px 0;
+  background: var(--surface);
   border-bottom: 1px solid var(--line);
 }
 
@@ -42,8 +54,9 @@
 }
 
 .drawer-close {
-  min-width: 32px;
-  min-height: 32px;
+  flex: 0 0 auto;
+  min-width: 36px;
+  min-height: 36px;
   padding: var(--space-1);
   border-color: transparent;
   background: transparent;
@@ -54,13 +67,19 @@
   color: var(--ink);
 }
 
-.drawer .recovery-panel,
-.drawer .paperless-maintenance-panel {
+.drawer .recovery-panel {
   display: grid;
-  gap: 10px;
-  padding: var(--space-3);
-  border-radius: var(--radius-md);
+  gap: 12px;
+  padding: var(--space-4);
 }
+
+.drawer .toolbar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 172px), 1fr));
+  gap: 8px;
+}
+
+.drawer .toolbar :last-child:nth-child(odd) { grid-column: 1 / -1; }
 
 .drawer-section {
   display: grid;
@@ -83,14 +102,14 @@
   gap: 6px;
 }
 
-.diagnose-drawer {
-  width: min(560px, 100vw);
-}
+.diagnose-drawer,
+.audit-diff-drawer { width: min(570px, 100%); }
 
+.audit-diff-body,
 .diagnose-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
-  overflow-y: auto;
 }
 
 .diagnose-state {
@@ -166,7 +185,7 @@
 
 .diagnose-field-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(var(--tile-default), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-default)), 1fr));
   gap: 10px;
 }
 
@@ -202,6 +221,7 @@
 
 .diagnose-field-card header {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
@@ -233,6 +253,7 @@
 
 .diagnose-raw {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   padding: 10px 12px;
   border: 1px solid var(--line);
@@ -248,7 +269,9 @@
 }
 
 .diagnose-raw pre {
-  margin: 0;
+  margin: 10px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   padding: var(--space-2);
   background: var(--code-bg);
   border-radius: 4px;

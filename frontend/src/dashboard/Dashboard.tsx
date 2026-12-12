@@ -18,6 +18,7 @@ import { defaultDashboardRanges, computeHealthScore } from './helpers';
 import { AlertsBar } from './AlertsBar';
 import { BudgetAlert } from './BudgetAlert';
 import { HealthBadge } from './HealthBadge';
+import { LoadingState } from '../lib/states';
 import { OperationsStrip } from './OperationsStrip';
 import { MaintenanceDrawer } from './MaintenanceDrawer';
 import { KpiRow } from './KpiRow';
@@ -62,7 +63,7 @@ export function Dashboard({
   // See issue #98.
   const canReadRuns = permissions.read_runs;
   const canWriteRuns = permissions.write_runs;
-  const { t, formatNumber, formatPercent, formatRelativeTime: formatRelative } = useI18n();
+  const { t, formatNumber, formatPercent } = useI18n();
   const [range, setRange] = useState<DashboardRange>(() => {
     if (typeof window === 'undefined') return '24h';
     const stored = window.localStorage.getItem('dashboard.range');
@@ -89,7 +90,11 @@ export function Dashboard({
     window.localStorage.setItem('dashboard.drawer_open', String(drawerOpen));
   }, [drawerOpen]);
 
-  const { stats, counts, lastLoadedAt, budget, reload: load, health: statsHealth } = useDashboardStats(range);
+  const { stats: snapshot, counts, lastLoadedAt, budget, reload: load, health: statsHealth } = useDashboardStats(range);
+  // A range switch can still have a pending (or failed) fetch. Never put
+  // the old period's figures under the newly selected period.
+  const waitingForRange = !lastLoadedAt || (snapshot != null && snapshot.selected_range !== range);
+  const stats = waitingForRange ? null : snapshot;
   const { live, recovery, reload: loadLive, reloadRecovery: loadRecovery, setLive, health: liveHealth } = useDashboardLive(canReadRuns);
   // #427: background polls report failures here (inline indicator), not via
   // the global error banner.
@@ -235,7 +240,7 @@ export function Dashboard({
     [onNavigate]
   );
 
-  const healthScore = computeHealthScore(stats, live);
+  const healthScore = pollStale || !stats || !live ? null : computeHealthScore(stats, live);
 
   // #417: actions that queue work in bulk, write to Paperless or hand control
   // to the autopilot ask first, stating count and scope.
@@ -351,38 +356,33 @@ export function Dashboard({
     }
   };
 
+  const livePlaceholder = liveHealth.stale
+    ? <div className="state-block" role="status">{t('dashboard.live.unavailable')}</div>
+    : <LoadingState label={t('dashboard.service.loading')} />;
+
   return (
     <section className="page dashboard-page">
       <div className="dashboard-heading">
         <div className="dashboard-heading-main">
           <PageHeader title={t('dashboard.title')} />
-          <p aria-live="polite">
-            {t('dashboard.last_refresh', { time: lastLoadedAt ? formatRelative(lastLoadedAt) : '-' })}
-          </p>
-          <span role="status" aria-live="polite">
-            {pollStale && (
-              <span className="live-poll-indicator">
-                <WifiOff size={14} aria-hidden="true" /> {t('dashboard.poll.stale')}
-              </span>
-            )}
-          </span>
-          <HealthBadge
-            score={healthScore}
-            generatedAt={stats?.generated_at ?? null}
-            lastLoadedAt={lastLoadedAt}
-          />
+          {pollStale && (live || lastLoadedAt) && (
+            <span role="status" className="live-poll-indicator">
+              <WifiOff size={14} aria-hidden="true" /> {t('dashboard.poll.stale')}
+            </span>
+          )}
         </div>
         <div className="dashboard-heading-actions">
           <div className="range-tabs" role="group" aria-label={t('dashboard.range_label')}>
-            {(stats?.available_ranges ?? defaultDashboardRanges).map((option) => (
+            {(snapshot?.available_ranges.length ? snapshot.available_ranges : defaultDashboardRanges).map((option) => (
               <button
                 key={option.key}
                 type="button"
                 className={range === option.key ? 'active' : ''}
+                title={t(`stats.range.${option.key}`)}
                 aria-pressed={range === option.key}
                 onClick={() => setRange(option.key)}
               >
-                {option.label}
+                {t(`dashboard.range.${option.key}`)}
               </button>
             ))}
           </div>
@@ -408,143 +408,151 @@ export function Dashboard({
             </Button>
           )}
         </div>
+        <HealthBadge
+          score={healthScore}
+          generatedAt={stats?.generated_at ?? lastLoadedAt}
+          lastLoadedAt={lastLoadedAt}
+          stale={pollStale}
+        />
       </div>
 
       <section className="dash-tier">
-        <h3 className="dash-tier-label">{t('dashboard.tier.overview')}</h3>
+        <h3 className="sr-only">{t('dashboard.tier.overview')}</h3>
         <AlertsBar items={live?.needs_attention ?? []} onAction={onAlertAction} />
         <BudgetAlert budget={budget} />
 
-      {/* Primary KPI hierarchy first (issue #237): hero + headline + demoted stats. */}
-        <KpiRow stats={stats} counts={counts} range={range} />
+        {waitingForRange ? (
+          <div className="state-block" role="status">{t(statsHealth.stale ? 'dashboard.poll.stale' : 'stats.loading')}</div>
+        ) : (
+          <KpiRow stats={stats} counts={counts} range={range} />
+        )}
       </section>
 
       <section className="dash-tier">
-        <h3 className="dash-tier-label">{t('dashboard.tier.control')}</h3>
-      {/*
-        Operations controls (autopilot + service status) live in OperationsStrip.
-        The processing-mode segmented control keeps its group label there:
-        aria-label={t('dashboard.auto.processing_mode')} (a11y contract).
-      */}
-      <OperationsStrip
-        live={live}
-        modeBusy={modeBusy}
-        canManageSettings={canManageSettings}
-        onModeChange={requestModeChange}
-        onPauseChange={(paused) => void run(setModeBusy, setError, () => updateDashboardPause(paused), t)}
-      />
+        <h3 className="sr-only">{t('dashboard.tier.control')}</h3>
+        {live ? (
+          <OperationsStrip
+            live={live}
+            modeBusy={modeBusy}
+            canManageSettings={canManageSettings}
+            onModeChange={requestModeChange}
+            onPauseChange={(paused) => void run(setModeBusy, setError, () => updateDashboardPause(paused), t)}
+          />
+        ) : !waitingForRange && livePlaceholder}
 
-      {canManageSettings && (
-        <MaintenanceDrawer
-          open={drawerOpen}
-          onClose={() => setDrawerOpen(false)}
-          recovery={recovery}
-          consistency={consistency}
-          reconcile={reconcile}
-          recoveryBusy={recoveryBusy}
-          maintenanceBusy={paperlessToolsBusy}
-          onRefreshRecovery={() => void run(setRecoveryBusy, setError, loadRecovery, t)}
-          onRecoverLeases={() => void run(setRecoveryBusy, setError, recoverStaleLeases, t)}
-          onRecoverRuns={() => void run(setRecoveryBusy, setError, recoverStuckRuns, t)}
-          onReleaseScheduled={() => void run(setRecoveryBusy, setError, releaseScheduledRetries, t)}
-          onCheckConsistency={() => void run(setPaperlessToolsBusy, setError, checkPaperlessConsistency, t)}
-          onDryRunReconcile={() => void run(setPaperlessToolsBusy, setError, () => reconcileCompletionTags(true), t)}
-          onApplyReconcile={requestApplyReconcile}
-          queueBusy={busy}
-          onQueueSync={() => void run(setBusy, setError, api.syncPaperless, t).then(refreshStatsQuietly)}
-          onQueueOcr={requestQueueOcr}
-          onQueueFull={requestQueueFull}
-          onRerunFailed={requestRerunFailed}
-        />
-      )}
+        {canManageSettings && (
+          <MaintenanceDrawer
+            open={drawerOpen}
+            onClose={() => setDrawerOpen(false)}
+            recovery={recovery}
+            consistency={consistency}
+            reconcile={reconcile}
+            recoveryBusy={recoveryBusy}
+            maintenanceBusy={paperlessToolsBusy}
+            onRefreshRecovery={() => void run(setRecoveryBusy, setError, loadRecovery, t)}
+            onRecoverLeases={() => void run(setRecoveryBusy, setError, recoverStaleLeases, t)}
+            onRecoverRuns={() => void run(setRecoveryBusy, setError, recoverStuckRuns, t)}
+            onReleaseScheduled={() => void run(setRecoveryBusy, setError, releaseScheduledRetries, t)}
+            onCheckConsistency={() => void run(setPaperlessToolsBusy, setError, checkPaperlessConsistency, t)}
+            onDryRunReconcile={() => void run(setPaperlessToolsBusy, setError, () => reconcileCompletionTags(true), t)}
+            onApplyReconcile={requestApplyReconcile}
+            queueBusy={busy}
+            onQueueSync={() => void run(setBusy, setError, api.syncPaperless, t).then(refreshStatsQuietly)}
+            onQueueOcr={requestQueueOcr}
+            onQueueFull={requestQueueFull}
+            onRerunFailed={requestRerunFailed}
+          />
+        )}
       </section>
 
-      <section className="dash-tier">
-        <h3 className="dash-tier-label">{t('dashboard.tier.analytics')}</h3>
-      {compactLayout && (
-        <div className="dashboard-tabs" role="tablist" aria-label={t('dashboard.title')}>
-          {dashboardTabOrder.map((tab) => (
-            <button
-              key={tab}
-              id={dashboardTabId(tab)}
-              type="button"
-              role="tab"
-              aria-controls={dashboardPanelId(tab)}
-              aria-selected={activeTab === tab}
-              tabIndex={activeTab === tab ? 0 : -1}
-              className={activeTab === tab ? 'active' : ''}
-              ref={(element) => {
-                tabRefs.current[tab] = element;
-              }}
-              onClick={() => setActiveTab(tab)}
-              onKeyDown={(event) => handleTabKeyDown(event, tab)}
-            >
-              {t(`dashboard.tab.${tab}`)}
-            </button>
-          ))}
-        </div>
+      {!waitingForRange && (
+        <section className="dash-tier">
+          <h3 className="dash-tier-label">{t('dashboard.tier.analytics')}</h3>
+          {compactLayout && (
+            <div className="dashboard-tabs" role="tablist" aria-label={t('dashboard.title')}>
+              {dashboardTabOrder.map((tab) => (
+                <button
+                  key={tab}
+                  id={dashboardTabId(tab)}
+                  type="button"
+                  role="tab"
+                  aria-controls={dashboardPanelId(tab)}
+                  aria-selected={activeTab === tab}
+                  tabIndex={activeTab === tab ? 0 : -1}
+                  className={activeTab === tab ? 'active' : ''}
+                  ref={(element) => {
+                    tabRefs.current[tab] = element;
+                  }}
+                  onClick={() => setActiveTab(tab)}
+                  onKeyDown={(event) => handleTabKeyDown(event, tab)}
+                >
+                  {t(`dashboard.tab.${tab}`)}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <ErrorBoundary>
+            <div className={`dashboard-ops-grid${compactLayout ? ' is-compact' : ''}`}>
+              <TrendCharts
+                stats={stats}
+                range={range}
+                compactLayout={compactLayout}
+                activeTab={activeTab}
+                onStageSelect={handleStageSelect}
+              />
+              <div
+                id={compactLayout ? dashboardPanelId('live') : undefined}
+                className={compactLayout && activeTab !== 'live' ? 'is-hidden' : ''}
+                role={compactLayout ? 'tabpanel' : undefined}
+                aria-labelledby={compactLayout ? dashboardTabId('live') : undefined}
+                hidden={compactLayout && activeTab !== 'live'}
+                tabIndex={compactLayout && activeTab === 'live' ? 0 : undefined}
+              >
+                {live ? <LiveProcessingPanel live={live} /> : livePlaceholder}
+              </div>
+            </div>
+          </ErrorBoundary>
+
+          <div
+            id={compactLayout ? dashboardPanelId('activity') : undefined}
+            className={compactLayout && activeTab !== 'activity' ? 'is-hidden' : ''}
+            role={compactLayout ? 'tabpanel' : undefined}
+            aria-labelledby={compactLayout ? dashboardTabId('activity') : undefined}
+            hidden={compactLayout && activeTab !== 'activity'}
+            tabIndex={compactLayout && activeTab === 'activity' ? 0 : undefined}
+          >
+            {live ? <ActivityTimeline live={live} /> : livePlaceholder}
+          </div>
+
+          <div className="quality-strip">
+            <div className="card card--compact">
+              <span>{t('dashboard.quality.review_decisions')}</span>
+              <strong>{formatNumber(stats?.quality.review_decisions ?? 0)}</strong>
+            </div>
+            <div className="card card--compact">
+              <span>{t('dashboard.quality.acceptance')}</span>
+              <strong>{stats?.quality.acceptance_rate == null ? '-' : formatPercent(stats.quality.acceptance_rate)}</strong>
+            </div>
+            <div className="card card--compact">
+              <span>{t('dashboard.quality.edited')}</span>
+              <strong>{formatNumber(stats?.quality.review_edited ?? 0)}</strong>
+            </div>
+            <div className="card card--compact">
+              <span>{t('dashboard.quality.rejected')}</span>
+              <strong>{formatNumber(stats?.quality.review_rejected ?? 0)}</strong>
+            </div>
+            <div className="card card--compact">
+              <span>{t('dashboard.quality.uncertainty')}</span>
+              <strong>{formatNumber(stats?.quality.uncertainty_reviews ?? 0)}</strong>
+            </div>
+          </div>
+
+          <CostPanel stats={stats} range={range} />
+
+          <ProviderTable usage={stats?.provider_usage ?? []} />
+        </section>
       )}
-
-      <ErrorBoundary>
-      <div className={`dashboard-ops-grid${compactLayout ? ' is-compact' : ''}`}>
-        <TrendCharts
-          stats={stats}
-          range={range}
-          compactLayout={compactLayout}
-          activeTab={activeTab}
-          onStageSelect={handleStageSelect}
-        />
-        <div
-          id={compactLayout ? dashboardPanelId('live') : undefined}
-          className={compactLayout && activeTab !== 'live' ? 'is-hidden' : ''}
-          role={compactLayout ? 'tabpanel' : undefined}
-          aria-labelledby={compactLayout ? dashboardTabId('live') : undefined}
-          hidden={compactLayout && activeTab !== 'live'}
-          tabIndex={compactLayout && activeTab === 'live' ? 0 : undefined}
-        >
-          <LiveProcessingPanel live={live} />
-        </div>
-      </div>
-      </ErrorBoundary>
-
-      <div
-        id={compactLayout ? dashboardPanelId('activity') : undefined}
-        className={compactLayout && activeTab !== 'activity' ? 'is-hidden' : ''}
-        role={compactLayout ? 'tabpanel' : undefined}
-        aria-labelledby={compactLayout ? dashboardTabId('activity') : undefined}
-        hidden={compactLayout && activeTab !== 'activity'}
-        tabIndex={compactLayout && activeTab === 'activity' ? 0 : undefined}
-      >
-        <ActivityTimeline live={live} />
-      </div>
-
-      <div className="quality-strip">
-        <div className="card card--compact">
-          <span>{t('dashboard.quality.review_decisions')}</span>
-          <strong>{formatNumber(stats?.quality.review_decisions ?? 0)}</strong>
-        </div>
-        <div className="card card--compact">
-          <span>{t('dashboard.quality.acceptance')}</span>
-          <strong>{stats?.quality.acceptance_rate == null ? '-' : formatPercent(stats.quality.acceptance_rate)}</strong>
-        </div>
-        <div className="card card--compact">
-          <span>{t('dashboard.quality.edited')}</span>
-          <strong>{formatNumber(stats?.quality.review_edited ?? 0)}</strong>
-        </div>
-        <div className="card card--compact">
-          <span>{t('dashboard.quality.rejected')}</span>
-          <strong>{formatNumber(stats?.quality.review_rejected ?? 0)}</strong>
-        </div>
-        <div className="card card--compact">
-          <span>{t('dashboard.quality.uncertainty')}</span>
-          <strong>{formatNumber(stats?.quality.uncertainty_reviews ?? 0)}</strong>
-        </div>
-      </div>
-
-      <CostPanel stats={stats} range={range} />
-
-      <ProviderTable usage={stats?.provider_usage ?? []} />
-      </section>
       {confirmDialog}
     </section>
   );

@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { History } from 'lucide-react';
 import { DashboardLiveStatus } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
-import { formatMs, stageLabel } from '../lib/format';
+import { stageLabel } from '../lib/format';
 
 type TimelineEntry = {
   id: string;
@@ -14,7 +14,7 @@ type TimelineEntry = {
 };
 
 export function ActivityTimeline({ live }: { live: DashboardLiveStatus | null }) {
-  const { t, formatRelativeTime } = useI18n();
+  const { t, formatMs, formatRelativeTime } = useI18n();
   const entries = useMemo<TimelineEntry[]>(() => {
     const llm = (live?.recent_llm_events ?? []).map<TimelineEntry>((event) => ({
       id: `llm-${event.id}`,
@@ -33,7 +33,7 @@ export function ActivityTimeline({ live }: { live: DashboardLiveStatus | null })
       secondary: failure.error_message
     }));
     return [...llm, ...failures].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 30);
-  }, [live, t]);
+  }, [live, t, formatMs]);
   return (
     <section className="activity-timeline">
       <header>

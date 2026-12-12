@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Check, ExternalLink, MessageSquare, Pencil, Send, Trash2, X } from 'lucide-react';
+import { Check, ExternalLink, MessagesSquare, MessageSquare, Pencil, Plus, Send, Trash2, X } from 'lucide-react';
 import { api, DocumentChatMessage, DocumentChatSession, DocumentChatSource } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import { useConfirm } from '../lib/ConfirmDialog';
 import { replaceLocation, routePath } from '../lib/router';
 import { useToast } from '../lib/toast';
 import { Button, PageHeader, localizedErrorMessage, run } from '../lib/ui';
+import { LoadingState, ErrorState } from '../lib/states';
 import { useResource } from '../lib/useResource';
 import { Markdown, safeHttpUrl, type DocumentUrl } from './markdown';
 
@@ -41,6 +42,8 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
   // commits), so sendMessage can tell whether the user switched sessions
   // while its request was in flight. (#272, #286)
   const activeSessionIdRef = useRef<string | null>(null);
+  const [sessionsOpen, setSessionsOpen] = useState(false);
+  const sessionsToggle = useRef<HTMLButtonElement>(null);
   const [sessionTitle, setSessionTitle] = useState(t('chat.default_session_title'));
   const [question, setQuestion] = useState('');
   const [documentIds, setDocumentIds] = useState(initialDocumentIds);
@@ -49,7 +52,6 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
   const startFreshRef = useRef(documentIds !== '');
   const [busy, setBusy] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null);
-  const onError = (err: unknown) => setError(localizedErrorMessage(err, t));
   // Aborts an in-flight stream when the page unmounts; the backend still
   // stores the answer.
   const streamAbortRef = useRef<AbortController | null>(null);
@@ -64,8 +66,7 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
   // post-send refresh after a switch), including their errors. (#286, #444)
   const messagesResource = useResource(
     async (signal) => (activeSessionId ? (await api.chatMessages(activeSessionId, { signal })).items : NO_MESSAGES),
-    [activeSessionId],
-    { onError }
+    [activeSessionId]
   );
   const messages = messagesResource.data ?? NO_MESSAGES;
   // #428: optimistic user message + "thinking" indicator while the answer is
@@ -86,7 +87,6 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
   };
 
   const sessionsResource = useResource((signal) => api.chatSessions({ signal }), [], {
-    onError,
     onSuccess: (data) => {
       if (activeSessionIdRef.current === null && !startFreshRef.current && data.items[0]) selectSession(data.items[0].id);
     }
@@ -107,6 +107,7 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
     updateSessions((current) => [{ id: created.id, title: created.title, created_at: now, updated_at: now }, ...current]);
     startFreshRef.current = false;
     selectSession(created.id);
+    setSessionsOpen(false);
   };
 
   const renameSession = async (sessionId: string, title: string) => {
@@ -204,12 +205,35 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
   }, [activeSessionId]);
 
   const scopedIds = parseDocumentIds(documentIds);
+  const topic = sessions.find((session) => session.id === activeSessionId)?.title || t('chat.new_chat');
 
   return (
     <section className="page chat-page">
-      <PageHeader title={t('chat.title')} />
+      <PageHeader title={t('chat.title')}>
+        <button
+          ref={sessionsToggle}
+          className="chat-sessions-toggle"
+          aria-controls="chat-sessions"
+          aria-expanded={sessionsOpen}
+          onClick={() => setSessionsOpen((open) => !open)}
+        >
+          <MessagesSquare size={16} /> {t('chat.sessions_label')}
+        </button>
+      </PageHeader>
       <div className="chat-layout">
-        <aside className="chat-sessions" aria-label={t('chat.sessions_label')}>
+        <aside
+          id="chat-sessions"
+          className="chat-sessions card"
+          data-open={sessionsOpen}
+          aria-label={t('chat.sessions_label')}
+          onKeyDown={(event) => {
+            if (sessionsOpen && !renaming && event.key === 'Escape') {
+              setSessionsOpen(false);
+              sessionsToggle.current?.focus();
+            }
+          }}
+        >
+          <h3>{t('chat.sessions_label')}</h3>
           <form
             className="chat-session-form"
             onSubmit={(event) => {
@@ -218,7 +242,7 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
             }}
           >
             <input value={sessionTitle} onChange={(event) => setSessionTitle(event.target.value)} aria-label={t('chat.new_chat')} />
-            <Button variant="secondary" icon={<MessageSquare size={16} />} title={t('chat.new_chat')} aria-label={t('chat.new_chat')} disabled={busy} />
+            <Button variant="secondary" icon={<Plus size={18} />} title={t('chat.new_chat')} aria-label={t('chat.new_chat')} disabled={busy} />
           </form>
           <ul className="chat-session-list">
             {sessions.map((session) =>
@@ -259,6 +283,7 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
                     onClick={() => {
                       startFreshRef.current = false;
                       selectSession(session.id);
+                      setSessionsOpen(false);
                     }}
                   >
                     <span>{session.title}</span>
@@ -290,7 +315,11 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
             )}
           </ul>
         </aside>
-        <div className="chat-panel">
+        <div className="chat-panel card">
+          <h3 className="chat-topic">
+            <MessageSquare size={17} aria-hidden="true" />
+            <span>{topic}</span>
+          </h3>
           {/* #428: transcript is a polite live log, so new answers (and the
               thinking indicator) are announced without stealing focus.
               #449: aria-busy while an answer streams, so it is announced
@@ -305,11 +334,23 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
             aria-label={t('chat.transcript')}
             onScroll={onLogScroll}
           >
-            {messages.length === 0 && !showPending && <div className="empty-state">{t('chat.no_messages')}</div>}
+            {sessionsResource.error != null && (
+              <ErrorState compact title={localizedErrorMessage(sessionsResource.error, t)} onRetry={() => void loadSessions()} />
+            )}
+            {messagesResource.error != null && (
+              <ErrorState compact title={localizedErrorMessage(messagesResource.error, t)} onRetry={() => void messagesResource.reload()} />
+            )}
+            {messages.length === 0 && !showPending && !messagesResource.error && !sessionsResource.error && (
+              messagesResource.loading || sessionsResource.loading ? (
+                <LoadingState compact label={t('generic.loading')} />
+              ) : (
+                <div className="empty-state"><MessagesSquare size={32} aria-hidden="true" />{t('chat.no_messages')}</div>
+              )
+            )}
             {messages.map((message) => (
               <article className={`chat-message ${message.role}`} key={message.id}>
                 <header>
-                  <strong>{message.role === 'assistant' ? t('chat.role_assistant') : t('chat.role_user')}</strong>
+                  <strong>{t(`chat.role_${message.role}`)}</strong>
                   {message.model && <span>{message.provider} / {message.model}</span>}
                 </header>
                 {message.role === 'assistant' ? (
@@ -358,13 +399,13 @@ export function DocumentChat({ setError }: { setError: (error: string | null) =>
               void run(setBusy, setError, sendMessage, t);
             }}
           >
+            <label className="wide">
+              {t('chat.question_label')}
+              <textarea rows={2} placeholder={t('chat.placeholder')} value={question} onChange={(event) => setQuestion(event.target.value)} required />
+            </label>
             <label>
               {t('chat.document_ids_label')}
               <input value={documentIds} onChange={(event) => setDocumentIds(event.target.value)} placeholder="12, 98" />
-            </label>
-            <label className="wide">
-              {t('chat.question_label')}
-              <textarea value={question} onChange={(event) => setQuestion(event.target.value)} required />
             </label>
             <Button variant="primary" icon={<Send size={16} />} title={t('chat.send')} disabled={busy || !question.trim()}>
               {pending ? t('chat.sending') : t('chat.send')}

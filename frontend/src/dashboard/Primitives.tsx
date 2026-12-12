@@ -1,20 +1,46 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+
+export function useSortableColumns<Key extends string>(initialKey: Key) {
+  const [sortKey, setSortKey] = useState<Key>(initialKey);
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const changeSort = (key: Key) => {
+    if (key === sortKey) {
+      setSortDir((current) => current === 'desc' ? 'asc' : 'desc');
+    } else {
+      setSortKey(key);
+      setSortDir('desc');
+    }
+  };
+
+  const column = (key: Key, label: string) => {
+    const selected = key === sortKey;
+    const direction = sortDir === 'asc' ? 'ascending' : 'descending';
+    return (
+      <th scope="col" aria-sort={selected ? direction : undefined}>
+        <button type="button" onClick={() => changeSort(key)}>
+          {label}
+          {selected && <span aria-hidden="true">{sortDir === 'asc' ? '▲' : '▼'}</span>}
+        </button>
+      </th>
+    );
+  };
+
+  return { sortKey, sortDir, column };
+}
 
 export function Sparkline({
   data,
   label,
-  format
+  description
 }: {
   data: Array<number | null>;
   label: string;
-  format?: (value: number) => string;
+  description: string;
 }) {
   if (data.length === 0) {
     return <span className="sparkline empty" aria-label={label}>—</span>;
   }
   const max = data.reduce<number>((acc, value) => (value != null && value > acc ? value : acc), 0);
-  const total = data.reduce<number>((acc, value) => acc + (value ?? 0), 0);
-  const description = format ? format(total) : `${total.toFixed(2)}`;
   return (
     <span
       className="sparkline"

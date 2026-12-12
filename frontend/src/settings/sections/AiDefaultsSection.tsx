@@ -40,7 +40,7 @@ export function AiDefaultsSection({
   const catalog: ModelCatalogEntry[] = ai.model_catalog;
   const testing = test?.status === 'running';
   return (
-    <Section title={t('settings.ai_defaults')}>
+    <Section title={t('settings.ai_defaults')} className="ai-defaults">
       <FormField
         label={t('settings.ai.default_provider')}
         htmlFor={ids.provider}
