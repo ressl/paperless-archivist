@@ -323,11 +323,11 @@ export function Reviews({
   return (
     <section className="page reviews-page">
       <header className="page-header">
-        <h2>{t('review.title')}</h2>
+        <h2 id="review-heading">{t('review.title')}</h2>
         <ShortcutHelpButton onClick={() => setHelpOpen(true)} t={t} />
       </header>
       {items.length > 0 && (
-        <div className="toolbar review-toolbar">
+        <div className="toolbar review-toolbar" role="group" aria-labelledby="review-heading">
           <button disabled={items.length === 0} onClick={() => setSelected(allSelected ? [] : items.map((item) => item.id))}>
             <ListChecks size={16} /> {allSelected ? t('review.clear_selection') : t('review.select_all')}
           </button>

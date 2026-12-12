@@ -172,7 +172,24 @@ fn init_tracing(filter: &str) {
         .init();
 }
 
+// Match the tab paths in frontend/src/lib/router.ts. Only inventory and
+// reviews support a detail segment. ServeDir already handles the root.
+fn is_frontend_page(path: &str) -> bool {
+    let mut parts = path.split('/').filter(|s| !s.is_empty());
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("inventory" | "reviews"), _, None)
+            | (
+                Some("statistics" | "chat" | "settings" | "prompts" | "users" | "audit" | "debug"),
+                None,
+                None
+            )
+    )
+}
+
 fn router(state: AppState) -> Router {
+    use tower::ServiceExt as _;
+
     // HSTS is only meaningful (and safe) over TLS; reuse the app's existing
     // "behind TLS" signal so local HTTP dev never emits it. #288
     let cookie_secure = state.config.cookie_secure;
@@ -341,7 +358,15 @@ fn router(state: AppState) -> Router {
 
     let static_dir = state.config.static_dir.clone();
     let spa = ServeDir::new(&static_dir)
-        .not_found_service(ServeFile::new(format!("{static_dir}/index.html")));
+        .not_found_service(ServeFile::new(format!("{static_dir}/index.html")))
+        .map_request(|mut request: Request| {
+            // A known page is a real resource. The fallback alone sends the
+            // same HTML with a 404, including on a browser reload.
+            if is_frontend_page(request.uri().path()) {
+                *request.uri_mut() = axum::http::Uri::from_static("/index.html");
+            }
+            request
+        });
 
     // Rate-limited public auth endpoints. Wrapping them in a sub-router
     // lets us scope the per-IP token bucket strictly to /api/auth/*.
