@@ -4,14 +4,21 @@ Paperless Archivist handles private document metadata and may process document
 content through local or external AI providers. Security reports are taken
 seriously.
 
-## Supported Versions
+## Supported versions
 
-The current supported line is v1.0.x once v1.0.0 is tagged. Pre-GA versions are
-best-effort.
+Use the [latest stable release](https://github.com/ressl/paperless-archivist/releases/latest)
+as the reference for a fix. Reports about older releases and development
+builds are welcome. Include the exact version or commit so the maintainer
+can assess which releases are affected. Backports are evaluated individually.
 
-## Reporting A Vulnerability
+## Report a concern privately
 
-Please report vulnerabilities privately to the project maintainers. Include:
+[Send a private report on GitHub](https://github.com/ressl/paperless-archivist/security/advisories/new)
+or email [Robert Ressl](mailto:rr@ressl.ch) with the subject
+`Paperless Archivist security`. English and German are welcome.
+Keep sensitive details out of public issues, pull requests and comments.
+
+Please include the following if available.
 
 - affected version or commit
 - deployment mode
@@ -21,7 +28,7 @@ Please report vulnerabilities privately to the project maintainers. Include:
 - reproduction steps using example data only
 
 Do not include real document content, API keys, cookies, access tokens, private
-hostnames, or credential URLs in public issues.
+hostnames, or credential URLs in reports or attachments.
 
 ## Security Boundaries
 

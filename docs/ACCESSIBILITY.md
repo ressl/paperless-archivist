@@ -1,6 +1,23 @@
-# Accessibility Audit
+# Accessibility in Paperless Archivist
 
-Status: v1.0 GA audit
+The aim is to let people review documents, change metadata and use settings
+with a keyboard, browser zoom and assistive technology in a desktop or mobile
+browser. Large tables can require horizontal scrolling. A desktop viewport
+gives more room for batch review.
+
+## Report a barrier
+
+[Open an accessibility issue](https://github.com/ressl/paperless-archivist/issues/new?template=accessibility.yml)
+or email [Robert Ressl](mailto:rr@ressl.ch) with the subject
+`Paperless Archivist accessibility`. Describe the view, task and barrier.
+Browser, zoom and assistive technology details are optional. Use invented
+examples and omit document contents, account details and medical information.
+
+## Scope of the original review
+
+The findings below describe the v1.0 release review. Later screens and
+changes may need separate testing. The checklist is a starting point for
+manual checks and does not certify accessibility conformance.
 
 Paperless Archivist is an operational tool. The v1.0 accessibility target is
 usable keyboard navigation, visible focus, labelled inputs, non-crashing
