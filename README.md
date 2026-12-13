@@ -1,4 +1,4 @@
-# Paperless Archivist - AI OCR, Tagging, RAG, and Secure Automation for Paperless-ngx
+# Paperless Archivist
 
 ![Paperless Archivist logo](assets/brand/paperless-archivist-logo.png)
 
@@ -8,83 +8,73 @@
 [![React](https://img.shields.io/badge/frontend-React%20%2B%20TypeScript-61dafb.svg)](frontend/package.json)
 [![Paperless-ngx](https://img.shields.io/badge/Paperless--ngx-companion-green.svg)](https://github.com/paperless-ngx/paperless-ngx)
 
-Paperless Archivist is a security-first AI automation layer for
-[Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx). It adds AI OCR,
-AI tagging, metadata extraction, document chat/RAG, review queues, autopilot,
-dashboards, login, RBAC, audit events, and UI-managed runtime settings without
-writing directly to the Paperless database.
+Paperless Archivist helps you review OCR text, titles, correspondents and tags
+before saving changes to [Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx).
+For example, send a sample invoice through OCR, compare the suggested supplier
+and date with the scan, then approve or correct the metadata in the review queue.
 
-It is built for Paperless-ngx users who want local Ollama, Ollama Cloud, OpenAI,
-Anthropic, or OpenAI-compatible document AI without giving the browser direct
-access to Paperless or model providers. Every write goes through the Paperless
-REST API, every important action is auditable, and model output can be reviewed
-before it touches your archive.
+[Quick start](#quick-start) · [First run](#first-run-checklist) · [User guide](docs/USER_GUIDE.md) · [API](docs/API_REFERENCE.md) · [Operations](docs/OPERATIONS.md)
 
-Paperless Archivist is implemented as a Rust backend and Rust worker, a
-React + TypeScript frontend, and PostgreSQL 18 storage. That stack is chosen for
-reliable long-running jobs, strong type boundaries, predictable deployment, and
-safe operation around private documents.
-
-Common search terms this project is designed to solve naturally:
-Paperless-ngx AI, Paperless AI OCR, Paperless-ngx tagging automation, Paperless
-Ollama integration, Paperless-ngx RAG, Paperless document chat, AI metadata
-extraction for Paperless, and secure AI automation for Paperless-ngx.
+[Agent guide](https://github.com/ressl/paperless-archivist/blob/main/AGENTS.md) · [Documentation index](https://ressl.github.io/paperless-archivist/llms.txt)
 
 ## Why Archivist
 
-Most Paperless AI helpers focus on one strong feature: better OCR, metadata
-suggestions, or chat. Paperless Archivist is built around the operational
-workflow:
+- **Start with one document.** Review proposed changes before processing a backlog. Jobs can resume, and the audit trail records what changed.
+- **Choose where documents go.** Use local Ollama or configure an external provider. Check which data will leave your environment before using a cloud service.
+- **Keep Paperless in control.** The Rust API and worker use the Paperless REST API. The React frontend talks to Archivist. PostgreSQL stores workflow state.
+- **Automate gradually.** Start in review mode, test validation on representative samples, then decide which changes can run unattended.
 
-- know what is open, running, failed, waiting for review, and complete
-- run OCR and tagging jobs for one document or a full backlog
-- keep jobs resumable and idempotent
-- validate model output before applying it
-- route risky changes through review
-- switch to autopilot only after the pipeline is configured and trusted
-- add completion tags and remove trigger tags after successful applies
-- manage Paperless, model providers, prompts, users, sessions, and API tokens in
-  the UI
-- keep a full audit trail for settings, security, review, job, and apply actions
+## Quick Start
 
-## Why Paperless-ngx Users Want It
+Requirements:
 
-Paperless-ngx already gives you a strong document management system. Archivist
-adds the missing operational AI layer around it:
+- Docker with Compose support
+- a running Paperless-ngx instance
+- a Paperless API token
+- optional Ollama if you want local inference
 
-- **Less manual filing:** AI can suggest tags, titles, correspondents, document
-  types, custom fields, and improved OCR text.
-- **Local-first privacy:** run local Ollama models for private archives, or opt
-  into commercial providers only when your policy allows it.
-- **Human control:** use review mode until the pipeline is trusted, then enable
-  validation-gated autopilot.
-- **Backlog visibility:** see what is open, running, failed, waiting for review,
-  and complete before the archive becomes messy.
-- **Document chat:** ask questions across retrieved Paperless documents and keep
-  citations back to source documents.
-- **Operational safety:** jobs are resumable, applies are idempotent where
-  practical, and completion/trigger tags make the workflow visible in Paperless.
-- **Runtime configuration:** configure Paperless, model providers, prompts,
-  workflow mode, users, sessions, and API tokens from the UI.
+```bash
+cp deploy/compose/.env.example deploy/compose/.env
+$EDITOR deploy/compose/.env
+docker compose --env-file deploy/compose/.env -f deploy/compose/docker-compose.yml up --build
+```
 
-## Security Advantages
+Open:
 
-Archivist is designed for private archives, invoices, contracts, insurance
-documents, tax records, and other sensitive paperwork.
+```text
+http://127.0.0.1:8080
+```
 
-| Security boundary | What Archivist does |
-| --- | --- |
-| Paperless database safety | Never writes directly to the Paperless database; all changes use the Paperless REST API |
-| Browser isolation | The frontend only talks to Archivist, never directly to Paperless or AI providers |
-| Secret handling | Paperless and provider credentials are stored as encrypted secret references and redacted from responses/audit metadata |
-| Login and access control | Local login, Argon2id password hashing, server-side sessions, CSRF, OIDC SSO, RBAC roles, and scoped API tokens |
-| Review before apply | Model output can be approved, rejected, or edited before it changes Paperless metadata |
-| Validation before autopilot | Full autopilot applies only validated Rust domain patches; invalid output can fall back to review |
-| Auditability | Settings, security, prompt, review, job, chat, and apply actions write audit events |
-| Local AI option | Ollama support lets you keep document content on your own infrastructure |
+Log in with `ARCHIVIST_ADMIN_USERNAME` and
+`ARCHIVIST_ADMIN_PASSWORD` from your environment file.
 
-The goal is not just to "call an LLM"; it is to make Paperless-ngx AI automation
-safe enough to run repeatedly on a real archive.
+To include Ollama in the same Compose stack:
+
+```bash
+docker compose --profile ollama --env-file deploy/compose/.env -f deploy/compose/docker-compose.yml up --build
+```
+
+More deployment options:
+
+- [Docker Compose profiles](deploy/compose/README.md)
+- [Generic Kubernetes package](deploy/kubernetes/README.md)
+- [Migration and rollback guide](docs/MIGRATIONS.md)
+- [Performance and sizing](docs/PERFORMANCE.md)
+- [Public demo plan](docs/DEMO.md)
+- [Screenshot workflow](docs/SCREENSHOTS.md)
+
+## First Run Checklist
+
+1. Open `Settings`.
+2. Set the Paperless base URL and Paperless API token.
+3. Choose an AI provider.
+4. For OpenAI, Anthropic, or Ollama Cloud, enter the API key.
+5. Test the Paperless and provider connections.
+6. Run `Sync` on the dashboard. Enable delta sync later if full sync is stable.
+7. Check Paperless consistency and run completion-tag reconcile as a dry run.
+8. Queue one OCR job and one tagging job.
+9. Review the output.
+10. Enable autopilot only after the validation results match your archive rules.
 
 ## Core Features
 
@@ -142,45 +132,6 @@ the selected locale. Document processing language is separate from UI language:
 document language is detected from OCR/content, while `tag_output_language`
 controls the language for newly generated business tags.
 
-## Quick Start
-
-Requirements:
-
-- Docker with Compose support
-- a running Paperless-ngx instance
-- a Paperless API token
-- optional Ollama if you want local inference
-
-```bash
-cp deploy/compose/.env.example deploy/compose/.env
-$EDITOR deploy/compose/.env
-docker compose --env-file deploy/compose/.env -f deploy/compose/docker-compose.yml up --build
-```
-
-Open:
-
-```text
-http://127.0.0.1:8080
-```
-
-Log in with `ARCHIVIST_ADMIN_USERNAME` and
-`ARCHIVIST_ADMIN_PASSWORD` from your environment file.
-
-To include Ollama in the same Compose stack:
-
-```bash
-docker compose --profile ollama --env-file deploy/compose/.env -f deploy/compose/docker-compose.yml up --build
-```
-
-More deployment options:
-
-- [Docker Compose profiles](deploy/compose/README.md)
-- [Generic Kubernetes package](deploy/kubernetes/README.md)
-- [Migration and rollback guide](docs/MIGRATIONS.md)
-- [Performance and sizing](docs/PERFORMANCE.md)
-- [Public demo plan](docs/DEMO.md)
-- [Screenshot workflow](docs/SCREENSHOTS.md)
-
 ## Documentation
 
 | Guide | Audience |
@@ -199,19 +150,6 @@ More deployment options:
 | [Migration Guide](docs/MIGRATIONS.md) | Fresh install, upgrade, backup, and rollback |
 | [Release Checklist](docs/RELEASE_CHECKLIST.md) | GA release verification |
 | [Roadmap](docs/ROADMAP.md) | Known limitations and upcoming work |
-
-## First Run Checklist
-
-1. Open `Settings`.
-2. Set the Paperless base URL and Paperless API token.
-3. Choose an AI provider.
-4. For OpenAI, Anthropic, or Ollama Cloud, enter the API key.
-5. Test the Paperless and provider connections.
-6. Run `Sync` on the dashboard. Enable delta sync later if full sync is stable.
-7. Check Paperless consistency and run completion-tag reconcile as a dry run.
-8. Queue one OCR job and one tagging job.
-9. Review the output.
-10. Enable autopilot only after the validation results match your archive rules.
 
 ## Paperless Maintenance
 
@@ -535,7 +473,6 @@ source tree. Keep environment-specific manifests, ingress hosts, runtime
 secrets, and deployment promotion state in your private deployment repository or
 platform automation.
 
-
 Health and metrics:
 
 ```bash
@@ -587,7 +524,7 @@ cargo run -p archivist-worker
 The API serves the built frontend from `frontend/dist`. During frontend work,
 run `pnpm dev` in `frontend/`; Vite proxies `/api` to `127.0.0.1:8080`.
 
-## Documentation
+## Further reading
 
 - [Documentation Index](docs/README.md)
 - [User Guide](docs/USER_GUIDE.md)
@@ -624,7 +561,6 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) and keep changes focused.
 
 ## License
 
-Paperless Archivist is licensed under
 Copyright (c) 2026 Robert Ressl and contributors.
 
 Paperless Archivist is licensed under the [GNU Affero General Public License](LICENSE),
@@ -632,10 +568,10 @@ version 3 or, at your option, any later version (`AGPL-3.0-or-later`).
 
 ---
 
-<!-- ressl-footer -->
-
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
-
 **Robert Ressl** · [ressl.ch](https://ressl.ch) · [@ressl](https://github.com/ressl)
 
-If this project is useful to you, consider supporting development: [Buy Me a Coffee](https://buymeacoffee.com/ressl).
+## Support the project
+
+If this helped you, [star the repository](https://github.com/ressl/paperless-archivist) to help others find it.
+You can also support ongoing work through [GitHub Sponsors](https://github.com/sponsors/ressl)
+or [Buy Me a Coffee](https://buymeacoffee.com/ressl). Both are optional.
