@@ -625,7 +625,10 @@ Start with [CONTRIBUTING.md](CONTRIBUTING.md) and keep changes focused.
 ## License
 
 Paperless Archivist is licensed under
-[AGPL-3.0-or-later](LICENSE).
+Copyright (c) 2026 Robert Ressl and contributors.
+
+Paperless Archivist is licensed under the [GNU Affero General Public License](LICENSE),
+version 3 or, at your option, any later version (`AGPL-3.0-or-later`).
 
 ---
 
