@@ -17,6 +17,12 @@ and date with the scan, then approve or correct the metadata in the review queue
 
 [Agent guide](https://github.com/ressl/paperless-archivist/blob/main/AGENTS.md) · [Documentation index](https://ressl.github.io/paperless-archivist/llms.txt)
 
+**Versioned** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/ressl/paperless-archivist/releases) · [Checks](https://github.com/ressl/paperless-archivist/actions/workflows/project.yml)
+
+## Review a sample invoice
+
+Use a fictional invoice in a disposable Paperless-ngx instance. Follow the [review workflow](docs/USER_GUIDE.md) to compare the suggested title and correspondent with the document. Leave the suggestion pending until both fields look right.
+
 ## Why Archivist
 
 - **Start with one document.** Review proposed changes before processing a backlog. Jobs can resume, and the audit trail records what changed.
