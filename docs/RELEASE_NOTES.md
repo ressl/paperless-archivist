@@ -40,6 +40,8 @@ changes made since the backup before resuming automatic processing.
   The inventory and review queue now explain the next outstanding step.
 - Open the mobile menu as soon as it appears. The first click stays in effect
   and Escape closes the menu and returns focus to its button.
+- Connection checks started as Settings opens keep their progress and result
+  for Paperless, AI providers and notification webhooks.
 - Diagnose metadata changes using the recorded write, readable catalog names
   and field-specific warnings. Edit custom field mappings and test prompts
   against the same input before choosing a version.

@@ -7,6 +7,7 @@ import {
   type RuntimeSettings
 } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
+import { clickOnMount } from '../test/clickOnMount';
 import { axe, toHaveNoViolations } from 'jest-axe';
 
 expect.extend(toHaveNoViolations);
@@ -162,6 +163,8 @@ vi.mock('../api/client', async () => {
         apiState.savedSettings = settings;
         return settings;
       }),
+      testPaperless: vi.fn(),
+      testNotification: vi.fn(),
       testProvider: vi.fn(async (input: ProviderTestRequest) => ({
         ok: true,
         provider: input.name,
@@ -461,6 +464,34 @@ describe('<SettingsPage> provider draft test', () => {
     const saved = saveSettingsMock.mock.calls[0][0].ai;
     expect(saved?.providers?.[0].base_url).toBe('http://new:11434');
     expect(saved?.ollama_base_url).toBe('http://new:11434');
+  });
+
+  it.each([
+    ['AI Defaults', 'testProvider', 'Provider connection works'],
+    ['Paperless', 'testPaperless', 'Paperless connection works'],
+    ['Notifications', 'testNotification', 'Notification webhook works']
+  ] as const)('keeps the first %s check active until it completes', async (name, method, success) => {
+    const request = vi.mocked(api[method]);
+    let finish!: () => void;
+    request.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ ok: true, provider: 'draft-provider', model: 'saved-model' });
+    }));
+    const { SettingsPage } = await import('./SettingsPage');
+    const button = await clickOnMount(
+      () => {
+        const group = screen.queryByRole('group', { name });
+        return group && within(group).queryByRole('button', { name: 'Test' });
+      },
+      async () => {
+        render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+        await screen.findByRole('group', { name });
+      }
+    );
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    await act(async () => finish());
+    expect(await screen.findByText(success)).toBeVisible();
+    expect(button).toBeEnabled();
   });
 
   it('does not show successful checks for an obsolete draft after an edit', async () => {

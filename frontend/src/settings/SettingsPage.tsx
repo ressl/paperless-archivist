@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Cpu, Files, LayoutGrid, Plus, Save, Settings2, Workflow } from 'lucide-react';
 import {
   api,
@@ -241,7 +241,9 @@ function SettingsSaveButton({ busy, disabled, drafts, onSave }: {
 function useConnectionTest(draft: object | undefined, transient: string | Record<number, string>) {
   const [state, setState] = useState<ConnectionTestState | null>(null);
   const generation = useRef(0);
-  useEffect(() => {
+  // Invalidate the old check before the new draft can receive a click.
+  // A passive reset can clear a check already started for the new draft.
+  useLayoutEffect(() => {
     setState(null);
     return () => { generation.current++; };
   }, [draft, transient]);
