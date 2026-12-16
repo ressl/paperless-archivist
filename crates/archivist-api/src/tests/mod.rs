@@ -8,6 +8,8 @@ mod inventory;
 mod oidc;
 mod paperless;
 mod providers;
+mod recovery;
+mod review_queue;
 mod reviews;
 mod security;
 mod settings;

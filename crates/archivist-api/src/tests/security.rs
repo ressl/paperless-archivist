@@ -367,14 +367,15 @@ async fn review_status_of(pool: &DbPool, review_id: Uuid) -> String {
 fn cost_budget_json_reports_level_and_unknown_cost() {
     // #450
     let month_start = Timestamp::from_utc(time::macros::datetime!(2026-09-01 00:00:00));
-    let warning = cost_budget_json(100.0, 80, Some(85.0), month_start);
+    let warning = cost_budget_json(100.0, 80, Some(85.0), month_start, 3);
+    assert_eq!(warning["unpriced_request_count"], 3);
     assert_eq!(warning["level"], "warning");
     assert_eq!(warning["percent_used"], 85.0);
     assert_eq!(warning["monthly_budget_usd"], 100.0);
     assert_eq!(warning["warning_percent"], 80);
-    let exceeded = cost_budget_json(10.0, 80, Some(12.5), month_start);
+    let exceeded = cost_budget_json(10.0, 80, Some(12.5), month_start, 0);
     assert_eq!(exceeded["level"], "exceeded");
-    let unknown = cost_budget_json(10.0, 80, None, month_start);
+    let unknown = cost_budget_json(10.0, 80, None, month_start, 8);
     assert_eq!(unknown["level"], "unknown");
     assert!(unknown["percent_used"].is_null());
     assert!(unknown["month_to_date_cost_usd"].is_null());
@@ -847,10 +848,12 @@ async fn review_metadata_options_retry_and_preview_proxy_follow_permissions() {
         .execute(&pool)
         .await
         .expect("reset settings");
-    sqlx::query("truncate paperless_correspondents, paperless_document_types")
-        .execute(&pool)
-        .await
-        .expect("truncate mirrors");
+    sqlx::query(
+        "truncate paperless_correspondents, paperless_document_types, paperless_custom_fields",
+    )
+    .execute(&pool)
+    .await
+    .expect("truncate mirrors");
     sqlx::query("insert into paperless_correspondents (id, name) values (4, 'ACME'), (2, 'bank')")
         .execute(&pool)
         .await
@@ -859,6 +862,13 @@ async fn review_metadata_options_retry_and_preview_proxy_follow_permissions() {
         .execute(&pool)
         .await
         .expect("seed document types");
+    sqlx::query(
+        "insert into paperless_custom_fields (id, name, data_type)
+                 values (7, 'Total', 'monetary'), (9, 'invoice number', 'string')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed custom field names");
 
     let (reviewer, reviewer_csrf) =
         session_for_roles(&pool, "retry-reviewer", &[Role::Reviewer]).await;
@@ -912,9 +922,24 @@ async fn review_metadata_options_retry_and_preview_proxy_follow_permissions() {
         .await
         .unwrap();
     assert_eq!(types["items"], json!([{ "id": 5, "name": "Invoice" }]));
+    let fields: Value = get_as(&reviewer, "/api/paperless/custom-fields")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        fields,
+        json!({
+            "items": [{ "id": 9, "name": "invoice number" }, { "id": 7, "name": "Total" }],
+            "truncated": false
+        })
+    );
     for path in [
         "/api/paperless/correspondents",
         "/api/paperless/document-types",
+        "/api/paperless/custom-fields",
     ] {
         let response = get_as(&auditor, path).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
@@ -1141,7 +1166,12 @@ async fn audit_export_is_audited_and_its_deadline_frees_the_pool() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_audit_export(&pool, tx, std::time::Duration::from_millis(300)),
+        run_audit_export(
+            &pool,
+            Default::default(),
+            tx,
+            std::time::Duration::from_millis(300),
+        ),
     )
     .await
     .expect("export must stop at its deadline");

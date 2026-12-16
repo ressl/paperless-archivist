@@ -202,6 +202,12 @@ describe('<App> URL routing (#424)', () => {
     expect(await heading('Inventory page ?id=42')).toBeInTheDocument();
   });
 
+  it('keeps a malformed inventory ID available for the invalid-link message', async () => {
+    window.history.replaceState(null, '', '/inventory/1e2');
+    await renderApp(makeMe({}, ['viewer']));
+    expect(await heading('Inventory page ?id=1e2')).toBeInTheDocument();
+  });
+
   it('lets a beforeNavigate guard veto tab switches', async () => {
     await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
     await heading(/Dashboard page/);

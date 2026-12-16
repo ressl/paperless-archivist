@@ -1,8 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use archivist_core::DocumentPatch;
+pub use archivist_core::{
+    PaperlessCustomField, PaperlessDocumentSummary, PaperlessNamedEntity, PaperlessTag,
+};
 use bytes::Bytes;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
@@ -272,19 +275,23 @@ impl PaperlessClient {
     }
 
     pub async fn list_tags(&self) -> Result<Vec<PaperlessTag>> {
-        self.get_paginated("api/tags/").await
+        self.get_catalog("api/tags/", |item: &PaperlessTag| item.id)
+            .await
     }
 
     pub async fn list_correspondents(&self) -> Result<Vec<PaperlessNamedEntity>> {
-        self.get_paginated("api/correspondents/").await
+        self.get_catalog("api/correspondents/", |item: &PaperlessNamedEntity| item.id)
+            .await
     }
 
     pub async fn list_document_types(&self) -> Result<Vec<PaperlessNamedEntity>> {
-        self.get_paginated("api/document_types/").await
+        self.get_catalog("api/document_types/", |item: &PaperlessNamedEntity| item.id)
+            .await
     }
 
     pub async fn list_custom_fields(&self) -> Result<Vec<PaperlessCustomField>> {
-        self.get_paginated("api/custom_fields/").await
+        self.get_catalog("api/custom_fields/", |item: &PaperlessCustomField| item.id)
+            .await
     }
 
     /// List every document as a [`PaperlessDocumentSummary`] without its OCR
@@ -292,7 +299,8 @@ impl PaperlessClient {
     /// this every minute; it used to pull the complete OCR text of the whole
     /// archive although no list caller reads it. #408
     pub async fn list_documents(&self) -> Result<Vec<PaperlessDocumentSummary>> {
-        self.get_paginated_url(self.document_summary_url()?).await
+        self.get_paginated_url(self.document_summary_url()?, None)
+            .await
     }
 
     /// List documents without their OCR `content`, for callers that only
@@ -307,7 +315,7 @@ impl PaperlessClient {
     ) -> Result<Vec<PaperlessDocumentSummary>> {
         let mut url = self.document_summary_url()?;
         url.query_pairs_mut().append_pair("modified__gt", since);
-        self.get_paginated_url(url).await
+        self.get_paginated_url(url, None).await
     }
 
     /// `/api/documents/` restricted to the summary fields: `fields` limits the
@@ -593,16 +601,20 @@ impl PaperlessClient {
         .await
     }
 
-    async fn get_paginated<T>(&self, path: &str) -> Result<Vec<T>>
+    async fn get_catalog<T>(&self, path: &str, id: fn(&T) -> i32) -> Result<Vec<T>>
     where
         T: for<'de> Deserialize<'de>,
     {
         let mut url = self.url(path)?;
         url.query_pairs_mut().append_pair("page_size", "100");
-        self.get_paginated_url(url).await
+        self.get_paginated_url(url, Some(id)).await
     }
 
-    async fn get_paginated_url<T>(&self, mut url: Url) -> Result<Vec<T>>
+    async fn get_paginated_url<T>(
+        &self,
+        mut url: Url,
+        catalog_id: Option<fn(&T) -> i32>,
+    ) -> Result<Vec<T>>
     where
         T: for<'de> Deserialize<'de>,
     {
@@ -612,9 +624,35 @@ impl PaperlessClient {
         const MAX_PAGES: usize = 100_000;
 
         let mut items = Vec::new();
+        let mut total = None;
+        let mut seen = HashSet::new();
 
         for _ in 0..MAX_PAGES {
             let page: PaperlessPage<T> = self.get_json(url.clone()).await?;
+            // Only complete catalogs can retire missing entries from the mirror.
+            // Document scans can instead be incremental and never prune by absence.
+            if let Some(id) = catalog_id {
+                let expected = *total.get_or_insert(page.count);
+                let received = items.len() + page.results.len();
+                if page.count != expected
+                    || (page.next.is_none() && received != expected)
+                    || (page.next.is_some() && (page.results.is_empty() || received >= expected))
+                {
+                    return Err(PaperlessError::Protocol(
+                        "Paperless catalog page counts are incomplete or inconsistent".to_owned(),
+                    )
+                    .into());
+                }
+                for entry in &page.results {
+                    let key = id(entry);
+                    if key <= 0 || !seen.insert(key) {
+                        return Err(PaperlessError::Protocol(
+                            "Paperless catalog contains an invalid or repeated ID".to_owned(),
+                        )
+                        .into());
+                    }
+                }
+            }
             items.extend(page.results);
             let Some(next) = page.next else {
                 return Ok(items);
@@ -669,52 +707,11 @@ pub struct PaperlessStatus {
 
 #[derive(Debug, Deserialize)]
 struct PaperlessPage<T> {
-    #[allow(dead_code)]
     count: usize,
     next: Option<String>,
     #[allow(dead_code)]
     previous: Option<String>,
     results: Vec<T>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaperlessTag {
-    pub id: i32,
-    pub name: String,
-    pub slug: Option<String>,
-    pub color: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaperlessNamedEntity {
-    pub id: i32,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaperlessCustomField {
-    pub id: i32,
-    pub name: String,
-    #[serde(default, alias = "data_type")]
-    pub data_type: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PaperlessDocumentSummary {
-    pub id: i32,
-    pub title: Option<String>,
-    #[serde(default)]
-    pub created: Option<String>,
-    #[serde(default)]
-    pub modified: Option<String>,
-    #[serde(default)]
-    pub content: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<i32>,
-    pub correspondent: Option<i32>,
-    pub document_type: Option<i32>,
-    #[serde(default, alias = "original_file_name")]
-    pub original_file_name: Option<String>,
 }
 
 /// Preserve value and nested-array semantics while ignoring the order of
@@ -838,6 +835,24 @@ pub struct PaperlessDocumentDetail {
     pub original_file_name: Option<String>,
 }
 
+impl PaperlessDocumentDetail {
+    /// Project a confirmed response onto the list fields used by inventory.
+    /// The OCR index has its own acceptance rules and needs no copy here.
+    pub fn inventory_summary(&self) -> PaperlessDocumentSummary {
+        PaperlessDocumentSummary {
+            id: self.id,
+            title: self.title.clone(),
+            created: self.created.clone(),
+            modified: self.modified.clone(),
+            content: None,
+            tags: self.tags.clone(),
+            correspondent: self.correspondent,
+            document_type: self.document_type,
+            original_file_name: self.original_file_name.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -859,6 +874,70 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn catalog_pages_require_a_complete_consistent_set_of_ids() {
+        use axum::{Json, Router, routing::get};
+        let first = json!({"count":2, "next":"/api/correspondents/?page=2",
+            "results":[{"id":7, "name":"First"}]});
+        let last = json!({"count":2,"next":null,"results":[{"id":8, "name":"Last"}]});
+        let empty = json!({"count":0,"next":null,"results":[]});
+        for (start, end, expected) in [
+            (first.clone(), last.clone(), Some(vec![7, 8])),
+            (empty.clone(), empty.clone(), Some(vec![])),
+            (last.clone(), empty.clone(), None),
+            (
+                first.clone(),
+                json!({"count":3,"next":null,"results":[{"id":8, "name":"Last"},{"id":9,"name":"New"}]}),
+                None,
+            ),
+            (
+                first.clone(),
+                json!({"count":2,"next":null,"results":[{"id":7, "name":"Repeated"}]}),
+                None,
+            ),
+            (
+                first.clone(),
+                json!({"count":2,"next":null,"results":[{"id":0, "name":"Invalid"}]}),
+                None,
+            ),
+            (first, empty, None),
+        ] {
+            let app = Router::new().route(
+                "/api/correspondents/",
+                get(move |uri: axum::http::Uri| {
+                    let page = if uri.query() == Some("page=2") {
+                        end.clone()
+                    } else {
+                        start.clone()
+                    };
+                    async move { Json(page) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = PaperlessClient::new(
+                &format!("http://{address}/"),
+                SecretString::from("test".to_owned()),
+                5,
+            )
+            .unwrap();
+            let result = client.list_correspondents().await;
+            task.abort();
+            if let Some(ids) = expected {
+                assert_eq!(
+                    result.unwrap().iter().map(|row| row.id).collect::<Vec<_>>(),
+                    ids
+                );
+            } else {
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<PaperlessError>(),
+                    Some(PaperlessError::Protocol(_))
+                ));
+            }
+        }
+    }
 
     /// #408: document lists (full and delta sync) request the summary fields
     /// only, so no OCR content crosses the wire during the minute-by-minute

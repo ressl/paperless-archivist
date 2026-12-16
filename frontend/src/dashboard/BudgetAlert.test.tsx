@@ -61,6 +61,18 @@ describe('<BudgetAlert> (#450)', () => {
     expect(within(screen.getByRole('region', { name: 'Notifications' })).getByRole('status')).toBeEmptyDOMElement();
   });
 
+  it('distinguishes an empty month from partially priced activity without a budget alarm', () => {
+    renderAlert(budget({ level: 'unknown', month_to_date_cost_usd: null, percent_used: null, unpriced_request_count: 0 }));
+    expect(screen.queryByRole('region', { name: 'Monthly AI budget' })).not.toBeInTheDocument();
+    cleanup();
+    renderAlert(budget({ level: 'ok', month_to_date_cost_usd: 2, percent_used: 4, unpriced_request_count: 3 }));
+    const info = screen.getByRole('region', { name: 'Monthly AI budget' });
+    expect(info).toHaveTextContent('Requests without token prices (3)');
+    expect(info).toHaveTextContent('$2.00 of $50.00');
+    expect(screen.getByRole('alert')).toBeEmptyDOMElement();
+    expect(screen.getByRole('status')).toBeEmptyDOMElement();
+  });
+
   it('raises an error toast once the budget is exceeded', () => {
     renderAlert(budget({ level: 'exceeded', month_to_date_cost_usd: 61, percent_used: 122 }));
     expect(screen.getByRole('region', { name: 'Monthly AI budget' })).toHaveTextContent('exceeded the budget');

@@ -3,6 +3,373 @@
 use crate::test_support::*;
 use crate::*;
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn metadata_trace_resolves_review_values_by_id_even_if_some_names_were_dropped() {
+    let state = security_db_state().await.unwrap();
+    let pool = state.pool.clone();
+    let (_, session) = harness_user(&pool, "trace-values", &[Role::Admin]).await;
+    sqlx::raw_sql(
+        r#"
+        delete from paperless_correspondents where id=78101;
+        delete from paperless_document_types where id=78101;
+        delete from paperless_tags where id in (78101,78103);
+        delete from paperless_custom_fields where id in (78101,78102);
+        insert into paperless_correspondents(id,name) values (78101,'Example Ltd');
+        insert into paperless_document_types(id,name) values (78101,'Invoice');
+        insert into paperless_tags(id,name) values (78101,'Incoming');
+        insert into paperless_custom_fields(id,name) values (78101,'Amount'), (78102,'Paid');
+        insert into pipeline_runs(id,paperless_document_id,mode,trigger_tag,status,stages)
+        values ('59413087-9d67-4760-8a25-66046d315fe4',786,'manual_review','test','waiting_review','["metadata"]');
+        insert into jobs(run_id,paperless_document_id,stage,status,payload)
+        values ('59413087-9d67-4760-8a25-66046d315fe4',786,'metadata','waiting_review','{}');
+        insert into review_items(run_id,paperless_document_id,stage,status,suggested_patch)
+        values ('59413087-9d67-4760-8a25-66046d315fe4',786,'metadata','pending',
+                 '{"correspondent":78101,"document_type":78101,"tags":[78101,78103],
+                   "archivist_new_objects":{"tags":["New tag"]}}'),
+               ('59413087-9d67-4760-8a25-66046d315fe4',786,'metadata','pending',
+                 '{"custom_fields":[{"field":78102,"value":false},{"field":78101,"value":0}],
+                   "standard_metadata":{"field":"fields","suggested_names":["Dropped","Paid","Amount"]}}');
+        "#,
+    ).execute(&pool).await.unwrap();
+    let response = TestApi::new(state)
+        .send(
+            Method::GET,
+            "/api/inventory/786/metadata-trace",
+            &session,
+            None,
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let outcomes = &response.body["latest_run"]["per_field_outcomes"];
+    assert_eq!(outcomes[1]["value"], "Example Ltd");
+    assert_eq!(outcomes[2]["value"], "Invoice");
+    assert_eq!(
+        outcomes[4]["value"],
+        json!(["Incoming", "#78103", "New tag"])
+    );
+    assert_eq!(outcomes[5]["value"][0]["name"], "Paid");
+    assert_eq!(outcomes[5]["value"][0]["value"], false);
+    assert_eq!(outcomes[5]["value"][1]["name"], "Amount");
+    assert_eq!(outcomes[5]["value"][1]["value"], 0);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn inventory_next_step_matches_pipeline_rules_after_configuration_changes() {
+    let state = security_db_state().await.expect("disposable database");
+    let pool = state.pool.clone();
+    let (user, admin) = harness_user(&pool, "inventory-next-stage", &[Role::Admin]).await;
+    sqlx::query("delete from document_inventory")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"insert into document_inventory (paperless_document_id, ocr_status, metadata_status,
+                has_ocr_completion_tag, has_tagging_completion_tag, has_full_completion_tag, next_required_stage)
+            values (921, 'unknown', 'unknown', false, false, false, null),
+                   (922, 'unknown', 'failed', true, false, false, 'ocr'),
+                   (923, 'rejected', 'skipped', false, false, false, 'metadata'),
+                   (924, 'unknown', 'failed', false, false, true, null),
+                   (925, 'unknown', 'unknown', false, true, false, null)"#,
+    ).execute(&pool).await.unwrap();
+    sqlx::query(
+        r#"insert into review_items (paperless_document_id, stage, status, suggested_patch)
+           select n, 'metadata', 'pending', '{}'::jsonb from generate_series(921, 926) n"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let api = TestApi::new(state);
+    let mut settings = RuntimeSettings::default();
+    settings.workflow.paused = false;
+    settings.workflow.mode = ProcessingMode::AutoSelectReview;
+    for (stages, expected) in [
+        (
+            vec![Stage::Ocr, Stage::Metadata],
+            json!(["ocr", "metadata", null, null, "ocr"]),
+        ),
+        (
+            vec![Stage::Metadata],
+            json!(["metadata", "metadata", null, null, null]),
+        ),
+        (vec![Stage::Ocr], json!(["ocr", null, null, null, "ocr"])),
+        (vec![], json!([null, null, null, null, null])),
+    ] {
+        settings.workflow.enabled_stages = stages;
+        update_runtime_settings(&pool, &settings, user)
+            .await
+            .unwrap();
+        let response = api
+            .send(Method::GET, "/api/inventory?limit=10", &admin, None)
+            .await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let items = response.body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 5);
+        let exported = api
+            .send(
+                Method::GET,
+                "/api/inventory/export?format=json",
+                &admin,
+                None,
+            )
+            .await;
+        assert_eq!(exported.status, StatusCode::OK, "{}", exported.body);
+        let reviews = api
+            .send(
+                Method::GET,
+                "/api/reviews?status=pending&limit=10",
+                &admin,
+                None,
+            )
+            .await;
+        assert_eq!(reviews.status, StatusCode::OK, "{}", reviews.body);
+        let proposals = reviews.body["items"].as_array().unwrap();
+        assert_eq!(proposals.len(), 6);
+        for proposal in proposals {
+            let index = (proposal["paperless_document_id"].as_u64().unwrap() - 921) as usize;
+            let next = &proposal["debug_context"]["next_required_stage"];
+            assert_eq!(next, expected.get(index).unwrap_or(&Value::Null));
+        }
+        for (index, item) in items.iter().rev().enumerate() {
+            assert_eq!(
+                exported.body[4 - index]["next_required_stage"],
+                expected[index]
+            );
+            assert_eq!(
+                item["next_required_stage"], expected[index],
+                "document {}",
+                item["paperless_document_id"]
+            );
+            let debug = &item["debug_context"];
+            assert_eq!(debug["next_required_stage"], expected[index]);
+            assert_eq!(
+                debug["selector_reason"] == "missing_enabled_stage",
+                !expected[index].is_null()
+            );
+        }
+        let matching = api
+            .send(Method::GET, "/api/batches/preview", &admin, None)
+            .await;
+        assert_eq!(
+            matching.body["counts"]["full"],
+            expected
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|item| !item.is_null())
+                .count()
+        );
+        assert_eq!(
+            matching.body["revision"],
+            response.body["workflow_revision"]
+        );
+    }
+    sqlx::query("delete from settings where key='runtime'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from document_inventory")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn stale_queue_confirmation_cannot_switch_from_review_to_automatic_writes() {
+    let state = security_db_state().await.expect("disposable database");
+    let pool = state.pool.clone();
+    let (user, admin) = harness_user(&pool, "queue-confirmation", &[Role::Admin]).await;
+    let mut settings = RuntimeSettings::default();
+    settings.workflow.mode = ProcessingMode::ManualReview;
+    settings.workflow.enabled_stages = vec![Stage::Ocr];
+    update_runtime_settings(&pool, &settings, user)
+        .await
+        .unwrap();
+    sqlx::query("delete from document_inventory")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into document_inventory (paperless_document_id, title, ocr_status, metadata_status) values (914, 'Beispiel', 'failed', 'failed')")
+        .execute(&pool).await.unwrap();
+    let api = TestApi::new(state);
+    let before = api
+        .send(Method::GET, "/api/dashboard/live", &admin, None)
+        .await;
+    let revision = before.body["workflow_revision"].as_str().unwrap();
+    let preview = api
+        .send(Method::GET, "/api/batches/preview", &admin, None)
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    assert_eq!(preview.body["revision"], revision);
+    assert_eq!(preview.body["enabled_stages"], json!(["ocr"]));
+    assert_eq!(preview.body["mode"], "manual_review");
+    assert_eq!(
+        preview.body["counts"],
+        json!({"missing_ocr":1,"full":1,"failed":1})
+    );
+    settings.workflow.mode = ProcessingMode::FullAuto;
+    settings.workflow.dry_run = false;
+    settings.workflow.enabled_stages = vec![Stage::Ocr, Stage::Metadata];
+    update_runtime_settings(&pool, &settings, user)
+        .await
+        .unwrap();
+    for (path, body) in [
+        ("/api/batches/full", None),
+        ("/api/batches/ocr", None),
+        ("/api/batches/rerun-failed", None),
+        (
+            "/api/batches/rerun",
+            Some(json!({"document_ids":[914],"stages":["ocr"]})),
+        ),
+        (
+            "/api/documents/914/trigger",
+            Some(json!({"stages":["ocr"]})),
+        ),
+    ] {
+        let response = api
+            .send(
+                Method::POST,
+                &format!("{path}?expected_revision={revision}"),
+                &admin,
+                body,
+            )
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::CONFLICT,
+            "{path}: {}",
+            response.body
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let current = api
+        .send(Method::GET, "/api/inventory?limit=1", &admin, None)
+        .await;
+    let next = current.body["workflow_revision"].as_str().unwrap();
+    assert_ne!(next, revision);
+    let accepted = api
+        .send(
+            Method::POST,
+            &format!("/api/batches/full?expected_revision={next}"),
+            &admin,
+            None,
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{}", accepted.body);
+    assert_eq!(accepted.body["queued"], 1);
+    sqlx::query("delete from settings where key='runtime'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from document_inventory")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn inventory_actions_follow_the_displayed_steps_and_keep_explicit_ocr() {
+    let state = security_db_state().await.expect("disposable database");
+    let pool = state.pool.clone();
+    let (user, admin) = harness_user(&pool, "inventory-steps", &[Role::Admin]).await;
+    let mut settings = RuntimeSettings::default();
+    settings.workflow.enabled_stages = vec![Stage::Ocr];
+    archivist_db::update_runtime_settings(&pool, &settings, user)
+        .await
+        .unwrap();
+    sqlx::query("delete from document_inventory")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"insert into document_inventory
+           (paperless_document_id, title, ocr_status, metadata_status, current_run_status)
+           values (901, 'OCR', 'failed', 'succeeded', 'failed'),
+                  (902, 'Metadata', 'succeeded', 'failed', 'failed'),
+                  (903, 'In progress', 'failed', 'failed', 'running')"#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let api = TestApi::new(state);
+    for path in ["/api/inventory?limit=1", "/api/dashboard/live"] {
+        let response = api.send(Method::GET, path, &admin, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        assert_eq!(response.body["enabled_stages"], json!(["ocr"]));
+    }
+    for (path, body) in [
+        ("/api/documents/902/trigger", json!({"stages":["metadata"]})),
+        (
+            "/api/batches/rerun",
+            json!({"document_ids":[901,902],"stages":["ocr","metadata"]}),
+        ),
+    ] {
+        let response = api.send(Method::POST, path, &admin, Some(body)).await;
+        assert_eq!(
+            response.status,
+            StatusCode::BAD_REQUEST,
+            "{}",
+            response.body
+        );
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from jobs")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+    let retry = api
+        .send(Method::POST, "/api/batches/rerun-failed", &admin, None)
+        .await;
+    assert_eq!(retry.status, StatusCode::OK, "{}", retry.body);
+    assert_eq!(
+        retry.body,
+        json!({"candidates":1, "queued":1, "created":1, "reused":0})
+    );
+    let jobs =
+        sqlx::query_as::<_, (i32, String)>("select paperless_document_id, stage::text from jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs, vec![(901, "ocr".to_string())]);
+
+    settings.workflow.enabled_stages.clear();
+    archivist_db::update_runtime_settings(&pool, &settings, user)
+        .await
+        .unwrap();
+    for path in ["/api/batches/full", "/api/batches/rerun-failed"] {
+        let response = api.send(Method::POST, path, &admin, None).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        assert_eq!(response.body["queued"], 0);
+    }
+    let path = "/api/documents/902/trigger";
+    let implied = api.send(Method::POST, path, &admin, Some(json!({}))).await;
+    assert_eq!(implied.status, StatusCode::BAD_REQUEST, "{}", implied.body);
+    let manual = api
+        .send(Method::POST, path, &admin, Some(json!({"stages":["ocr"]})))
+        .await;
+    assert_eq!(manual.status, StatusCode::OK, "{}", manual.body);
+    assert_eq!(manual.body["created"], true);
+    sqlx::query("delete from settings where key='runtime'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from document_inventory")
+        .execute(&pool)
+        .await
+        .unwrap();
+}
+
 // ----- #447 inventory filters / views / export, #448 audit log --------
 
 #[test]
@@ -39,6 +406,7 @@ fn inventory_filter_queries_are_validated_and_canonicalised() {
     assert_eq!(canonical_inventory_filter_query("").unwrap().0, "");
     for bad in [
         "limit=10",
+        "before_id=123",
         "unknown=1",
         "tag=a&tag=b",
         "date_from=27.09.2026",
@@ -110,6 +478,71 @@ fn inventory_csv_rows_guard_formulas_and_escape() {
         row.starts_with("5,\"'=HYPERLINK(\"\"x\"\")\",\"a,b.pdf\",7,ACME,,,2026-09-27,inbox; tax,")
     );
     assert!(row.ends_with('\n'));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn inventory_page_keeps_its_boundary_during_sync() {
+    let state = security_db_state().await.unwrap();
+    let pool = state.pool.clone();
+    let (_, session) = harness_user(&pool, "inv-paging", &[Role::Viewer]).await;
+    let api = TestApi::new(state);
+    let get = async |paging: &str| {
+        api.send(
+            Method::GET,
+            &format!("/api/inventory?q=cursor-example&limit=2&{paging}"),
+            &session,
+            None,
+        )
+        .await
+    };
+    sqlx::query("delete from document_inventory where title = 'cursor-example'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into document_inventory (paperless_document_id, title)
+         select n, 'cursor-example' from generate_series(448001, 448004) n
+         on conflict (paperless_document_id) do update set title = excluded.title",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = get("offset=0").await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.body["total"], 4);
+    assert_eq!(first.body["items"].as_array().unwrap().len(), 2);
+    assert_eq!(first.body["next_before_id"], 448003);
+    sqlx::query(
+        "insert into document_inventory (paperless_document_id, title)
+         values (448005, 'cursor-example')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let after_insert = get("before_id=448003").await;
+    assert_eq!(after_insert.body["total"], 5);
+    assert_eq!(
+        after_insert.body["items"][0]["paperless_document_id"],
+        448002
+    );
+    assert_eq!(
+        after_insert.body["items"][1]["paperless_document_id"],
+        448001
+    );
+    assert_eq!(after_insert.body["next_before_id"], Value::Null);
+    sqlx::query("delete from document_inventory where title = 'cursor-example' and paperless_document_id >= 448003")
+        .execute(&pool).await.unwrap();
+    let after_delete = get("before_id=448003").await;
+    assert_eq!(after_delete.body["total"], 2);
+    assert_eq!(after_delete.body["items"], after_insert.body["items"]);
+    for bad in ["before_id=0", "before_id=448003&offset=1"] {
+        assert_eq!(get(bad).await.status, StatusCode::BAD_REQUEST);
+    }
+    sqlx::query("delete from document_inventory where title = 'cursor-example'")
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

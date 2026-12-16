@@ -113,6 +113,23 @@ cluster for production. The application schema is migrated by the API on
 startup. Workers do not run migrations; they wait for the API-migrated schema
 before claiming jobs.
 
+On upgrade, the worker runs the local `review_ocr_index` repair once. It
+checks the active archive, last run, original OCR proposal and stored hash.
+It restores confirmed edits from the saved Paperless response or request.
+For a pending or rejected proposal, it removes the local index entry only
+when the review baseline proves that the previous text was empty. It leaves
+ambiguous records alone. The repair makes no Paperless requests. The
+`startup_repairs` row stores counts in `details.corrected` and `details.removed`.
+
+The one-time `disabled_metadata_status` repair corrects a local inventory
+badge that older workers could mark as successful when metadata processing
+was disabled. It sets `metadata_status` to `unknown` only for an unambiguous
+first metadata job in the active archive with that exact skip result.
+The worker leaves documents with other metadata jobs, metadata reviews or
+metadata completion tags alone. It records the count in `details.reopened`.
+This repair does not change Paperless tags or queue a run. New skipped jobs
+preserve the previous metadata status.
+
 For OIDC, configure `ARCHIVIST_OIDC_ENABLED`,
 `ARCHIVIST_OIDC_ISSUER_URL`, `ARCHIVIST_OIDC_CLIENT_ID`,
 `ARCHIVIST_OIDC_CLIENT_SECRET`, and `ARCHIVIST_OIDC_REDIRECT_URI` through your
@@ -301,6 +318,29 @@ documents endpoint with a modified-since filter and subtracts the configured
 overlap window from the saved cursor. Keep a small overlap, for example five
 minutes, so clock skew and slow Paperless writes do not skip recently modified
 documents.
+
+Migration `0063_catalog_sync.sql` adds a single coordination row for the
+API and worker. Follow the [upgrade procedure](MIGRATIONS.md#upgrade-procedure)
+and let the API migrate before starting workers. A newer published catalog
+or a settings change cancels an older scan. A manual sync reports HTTP
+`409` in that case. The worker checks again between batches of up to 500
+documents and acknowledges its cursor only after storing trigger requests.
+
+Migration `0064_sync_tag_bindings.sql` adds a tag fingerprint and the
+highest observed tag ID to each cursor. Allow time for one full document
+scan per consumer after upgrade. Changing the archive URL, renaming or
+removing a tag, or changing workflow tags or enabled stages can also
+require a full scan. A document's modification date may stay unchanged in
+these cases. The next successful scan establishes a new baseline. Adding
+a tag above the highest ID already seen keeps delta mode available.
+
+Every sync reads the full tag, correspondent, document type and custom
+field catalogs. A complete list replaces its local catalog, including
+removing IDs that disappeared from Paperless. This cleanup leaves document
+inventory rows and upstream objects intact. If custom fields are unavailable,
+the other catalogs can still refresh. Check the dashboard warning, restore
+access to the custom fields endpoint and run sync again. An empty successful
+response clears the local field list.
 
 The active archive profile selects which Paperless connection the API and worker
 use. The top-level Paperless URL and token remain the default profile. Additional
@@ -501,6 +541,16 @@ ai-processed-fields
 
 The API and worker create missing workflow tags through the Paperless REST API.
 Workers remove trigger tags and add completion tags after successful applies.
+
+Automatic tag processing follows `workflow.enabled_stages`. For example,
+with metadata alone enabled, `ai-process` requests metadata and `ai-ocr`
+waits for OCR to be enabled again. The worker rechecks newly queued
+automatic jobs when it claims them. Skipping a disabled stage leaves the
+document eligible for a later scan. An explicit manual OCR request still
+runs independently of the default workflow.
+
+Jobs created before this change lack the automatic-job flag. Check the
+queue before restarting workers if older OCR requests must stay on hold.
 
 ## Job Processing
 

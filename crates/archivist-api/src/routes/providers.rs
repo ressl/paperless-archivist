@@ -625,113 +625,61 @@ pub(crate) fn provider_test_response(
 }
 
 pub(crate) fn provider_by_name(settings: &RuntimeSettings, name: &str) -> Result<ApiProvider> {
-    let mut provider = settings
+    let provider = settings
         .ai
-        .providers
-        .iter()
-        .find(|provider| provider.name.eq_ignore_ascii_case(name))
-        .cloned()
-        .or_else(|| {
-            if name.eq_ignore_ascii_case("ollama") {
-                Some(archivist_core::AiProviderSettings::ollama_default())
-            } else {
-                None
-            }
-        })
+        .configured_provider(name)
         .ok_or_else(|| not_configured(format!("AI provider '{name}' is not configured")))?;
-    if provider.name.eq_ignore_ascii_case("ollama") {
-        provider.base_url = settings.ai.ollama_base_url.clone();
-    }
-    let model = settings.ai.default_model_for_provider(&provider, false);
-    let base_url = provider_base_url(&provider.name, &provider.base_url)?;
-    let tuning = settings.effective_tuning_for_provider(&provider);
-    Ok(ApiProvider {
-        name: provider.name,
-        kind: provider.kind,
-        base_url,
-        model,
-        secret_id: provider.secret_id,
-        tuning,
-    })
+    api_provider(settings, provider, None)
 }
 
 pub(crate) fn provider_for_default_text(settings: &RuntimeSettings) -> Result<ApiProvider> {
-    let mut provider = settings
-        .ai
-        .providers
-        .iter()
-        .find(|provider| {
-            provider.enabled
-                && provider
-                    .name
-                    .eq_ignore_ascii_case(&settings.ai.default_provider)
-        })
-        .cloned()
-        .or_else(|| {
-            if settings.ai.default_provider.eq_ignore_ascii_case("ollama") {
-                Some(archivist_core::AiProviderSettings::ollama_default())
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            not_configured(format!(
-                "AI provider '{}' is not configured or disabled",
-                settings.ai.default_provider
-            ))
-        })?;
-    if provider.name.eq_ignore_ascii_case("ollama") {
-        provider.base_url = settings.ai.ollama_base_url.clone();
-    }
-    let model = settings.ai.default_model_for_provider(&provider, false);
-    let base_url = provider_base_url(&provider.name, &provider.base_url)?;
-    let tuning = settings.effective_tuning_for_provider(&provider);
-    Ok(ApiProvider {
-        name: provider.name,
-        kind: provider.kind,
-        base_url,
-        model,
-        secret_id: provider.secret_id,
-        tuning,
-    })
+    provider_for_text(settings, &settings.ai.default_provider, None)
 }
 
 pub(crate) fn provider_for_stage_text(
     settings: &RuntimeSettings,
     stage: Stage,
 ) -> Result<ApiProvider> {
-    let stage_override = settings
+    provider_for_text(
+        settings,
+        settings.ai.provider_name_for_stage(stage),
+        Some(stage),
+    )
+}
+
+pub(crate) fn provider_for_text(
+    settings: &RuntimeSettings,
+    name: &str,
+    stage: Option<Stage>,
+) -> Result<ApiProvider> {
+    let provider = settings
         .ai
-        .stage_models
-        .iter()
-        .find(|override_model| override_model.stage == stage);
-    let provider_name = stage_override
-        .map(|override_model| override_model.provider.as_str())
-        .unwrap_or(&settings.ai.default_provider);
-    let mut provider = settings
-        .ai
-        .providers
-        .iter()
-        .find(|provider| provider.enabled && provider.name.eq_ignore_ascii_case(provider_name))
-        .cloned()
-        .or_else(|| {
-            if provider_name.eq_ignore_ascii_case("ollama") {
-                Some(archivist_core::AiProviderSettings::ollama_default())
-            } else {
-                None
-            }
-        })
+        .configured_provider(name)
+        .filter(|provider| provider.enabled)
         .ok_or_else(|| {
             not_configured(format!(
-                "AI provider '{provider_name}' is not configured or disabled"
+                "AI provider '{name}' is not configured or disabled"
             ))
         })?;
-    if provider.name.eq_ignore_ascii_case("ollama") {
-        provider.base_url = settings.ai.ollama_base_url.clone();
+    if provider.kind == AiProviderKind::Mineru {
+        return Err(not_configured(format!(
+            "AI provider '{name}' only supports OCR. Choose a text provider."
+        )));
     }
-    let model = settings
-        .ai
-        .model_for_stage_provider(&provider, stage, false);
+    api_provider(settings, provider, stage)
+}
+
+fn api_provider(
+    settings: &RuntimeSettings,
+    provider: archivist_core::AiProviderSettings,
+    stage: Option<Stage>,
+) -> Result<ApiProvider> {
+    let model = match stage {
+        Some(stage) => settings
+            .ai
+            .model_for_stage_provider(&provider, stage, false),
+        None => settings.ai.default_model_for_provider(&provider, false),
+    };
     let base_url = provider_base_url(&provider.name, &provider.base_url)?;
     let tuning = settings.effective_tuning_for_provider(&provider);
     Ok(ApiProvider {
@@ -743,7 +691,6 @@ pub(crate) fn provider_for_stage_text(
         tuning,
     })
 }
-
 pub(crate) fn provider_base_url(provider_name: &str, configured: &str) -> Result<String> {
     let trimmed = configured.trim();
     if trimmed.is_empty() {

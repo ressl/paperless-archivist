@@ -5,6 +5,7 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
+use archivist_core::Stage;
 use archivist_db::{DbPool, connect, failed_document_ids, migrate};
 use sqlx::{Executor, Row};
 
@@ -45,7 +46,20 @@ async fn failed_document_ids_selects_failed_and_excludes_active() {
     seed(&pool, 5, "succeeded", "failed", None).await; // failed, no run status → included
     seed(&pool, 6, "succeeded", "failed", Some("queued")).await; // failed stage but re-queued → excluded
 
-    let ids = failed_document_ids(&pool).await.expect("query failed ids");
+    assert_eq!(
+        failed_document_ids(&pool, &[Stage::Ocr]).await.unwrap(),
+        vec![2]
+    );
+    assert_eq!(
+        failed_document_ids(&pool, &[Stage::Metadata])
+            .await
+            .unwrap(),
+        vec![1, 5]
+    );
+    assert!(failed_document_ids(&pool, &[]).await.unwrap().is_empty());
+    let ids = failed_document_ids(&pool, &Stage::all_business_stages())
+        .await
+        .expect("query failed ids");
     assert_eq!(
         ids,
         vec![1, 2, 5],

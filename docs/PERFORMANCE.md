@@ -1,23 +1,24 @@
 # Performance And Sizing
 
-Status: v1.0 GA readiness
-
 Paperless Archivist is designed for real Paperless-ngx archives. The main
 scaling dimensions are document inventory size, queued jobs, model latency, and
 Paperless API latency.
 
 ## Benchmark Scope
 
-The GA benchmark focuses on:
+The default sizes are 10,000, 50,000 and 100,000 documents. Each fixture has
+up to 10,000 runs with an OCR job and a metadata job per run. The nine
+query plans cover the following operations.
 
-- 10,000 document inventory
-- 50,000 document inventory
-- optional 100,000 document inventory
-- dashboard backlog counts
-- inventory pagination
-- job activity queries
-- worker claim query
-- auto-selector candidate scan
+- Dashboard backlog counts and job activity over the past day.
+- First inventory page and the same final 100 documents reached by deep
+  offset and by `before_id`. Page timings cover the row query only. The API
+  also reads settings, requests a lookahead row and counts matching documents.
+- Three independent worker candidate scans for expired leases, retries and
+  queued jobs. Each selects up to 16 rows. The full claim also updates jobs,
+  runs and inventory, and shares the limit across passes.
+- Auto-selection of up to 500 candidates with a tag exclusion and the
+  failed-run cooldown. Stage eligibility is evaluated separately in Rust.
 
 The benchmark does not call Paperless or model providers. It isolates the
 PostgreSQL query paths that determine UI responsiveness and worker queue
@@ -26,8 +27,9 @@ throughput.
 ## Running The Benchmark
 
 Docker is required. The script starts an isolated PostgreSQL 18 container,
-applies all migrations, generates synthetic inventory/jobs, and writes a report
-under `target/perf`.
+applies each migration in its own transaction and generates synthetic data.
+It replaces `target/perf/postgres-inventory-benchmark.txt` only after every
+requested size succeeds. Set `REPORT_FILE` to keep separate runs.
 
 ```bash
 scripts/perf/run_postgres_inventory_benchmark.sh
@@ -40,8 +42,11 @@ BENCH_SIZES="10000 50000" scripts/perf/run_postgres_inventory_benchmark.sh
 BENCH_SIZES="100000" scripts/perf/run_postgres_inventory_benchmark.sh
 ```
 
-The report includes `EXPLAIN (ANALYZE, BUFFERS)` for each query. Use it when
-changing dashboard, inventory, queue, or selector SQL.
+The report includes `EXPLAIN (ANALYZE, BUFFERS)` for each query. The SQL
+requires an empty, migrated database and rolls back each fixture. The wrapper
+compacts the three empty tables between sizes to keep earlier runs from
+inflating later scans. Keep these measurements on a disposable instance.
+CI runs two small sizes as a compatibility check without timing thresholds.
 
 ## GA Indexes
 
@@ -119,42 +124,47 @@ capacity; inspect expired leases and queue age before raising concurrency.
 
 ### Paperless inventory sync (#408)
 
-The Worker syncs the Paperless document list every minute (full list unless
-`paperless.delta_sync_enabled`). Since 2026-09 the sync:
+The API and worker request summary fields from `/api/documents/` in pages of
+100 with `truncate_content=true`. Both build a tag ID lookup, sort documents
+by ID, and send up to 500 rows per insert or update statement. A repeated ID
+starts a new statement. Unchanged inventory rows skip the physical update.
 
-- requests `/api/documents/?fields=id,title,created,modified,tags,correspondent,document_type,original_file_name&truncate_content=true`,
-  so no OCR `content` is transferred or deserialized (the same helper serves
-  the API sync and the consistency check);
-- commits the tag/correspondent/type/custom-field catalog first, then upserts
-  inventory rows in id-ordered transactions of 500 rows, and only then advances
-  the sync cursor (a crash mid-sync re-covers the window next time);
-- locks inventory rows in ascending id order in `claim_jobs` as well, so the
-  claim path and the sync cannot deadlock.
+The two paths have different transaction boundaries.
 
-The operator-triggered sync in the API still upserts in a single transaction
-(it now also skips `content`); batching it the same way is a follow-up.
+- A manual API sync publishes catalogs, inventory and its cursor in one
+  transaction. Locks can span the full scan even with batched statements.
+- The worker commits the catalog first and checks that the scan is still
+  current before each inventory transaction of at most 500 documents.
+  Trigger requests must be durable before the poller advances its cursor.
+  A later attempt can replay an interrupted window.
 
-Expected impact (estimated, not yet measured on a production archive): the
-list payload shrinks from roughly `documents × average OCR text` (about
-10-50 KB per document, i.e. hundreds of MB per minute at 20k documents) to
-about 0.3 KB per document (~6 MB at 20k); peak Worker memory during the sync
-drops by the same order; the longest sync transaction holds at most 500 row
-locks instead of the whole archive, so `claim_jobs`, `complete_job` and
-`fail_job` wait at most one batch. Record measured before/after numbers here
-with `scripts/perf/run_postgres_inventory_benchmark.sh` and Worker RSS when a
-large archive is available. The `delta_sync_enabled` default stays `false`:
-the full list is now cheap, and flipping the default would change the
-runtime-settings contract.
+See [sync and maintenance](OPERATIONS.md#paperless-sync-and-maintenance)
+for the initial full scan, overlap and cases that invalidate a delta cursor.
+
+A separate local HTTP experiment timed `POST /api/paperless/sync-metadata`
+with PostgreSQL 18.7, a simulated Paperless service and the workflow paused.
+It compared repeated full syncs of unchanged data before and after batching.
+
+| Additional fixture data | Repetitions | Earlier median | Batched median |
+| --- | ---: | ---: | ---: |
+| 5,200 documents | 5 | 1,345 ms | 143 ms |
+| 1,600 each of tags, correspondents, types and custom fields | 3 | 1,376 ms | 124 ms |
+
+The document sample retained identical values and row versions. The catalog
+test also removed all 6,400 extra entries upstream and verified their removal
+after a successful refresh. These timings include local HTTP and database
+work. Latency, change volume and archive size will affect a real deployment.
 
 ### Claim query plan (#412)
 
-`claim_jobs` claims in up to three passes, each served by an index in
-`ORDER BY` order and stopped after `limit` rows: expired leases via
-`jobs_lease_until_idx`, queued retries via the partial `idx_jobs_claim_retry`
-(migration 0053), and remaining queued jobs via `idx_jobs_claim`. The ignored
-DB test `claim_job_passes_use_ordered_indexes`
-(`crates/archivist-db/tests/claim_jobs_stale_lease.rs`) asserts via `EXPLAIN`
-that each pass scans its index and plans no `Sort` node.
+The three candidate scans in `claim_jobs` can use `jobs_lease_until_idx`,
+`idx_jobs_claim_retry` (migration 0053) and `idx_jobs_claim`, respectively.
+The database test `claim_job_passes_use_ordered_indexes` in
+`crates/archivist-db/tests/claim_jobs_stale_lease.rs` disables sequential
+and bitmap scans to verify that an ordered path exists for each pass.
+With normal planner settings, PostgreSQL may prefer a bitmap scan and
+a sort for a small number of expired leases. Inspect the actual plan and
+buffer counts with representative data.
 
 ## Operational Targets
 
@@ -174,7 +184,36 @@ If the database is slow, inspect:
 - slow storage for PostgreSQL
 - too many concurrent workers for the model provider
 
+## Inventory Query Snapshot
+
+One local run on PostgreSQL 18.7 (Apple Silicon) used migrations through
+0064 and the default sizes in ascending order. The wrapper used a local
+PostgreSQL socket in place of Docker for this measurement. Values are
+PostgreSQL execution times in milliseconds for a single run per size.
+They exclude fixture creation, planning, HTTP and model calls.
+
+| Documents | Backlog | First page | Last via offset | Last via cursor | Job activity | Auto-selector |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 | 2.725 | 0.061 | 5.028 | 0.058 | 2.773 | 2.956 |
+| 50,000 | 9.871 | 0.057 | 19.101 | 0.105 | 2.695 | 2.744 |
+| 100,000 | 29.833 | 0.086 | 59.064 | 0.058 | 2.392 | 3.036 |
+
+The worker passes each returned 16 candidates from 20,000 jobs.
+
+| Documents | Expired leases | Retries | Queued |
+| ---: | ---: | ---: | ---: |
+| 10,000 | 0.445 | 0.100 | 0.065 |
+| 50,000 | 0.358 | 0.063 | 0.042 |
+| 100,000 | 0.991 | 0.077 | 0.070 |
+
+Prefer the cursor for sequential navigation. The offset query reads past
+all preceding documents. The cursor can start at the requested ID. Filters
+and the separate total count can still dominate the API response time.
+
 ## GA Benchmark Snapshot
+
+The historical run below used an earlier schema and a single worker claim
+query. Its fixture and claim timings differ from the current benchmark.
 
 The v1.0 GA benchmark was run with:
 

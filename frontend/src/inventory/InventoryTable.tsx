@@ -13,14 +13,15 @@ type InventoryTableProps = {
   loadError?: string | null;
   onRetry?: () => void;
   pendingRows?: ReadonlySet<number>;
+  queueDisabled?: boolean;
   selected: Set<number>;
   allOnPageSelected: boolean;
   onToggleSelect: (documentId: number) => void;
   onToggleSelectAll: () => void;
   languages: ReturnType<typeof languageOptions>;
   onTriggerOcr: (documentId: number) => void;
-  onTriggerMetadata: (documentId: number) => void;
-  onTriggerPipeline: (documentId: number) => void;
+  onTriggerMetadata?: (documentId: number) => void;
+  onTriggerPipeline?: (documentId: number) => void;
   onDiagnose: (documentId: number) => void;
 };
 
@@ -30,6 +31,7 @@ export function InventoryTable({
   loadError = null,
   onRetry,
   pendingRows,
+  queueDisabled,
   selected,
   allOnPageSelected,
   onToggleSelect,
@@ -98,6 +100,7 @@ export function InventoryTable({
                 item={item}
                 selected={selected.has(item.paperless_document_id)}
                 pending={pendingRows?.has(item.paperless_document_id) ?? false}
+                queueDisabled={queueDisabled}
                 onToggleSelect={onToggleSelect}
                 languages={languages}
                 t={t}

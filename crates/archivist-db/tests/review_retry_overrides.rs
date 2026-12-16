@@ -33,7 +33,7 @@ async fn fixture() -> Option<Fixture> {
     pool.execute(
         r#"
         truncate paperless_apply_intents, review_items, jobs, pipeline_runs,
-                 document_inventory, audit_events, metrics_counters, users
+                 document_inventory, audit_events, metrics_counters, settings, users
         restart identity cascade
         "#,
     )
@@ -104,11 +104,67 @@ async fn status_of(pool: &DbPool, review_id: Uuid) -> String {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn disabled_metadata_keeps_all_pending_suggestions_and_creates_no_replacement() {
+    let Some(fixture) = fixture().await else {
+        return;
+    };
+    let mut settings = archivist_db::get_runtime_settings(&fixture.pool)
+        .await
+        .unwrap();
+    settings.workflow.enabled_stages = vec![Stage::Ocr];
+    archivist_db::update_runtime_settings(&fixture.pool, &settings, fixture.actor_id)
+        .await
+        .unwrap();
+    let result = retry_review_with_overrides(
+        &fixture.pool,
+        fixture.review_ids[0],
+        fixture.actor_id,
+        &json!({}),
+    )
+    .await
+    .unwrap();
+    for id in &fixture.review_ids {
+        assert_eq!(status_of(&fixture.pool, *id).await, "pending");
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from pipeline_runs")
+            .fetch_one(&fixture.pool)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(matches!(result, ReviewRetryOutcome::StageDisabled));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn retry_rejects_all_pending_siblings_and_queues_an_overridden_metadata_run() {
     let Some(fixture) = fixture().await else {
         return;
     };
     let overrides = json!({ "provider_name": "cloud", "model": "m-2" });
+    // A provider changed since the dialog opened. No decisions are consumed.
+    let conflict = retry_review_with_overrides(
+        &fixture.pool,
+        fixture.review_ids[0],
+        fixture.actor_id,
+        &overrides,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(conflict, ReviewRetryOutcome::ProviderChanged));
+    for id in &fixture.review_ids {
+        assert_eq!(status_of(&fixture.pool, *id).await, "pending");
+    }
+    let mut settings = archivist_db::get_runtime_settings(&fixture.pool)
+        .await
+        .unwrap();
+    let mut cloud = archivist_core::AiProviderSettings::ollama_default();
+    cloud.name = "cloud".to_owned();
+    settings.ai.providers.push(cloud);
+    archivist_db::update_runtime_settings(&fixture.pool, &settings, fixture.actor_id)
+        .await
+        .unwrap();
     let outcome = retry_review_with_overrides(
         &fixture.pool,
         fixture.review_ids[0],
@@ -304,6 +360,96 @@ async fn metadata_options_prompt_lookup_and_review_document_resolve_from_local_t
         .execute(pool)
         .await
         .expect("cleanup prompt");
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn prompt_activation_failure_rolls_back_creation_and_audit() {
+    let fixture = fixture().await.unwrap();
+    // The temporary check fails only on the last UPDATE, after allocating a
+    // version, recording prompt.created and deactivating the original prompt.
+    let url = std::env::var("DATABASE_URL").unwrap();
+    let pool = connect(&url, 1).await.unwrap();
+    pool.execute(
+        "create temporary table prompts (
+            like public.prompts including all,
+            constraint reject_test_activation check (not (active and name = 'rejected'))
+        )",
+    )
+    .await
+    .unwrap();
+    pool.execute(
+        "insert into prompts (stage, name, version, content, active)
+         values ('metadata', 'original', 1, 'unchanged', true)",
+    )
+    .await
+    .unwrap();
+    let failure = archivist_db::save_prompt_version(
+        &pool,
+        archivist_db::PromptVersionInput {
+            stage: Stage::Metadata,
+            name: "rejected",
+            content: "new",
+            output_schema: None,
+            experiment_group: None,
+            activate: true,
+        },
+        fixture.actor_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(format!("{failure:#}").contains("reject_test_activation"));
+    let remaining = archivist_db::list_prompts(&pool).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].name, "original");
+    assert!(remaining[0].active);
+    let events: i64 = sqlx::query_scalar(
+        "select count(*) from audit_events where event_type in ('prompt.created', 'prompt.activated')"
+    ).fetch_one(&pool).await.unwrap();
+    assert_eq!(events, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn simultaneous_prompt_saves_activate_in_version_order_with_paired_audit_events() {
+    let fixture = fixture().await.unwrap();
+    let pool = &fixture.pool;
+    let save = |content| {
+        archivist_db::save_prompt_version(
+            pool,
+            archivist_db::PromptVersionInput {
+                stage: Stage::Metadata,
+                name: "parallel",
+                content,
+                output_schema: None,
+                experiment_group: Some("A"),
+                activate: true,
+            },
+            fixture.actor_id,
+        )
+    };
+    let (one, two) = tokio::join!(save("first"), save("second"));
+    let mut saved = [one.unwrap(), two.unwrap()];
+    saved.sort_by_key(|p| p.version);
+    for (i, version) in saved.iter().enumerate() {
+        assert_eq!(version.version as usize, i + 1);
+        assert!(version.active);
+        let stored = get_prompt_by_id(pool, version.id).await.unwrap().unwrap();
+        assert_eq!(stored.active, i == 1);
+        assert_eq!(stored.content, version.content);
+        let events: Vec<(String, String)> = sqlx::query_as(
+            "select event_type, xmin::text from audit_events where after->>'prompt_id' = $1
+             order by chain_position",
+        )
+        .bind(version.id.to_string())
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "prompt.created");
+        assert_eq!(events[1].0, "prompt.activated");
+        assert_eq!(events[0].1, events[1].1);
+    }
 }
 
 #[tokio::test]

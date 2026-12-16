@@ -1,6 +1,14 @@
 /* Review queue. Keep the document and its proposed changes together. */
 .reviews-page { container: reviews / inline-size; }
 .review-toolbar .field-hint:first-of-type { margin-left: auto; }
+.review-pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.review-pager .field-hint { margin: 0; font-variant-numeric: tabular-nums; }
 .review-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 
 .review-item {
@@ -82,6 +90,11 @@
 }
 
 .review-unsaved {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
   margin: 0;
   color: var(--warning-text);
   background: var(--warning-bg);
@@ -121,6 +134,43 @@
 .metadata-review-row small { color: var(--muted); font-size: 12px; }
 .metadata-review-row > :nth-child(2):last-child { grid-column: span 2; }
 
+.review-details {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  padding: 4px 16px;
+  overflow-wrap: anywhere;
+}
+.review-details :is(dl, dd, ul) { margin: 0; }
+.review-details dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 6px 16px;
+  align-items: baseline;
+  padding-block: 10px;
+}
+.review-details dl > div + div { border-top: 1px solid var(--line); }
+.review-details dt { font-weight: 650; }
+.review-details .review-fields > div {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding-block: 4px;
+}
+.review-fields dt { font-size: 13px; color: var(--ink-2); }
+.review-fields dd { white-space: pre-wrap; }
+.review-tags { display: flex; gap: 6px; flex-wrap: wrap; padding: 0; list-style: none; }
+.review-tags li {
+  max-width: 100%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 13px;
+  padding: 3px 8px;
+}
+.review-creation dt { color: var(--teal-fg); }
+.review-creation .review-tags li { border-color: var(--teal-border); background: var(--teal-soft); }
+.review-details small { display: block; color: var(--muted); padding-bottom: 10px; }
+.review-document-text { white-space: pre-wrap; overflow: auto; max-height: 12rem; }
+
 @container reviews (max-width: 920px) {
   .metadata-review-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .metadata-review-row > [data-review-edit] { grid-column: 1 / -1; }
@@ -130,6 +180,7 @@
 }
 
 @container reviews (max-width: 670px) {
+  .review-details > dl > div { grid-template-columns: minmax(0, 1fr); }
   .review-toolbar .field-hint:first-of-type { margin-left: 0; }
   .review-toolbar .review-batch:disabled { display: none; }
   .review-item {
@@ -154,6 +205,8 @@
 }
 
 @container reviews (max-width: 490px) {
+  .review-pager .field-hint { order: -1; flex-basis: 100%; text-align: center; }
+  .review-pager button { flex: 1; font-size: 13px; padding: 8px; }
   .metadata-review-row { grid-template-columns: minmax(0, 1fr); padding: 12px; }
 }
 
@@ -166,15 +219,19 @@
 
 .review-warnings span {
   display: inline-flex;
+  min-width: 0;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: var(--space-1);
   padding: 4px 8px;
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-sm);
   background: var(--brass-soft);
   color: var(--brass);
   font-size: 12px;
   font-weight: 700;
 }
+
+.review-warnings svg { flex: none; }
 
 .review-conflict {
   display: flex;
@@ -212,6 +269,7 @@
   cursor: pointer;
   color: var(--ink-2);
   font-weight: 700;
+  overflow-wrap: anywhere;
 }
 
 .debug-context dl {
@@ -222,13 +280,16 @@
 
 .debug-context dl div {
   display: grid;
-  grid-template-columns: 130px 1fr;
+  grid-template-columns: minmax(0, min(46%, 150px)) minmax(0, 1fr);
   gap: var(--space-2);
 }
 
 .debug-context dt {
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
+
+.debug-context code { white-space: normal; }
 
 .debug-context dd {
   margin: 0;
@@ -330,7 +391,7 @@
   left: 0;
   right: 0;
   z-index: 20;
-  max-height: 240px;
+  max-height: min(240px, 40dvh);
   margin: 2px 0 0;
   padding: var(--space-1) 0;
   overflow-y: auto;
@@ -343,9 +404,12 @@
 
 .searchable-select-list li {
   padding: 6px 10px;
+  scroll-margin-block: 6px;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
+.searchable-select-list li[role='option']:not([aria-disabled]):hover,
 .searchable-select-list li.active {
   background: var(--info-soft);
   color: var(--ink);

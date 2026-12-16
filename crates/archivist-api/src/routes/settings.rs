@@ -47,6 +47,9 @@ pub(crate) fn canonicalize_provider_secrets(
 }
 
 pub(crate) fn prepare_settings_update(request: &mut UpdateSettingsRequest) -> ApiResult<()> {
+    // Legacy reads normalize negative budgets to "off" and clamp percentages.
+    // On an explicit save, report those mistakes before that information is lost.
+    validate_cost_budget_settings(&request.settings.ui)?;
     if request
         .settings
         .workflow
@@ -55,6 +58,11 @@ pub(crate) fn prepare_settings_update(request: &mut UpdateSettingsRequest) -> Ap
     {
         return Err(ApiError::bad_request("apply is not an executable stage"));
     }
+    request
+        .settings
+        .ai
+        .normalize_and_validate_model_catalog()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     // Runtime normalization can append provider presets, so it must happen
     // before provider validation and the enabled-URL preflight. Performing it
     // again after those checks could create unchecked persisted providers.
@@ -64,6 +72,25 @@ pub(crate) fn prepare_settings_update(request: &mut UpdateSettingsRequest) -> Ap
         .ai
         .normalize_and_validate_providers()
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let ai = &request.settings.ai;
+    let uses_metadata = request
+        .settings
+        .workflow
+        .enabled_stages
+        .contains(&Stage::Metadata)
+        || ai
+            .stage_models
+            .iter()
+            .any(|entry| entry.stage == Stage::Metadata);
+    if uses_metadata
+        && ai
+            .configured_provider(ai.provider_name_for_stage(Stage::Metadata))
+            .is_some_and(|provider| provider.kind == AiProviderKind::Mineru)
+    {
+        return Err(ApiError::bad_request(
+            "MinerU only supports OCR. Choose a text provider for metadata.",
+        ));
+    }
     if let Some(provider_secrets) = request.provider_secrets.take() {
         request.provider_secrets = Some(canonicalize_provider_secrets(
             &request.settings,
@@ -162,7 +189,6 @@ pub(crate) async fn update_settings(
             }
         }
     }
-    validate_cost_budget_settings(&request.settings.ui)?;
     // Disabled providers/profiles may carry placeholder URLs (the seeded
     // `openai-compatible` example points at localhost); they are not active
     // outbound targets, and enabling one is itself a settings save — the

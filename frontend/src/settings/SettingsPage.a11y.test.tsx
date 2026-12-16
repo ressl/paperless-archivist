@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { cleanup, render, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, within } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import { I18nProvider } from '../i18n/I18nProvider';
 import type { RuntimeSettings } from '../api/client';
@@ -29,8 +29,11 @@ function settingsFixture(): RuntimeSettings {
       ollama_base_url: 'http://localhost:11434',
       default_text_model: 'llama3',
       default_vision_model: 'llava',
-      stage_models: [],
-      providers: [],
+      stage_models: [{ stage: 'ocr', provider: 'ollama', model: 'llava' }],
+      providers: [{
+        name: 'ollama', kind: 'ollama', base_url: 'http://localhost:11434', enabled: true,
+        default_text_model: 'llama3', default_vision_model: 'llava', tuning: {}
+      }],
       external_provider_warning_acknowledged: true
     },
     security: {
@@ -100,6 +103,7 @@ vi.mock('../api/client', async () => {
     ...actual,
     api: {
       ...actual.api,
+      paperlessCustomFields: vi.fn(async () => ({ items: [{ id: 7, name: 'Invoice number' }], truncated: false })),
       settings: vi.fn(async () => settingsFixture()),
       ollamaModels: vi.fn(async () => ({ provider: 'ollama', models: [] }))
     }
@@ -111,19 +115,23 @@ describe('<SettingsPage> a11y shell', () => {
     cleanup();
   });
 
-  it('renders the settings page shell without axe violations', async () => {
+  it('labels model choices and reload actions and checks the loaded settings form with axe', async () => {
     const { SettingsPage } = await import('./SettingsPage');
     const { container } = render(
       <I18nProvider>
         <SettingsPage setError={() => undefined} />
       </I18nProvider>
     );
-    await waitFor(
-      () => {
-        expect(container.querySelector('.page')).not.toBeNull();
-      },
-      { timeout: 5000 }
-    );
+    const defaults = within(await screen.findByRole('group', { name: 'AI Defaults' }, { timeout: 5000 }));
+    for (const name of ['Default text model', 'Default vision model', 'Backup model after a vision failure']) {
+      expect(defaults.getByRole('combobox', { name })).toBeVisible();
+    }
+    expect(defaults.getAllByRole('button', { name: 'Reload installed Ollama models' })).toHaveLength(3);
+    const cloud = within(screen.getByRole('group', { name: 'ollama-cloud' }));
+    expect(cloud.getAllByRole('button', { name: 'Refresh available models' })).toHaveLength(2);
+    expect(cloud.getByRole('combobox', { name: 'ollama-cloud text model' })).toBeVisible();
+    expect(cloud.getByRole('combobox', { name: 'ollama-cloud vision model' })).toBeVisible();
+    expect(screen.getByRole('combobox', { name: 'OCR model ID' })).toHaveValue('llava');
     const results = await axe(container, {
       rules: {
         region: { enabled: false },

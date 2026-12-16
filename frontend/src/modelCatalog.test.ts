@@ -3,6 +3,8 @@ import type { RuntimeSettings } from './api/client';
 import {
   MINIMAX_M3_MODEL,
   SGLANG_MINIMAX_M3_PROVIDER_NAME,
+  defaultModelForProvider,
+  isOllamaCloudProvider,
   modelOptions,
   recommendedModel,
   withModelDefaults
@@ -24,6 +26,33 @@ function oldSettings(): RuntimeSettings {
     fields: {}
   } as unknown as RuntimeSettings;
 }
+
+describe('worker model selection', () => {
+  it('uses the configured Ollama endpoint for discovery even if the label suggests another type', () => {
+    expect(isOllamaCloudProvider({
+      kind: 'ollama', name: 'private-cloud', base_url: 'http://ollama:11434'
+    })).toBe(false);
+    expect(isOllamaCloudProvider({
+      kind: 'ollama', name: 'remote', base_url: 'https://OLLAMA.com/'
+    })).toBe(true);
+  });
+
+  it('prioritises global defaults only for the selected provider, then uses the same fallback as the worker', () => {
+    const { ai } = oldSettings();
+    const other = { name: 'other', default_text_model: ' custom ', default_vision_model: null };
+    const selected = { ...other, name: ' OLLAMA ' };
+    ai.default_text_model = ' global ';
+    ai.default_vision_model = ' vision ';
+    expect(defaultModelForProvider(ai, other, 'text')).toBe('custom');
+    expect(defaultModelForProvider(ai, selected, 'text')).toBe('global');
+    expect(defaultModelForProvider(ai, other, 'vision')).toBe('vision');
+    ai.default_text_model = ' ';
+    ai.default_vision_model = '';
+    expect(defaultModelForProvider(ai, selected, 'text')).toBe('custom');
+    expect(defaultModelForProvider(ai, { ...other, default_text_model: ' ' }, 'text')).toBe('qwen3:8b');
+    expect(defaultModelForProvider(ai, selected, 'vision')).toBe('qwen2.5vl:7b');
+  });
+});
 
 describe('SGLang MiniMax M3 model defaults', () => {
   it('adds the exact M3 model without replacing the generic Qwen recommendation', () => {

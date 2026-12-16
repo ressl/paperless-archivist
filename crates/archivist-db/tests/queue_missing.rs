@@ -6,8 +6,9 @@
 
 use archivist_core::{ProcessingMode, Stage, WorkflowRules};
 use archivist_db::{
-    DbPool, connect, custom_field_ids_for_names, migrate, queue_missing_pipeline,
-    queue_missing_stage, tag_id_pairs_for_names,
+    DbPool, ManualBatchCounts, connect, custom_field_ids_for_names, failed_document_ids,
+    manual_batch_counts, migrate, queue_missing_pipeline, queue_missing_stage,
+    tag_id_pairs_for_names,
 };
 use sqlx::Executor;
 use tokio::sync::{Mutex, MutexGuard};
@@ -52,6 +53,78 @@ async fn seed_inventory(pool: &DbPool, count: i32, ocr_status: &str) {
         .await
         .expect("seed inventory row");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn batch_preview_matches_manual_queues_with_mixed_stage_states_and_tags() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    pool.execute(
+        r#"
+        insert into document_inventory
+          (paperless_document_id, current_tags, ocr_status, metadata_status, current_run_status,
+           has_tagging_completion_tag, has_full_completion_tag, completion_claim_until)
+        values
+          (1, '{" BÜRO "}', 'unknown', 'failed', null, false, false, null),
+          (2, '{Büro}', 'rejected', 'unknown', null, false, false, null),
+          (3, '{Büro,PRIVAT}', 'failed', 'failed', null, false, false, null),
+          (4, '{}', 'failed', 'failed', null, false, false, null),
+          (5, '{Büro}', 'failed', 'failed', 'running', false, false, null),
+          (6, '{Büro}', 'unknown', 'unknown', null, false, false, now() + interval '5 minutes'),
+          (7, '{Büro}', 'succeeded', 'failed', null, true, false, null),
+          (8, '{Büro}', 'succeeded', 'unknown', null, false, true, null),
+          (9, '{Büro}', 'failed', 'succeeded', null, false, false, null),
+          (10, '{Büro}', 'skipped', 'rejected', null, false, false, null);
+    "#,
+    )
+    .await
+    .unwrap();
+    let rules = WorkflowRules {
+        include_tags: vec!["büro".into()],
+        exclude_tags: vec!["Privat".into()],
+    };
+    for (stages, full, failed) in [
+        (vec![Stage::Metadata], 2, 4),
+        (vec![Stage::Ocr], 2, 3),
+        (vec![], 0, 0),
+        (vec![Stage::Ocr, Stage::Metadata], 3, 5),
+    ] {
+        let preview = manual_batch_counts(&pool, &stages, &rules).await.unwrap();
+        assert_eq!(
+            preview,
+            ManualBatchCounts {
+                missing_ocr: 2,
+                full,
+                failed
+            }
+        );
+        assert_eq!(
+            failed_document_ids(&pool, &stages).await.unwrap().len() as i64,
+            failed
+        );
+    }
+    assert!(queued_document_ids(&pool).await.is_empty());
+    let stages = [Stage::Ocr, Stage::Metadata];
+    let preview = manual_batch_counts(&pool, &stages, &rules).await.unwrap();
+    let count = queue_missing_pipeline(
+        &pool,
+        &stages,
+        ProcessingMode::ManualReview,
+        "manual-batch",
+        "test",
+        &rules,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, preview.full);
+    assert_eq!(queued_document_ids(&pool).await, vec![1, 2, 9]);
+    let refreshed = manual_batch_counts(&pool, &stages, &rules).await.unwrap();
+    assert_eq!(refreshed.full, 0);
+    assert_eq!(refreshed.missing_ocr, 0);
+    assert_eq!(refreshed.failed, 3);
 }
 
 #[tokio::test]

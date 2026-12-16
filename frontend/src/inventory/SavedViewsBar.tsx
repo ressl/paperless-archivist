@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Bookmark, Download, Save, Trash2, X } from 'lucide-react';
+import { Bookmark, Download, RefreshCw, Save, Trash2, Undo2, X } from 'lucide-react';
 import { api, isApiError, type InventorySavedView } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import { useConfirm } from '../lib/ConfirmDialog';
@@ -9,6 +9,7 @@ import { filtersToParams, filtersToUrl, parseFiltersFromSearch, type Filters } f
 
 type SavedViewsBarProps = {
   filters: Filters;
+  searchPending: boolean;
   /** Replace the active filters with a saved view's filters. */
   applyFilters: (filters: Filters) => void;
   setError: (error: string | null) => void;
@@ -19,11 +20,10 @@ type SavedViewsBarProps = {
  *
  * Views are stored server-side per user (`/api/inventory/views`), so they
  * survive reloads and follow the user across browsers; the active filters
- * themselves also live in the URL. An API error on the initial list load
- * (e.g. an API-token session, which has no personal views) only hides the
- * picker instead of raising a page-level error.
+ * themselves also live in the URL. A failed list refresh must leave confirmed
+ * writes visible and must not interfere with the independent export.
  */
-export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBarProps) {
+export function SavedViewsBar({ filters, searchPending, applyFilters, setError }: SavedViewsBarProps) {
   const { t } = useI18n();
   const { confirm, dialog: confirmDialog } = useConfirm();
   const views = useResource((signal) => api.inventoryViews({ signal }), []);
@@ -37,12 +37,23 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
   const selected = items.find((view) => view.id === selectedId) ?? null;
   const currentQuery = filtersToUrl(filters);
   const params = filtersToParams(filters);
+  const stored = selected && parseFiltersFromSearch(selected.query);
+  const modified = selected && stored && filtersToUrl(stored) !== currentQuery;
+
+  const remember = (view: InventorySavedView) => {
+    views.setData((current) => ({
+      items: [...(current?.items ?? []).filter((item) => item.id !== view.id), view]
+    }));
+  };
 
   const selectView = (id: string) => {
     setSelectedId(id);
     setNotice(null);
     const view = items.find((item) => item.id === id);
-    if (view) applyFilters(parseFiltersFromSearch(view.query));
+    if (!view) return;
+    const next = parseFiltersFromSearch(view.query);
+    if (next) applyFilters(next);
+    else setError(t('inventory.invalid_filters'));
   };
 
   const perform = async (action: () => Promise<void>) => {
@@ -60,23 +71,25 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
   const saveNew = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = name.trim();
-    if (!trimmed) return;
+    if (searchPending || busy || !trimmed) return;
     void perform(async () => {
       const view = await api.createInventoryView(trimmed, currentQuery);
-      await views.reload();
+      remember(view);
       setSelectedId(view.id);
       setNaming(false);
       setName('');
       setNotice(t('inventory.views.saved', { name: view.name }));
+      await views.reload();
     });
   };
 
   const updateSelected = () => {
-    if (!selected) return;
+    if (searchPending || !selected || !modified) return;
     void perform(async () => {
       const view = await api.updateInventoryView(selected.id, selected.name, currentQuery);
-      await views.reload();
+      remember(view);
       setNotice(t('inventory.views.updated', { name: view.name }));
+      await views.reload();
     });
   };
 
@@ -96,11 +109,17 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
         if (!(isApiError(err) && err.status === 404)) throw err;
       }
       setSelectedId('');
+      views.setData((current) => ({
+        items: (current?.items ?? []).filter((item) => item.id !== selected.id)
+      }));
       await views.reload();
     });
   };
 
-  const viewsAvailable = views.error == null;
+  const viewsAvailable = views.data != null;
+  // API-token sessions have no personal views.
+  const canRetry = views.error != null &&
+    !(isApiError(views.error) && [401, 403].includes(views.error.status));
 
   return (
     <div className="toolbar inventory-views-bar" id="inventory-views">
@@ -110,9 +129,9 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
             <Bookmark size={16} aria-hidden="true" />
             <select
               aria-label={t('inventory.views.label')}
-              value={selectedId}
-              title={items.find((view) => view.id === selectedId)?.name ?? t('inventory.views.label')}
-              disabled={busy}
+              value={selected?.id ?? ''}
+              title={selected?.name ?? t('inventory.views.label')}
+              disabled={busy || views.loading}
               onChange={(event) => selectView(event.target.value)}
             >
               <option value="">{t('inventory.views.placeholder')}</option>
@@ -122,13 +141,18 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
             </select>
           </label>
           {!naming && (
-            <button type="button" className="chip-button" disabled={busy} onClick={() => setNaming(true)}>
+            <button type="button" className="chip-button" disabled={busy || searchPending} onClick={() => setNaming(true)}>
               <Save size={14} aria-hidden="true" /> {t('inventory.views.save')}
             </button>
           )}
           {selected && (
             <>
-              <button type="button" className="chip-button" disabled={busy} onClick={updateSelected}>
+              {modified && (
+                <button type="button" className="chip-button" disabled={busy} onClick={() => selectView(selected.id)}>
+                  <Undo2 size={14} aria-hidden="true" /> {t('inventory.views.restore')}
+                </button>
+              )}
+              <button type="button" className="chip-button" disabled={busy || searchPending || !modified} onClick={updateSelected}>
                 {t('inventory.views.update')}
               </button>
               <button type="button" className="chip-button" disabled={busy} onClick={() => void deleteSelected()}>
@@ -138,12 +162,24 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
           )}
         </>
       )}
-      <a className="button-link" aria-label={t('inventory.export_csv')} title={t('inventory.export_csv')} href={api.inventoryExportUrl(params, 'csv')}>
-        <Download size={15} aria-hidden="true" /> CSV
-      </a>
-      <a className="button-link" aria-label={t('inventory.export_json')} title={t('inventory.export_json')} href={api.inventoryExportUrl(params, 'json')}>
-        <Download size={15} aria-hidden="true" /> JSON
-      </a>
+      {canRetry && (
+        <button type="button" className="chip-button" disabled={busy} onClick={() => void views.reload()}>
+          <RefreshCw size={14} aria-hidden="true" /> {t('inventory.views.retry')}
+        </button>
+      )}
+      <div className="inventory-export-group">
+        {(['csv', 'json'] as const).map((format) => {
+          const label = t(`inventory.export_${format}`);
+          const content = <><Download size={15} aria-hidden="true" /> {format.toUpperCase()}</>;
+          return searchPending ? (
+            <button key={format} type="button" className="button-link" disabled aria-label={label}>{content}</button>
+          ) : (
+            <a key={format} className="button-link" aria-label={label} title={label} href={api.inventoryExportUrl(params, format)}>
+              {content}
+            </a>
+          );
+        })}
+      </div>
       {viewsAvailable && naming && (
         <form className="inventory-views-form" onSubmit={saveNew}>
           <input
@@ -155,7 +191,7 @@ export function SavedViewsBar({ filters, applyFilters, setError }: SavedViewsBar
             placeholder={t('inventory.views.name')}
             onChange={(event) => setName(event.target.value)}
           />
-          <button type="submit" className="chip-button" disabled={busy || !name.trim()}>
+          <button type="submit" className="chip-button" disabled={busy || searchPending || !name.trim()}>
             <Save size={14} aria-hidden="true" /> {t('generic.save')}
           </button>
           <button type="button" className="chip-button" onClick={() => setNaming(false)}>

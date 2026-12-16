@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Paperless Archivist API
-  version: 1.21.1
+  version: 1.22.0
 servers:
   - url: /
 security:
@@ -186,6 +186,57 @@ components:
         Comma-separated Paperless document type ids and/or `none` (documents
         without a document type); any of them matches. At most 100 ids; any
         other value is rejected with 400.
+    AuditActorFilter:
+      in: query
+      name: actor
+      required: false
+      schema: { type: string, maxLength: 200 }
+      description: >-
+        Username (case-insensitive), user UUID, or raw actor id such as an
+        API token name.
+    AuditActorTypeFilter:
+      in: query
+      name: actor_type
+      required: false
+      schema: { type: string, maxLength: 200 }
+      description: Exact actor type, e.g. user, api_token, worker, system.
+    AuditDocumentIdFilter:
+      in: query
+      name: document_id
+      required: false
+      schema: { type: integer }
+      description: Paperless document id.
+    AuditEventTypeFilter:
+      in: query
+      name: event_type
+      required: false
+      schema: { type: string }
+      description: Comma-separated exact event types (at most 20).
+    AuditOutcomeFilter:
+      in: query
+      name: outcome
+      required: false
+      schema: { type: string, maxLength: 200 }
+    AuditFromFilter:
+      in: query
+      name: from
+      required: false
+      schema: { type: string }
+      description: Inclusive lower bound; RFC 3339 timestamp or YYYY-MM-DD (midnight UTC).
+    AuditToFilter:
+      in: query
+      name: to
+      required: false
+      schema: { type: string }
+      description: >-
+        Exclusive upper bound; RFC 3339 timestamp, or YYYY-MM-DD which
+        includes that whole day (UTC).
+    QueueRevision:
+      name: expected_revision
+      in: query
+      required: false
+      description: Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs.
+      schema: { type: string, format: uuid }
     ConditionalCsrfToken:
       name: X-CSRF-Token
       in: header
@@ -211,6 +262,11 @@ components:
     Stage:
       type: string
       enum: [ocr, metadata, apply]
+    WorkflowStages:
+      type: array
+      uniqueItems: true
+      items: { type: string, enum: [ocr, metadata] }
+      description: Enabled processing steps in execution order. An empty array suspends automatic processing.
     ProcessingMode:
       type: string
       enum: [manual_review, auto_select_review, full_auto]
@@ -385,8 +441,8 @@ components:
         base_url: { type: string }
         default_text_model: { type: [string, "null"] }
         default_vision_model: { type: [string, "null"] }
-        cost_per_1m_input_tokens_usd: { type: [number, "null"], format: double }
-        cost_per_1m_output_tokens_usd: { type: [number, "null"], format: double }
+        cost_per_1m_input_tokens_usd: { type: [number, "null"], format: double, minimum: 0 }
+        cost_per_1m_output_tokens_usd: { type: [number, "null"], format: double, minimum: 0 }
         secret_id: { type: [string, "null"], format: uuid }
         enabled: { type: boolean }
         tuning: { $ref: "#/components/schemas/ProviderTuning" }
@@ -805,8 +861,8 @@ components:
         base_url: { type: string }
         default_text_model: { type: [string, "null"] }
         default_vision_model: { type: [string, "null"] }
-        cost_per_1m_input_tokens_usd: { type: [number, "null"], format: double }
-        cost_per_1m_output_tokens_usd: { type: [number, "null"], format: double }
+        cost_per_1m_input_tokens_usd: { type: [number, "null"], format: double, minimum: 0 }
+        cost_per_1m_output_tokens_usd: { type: [number, "null"], format: double, minimum: 0 }
         secret_id: { type: [string, "null"], format: uuid }
         enabled: { type: boolean }
         tuning: { $ref: "#/components/schemas/ProviderTuningInput" }
@@ -840,12 +896,13 @@ components:
           description: Redacted failure detail. Never contains provider credentials.
     ModelCatalogEntryInput:
       type: object
+      description: Model IDs are trimmed and case-sensitive. Each provider kind and capability pair has its own set of unique IDs.
       required: [provider_kind, capability, model_id]
       additionalProperties: false
       properties:
         provider_kind: { $ref: "#/components/schemas/AiProviderKind" }
         capability: { $ref: "#/components/schemas/ModelCapability" }
-        model_id: { type: string }
+        model_id: { type: string, minLength: 1, pattern: '\S' }
         label: { type: [string, "null"] }
         recommended: { type: boolean }
         usage_tier:
@@ -1063,7 +1120,12 @@ components:
       additionalProperties: false
       properties:
         debug_console_enabled: { type: boolean }
-        monthly_cost_budget_usd: { type: [number, "null"], format: double, minimum: 0 }
+        monthly_cost_budget_usd:
+          type: [number, "null"]
+          format: double
+          minimum: 0
+          maximum: 1000000000
+          description: Monthly alert threshold in USD. Zero and null disable alerts.
         cost_budget_warning_percent: { type: integer, minimum: 1, maximum: 100 }
     RuntimeSettingsInput:
       type: object
@@ -1130,7 +1192,14 @@ components:
         delta_cursor:
           type: [string, "null"]
           format: date-time
-        synced_documents: { type: integer }
+        documents: { type: integer, description: Document summaries returned by this full or incremental scan. }
+        tags: { type: integer }
+        correspondents: { type: integer }
+        document_types: { type: integer }
+        custom_fields: { type: integer, description: Custom fields returned by the scan, zero if unavailable. }
+        custom_fields_synced:
+          type: boolean
+          description: False when Paperless did not return a complete list and the previous custom field catalog was retained.
     PaperlessConsistencyMismatch:
       type: object
       required: [paperless_document_id, fields]
@@ -1493,6 +1562,22 @@ components:
         description: { type: string }
         action_key: { type: [string, "null"] }
         count: { type: [integer, "null"], format: int64 }
+        details:
+          description: Optional values for localizing blocked job, provider cooldown and quota alerts.
+          oneOf:
+            - type: object
+              required: [blocked_by_failed, blocked_by_review]
+              properties:
+                blocked_by_failed: { type: integer, format: int64, minimum: 0 }
+                blocked_by_review: { type: integer, format: int64, minimum: 0 }
+            - type: object
+              required: [providers]
+              properties:
+                providers: { type: array, items: { type: string } }
+            - type: object
+              required: [window]
+              properties:
+                window: { type: string, enum: [hourly, daily] }
     DashboardLiveStatus:
       type: object
       required:
@@ -1510,7 +1595,12 @@ components:
         - needs_attention
       properties:
         generated_at: { type: string, format: date-time }
+        workflow_revision:
+          type: string
+          format: uuid
+          description: Settings revision used to render the workflow controls. Send as expected_revision when changing them.
         workflow_mode: { $ref: "#/components/schemas/ProcessingMode" }
+        enabled_stages: { $ref: "#/components/schemas/WorkflowStages" }
         autopilot_enabled: { type: boolean }
         workflow_safety: { $ref: "#/components/schemas/WorkflowSafetyStatus" }
         selector: { $ref: "#/components/schemas/ServiceProcessingStatus" }
@@ -1534,11 +1624,39 @@ components:
         needs_attention:
           type: array
           items: { $ref: "#/components/schemas/NeedsAttentionItem" }
+    BatchPreview:
+      type: object
+      required: [revision, mode, paused, dry_run, enabled_stages, counts]
+      properties:
+        revision: { type: string, format: uuid }
+        mode: { $ref: "#/components/schemas/ProcessingMode" }
+        paused: { type: boolean }
+        dry_run: { type: boolean }
+        enabled_stages: { $ref: "#/components/schemas/WorkflowStages" }
+        counts:
+          type: object
+          required: [missing_ocr, full, failed]
+          properties:
+            missing_ocr: { type: integer, minimum: 0 }
+            full: { type: integer, minimum: 0 }
+            failed: { type: integer, minimum: 0 }
+    WorkflowPreview:
+      type: object
+      required: [revision, mode, paused, dry_run, eligible_reviews, eligible_documents]
+      properties:
+        revision: { type: string, format: uuid }
+        mode: { $ref: "#/components/schemas/ProcessingMode" }
+        paused: { type: boolean }
+        dry_run: { type: boolean }
+        enabled_stages: { $ref: "#/components/schemas/WorkflowStages" }
+        eligible_reviews: { type: integer, minimum: 0, description: "Currently eligible pending suggestions in the active archive." }
+        eligible_documents: { type: integer, minimum: 0, description: "Distinct documents among those suggestions." }
     UpdateWorkflowModeRequest:
       type: object
       required: [mode]
       properties:
         mode: { $ref: "#/components/schemas/ProcessingMode" }
+        expected_revision: { type: string, format: uuid }
     WorkflowSafetyStatus:
       type: object
       required: [paused, dry_run]
@@ -1557,6 +1675,7 @@ components:
       type: object
       additionalProperties: false
       properties:
+        expected_revision: { type: string, format: uuid }
         paused: { type: boolean }
         dry_run: { type: boolean }
         hourly_document_limit:
@@ -1625,7 +1744,11 @@ components:
         month_to_date_cost_usd:
           type: [number, "null"]
           format: double
-          description: Null when no provider has token prices configured.
+          description: Sum of priced requests this month. Null when no request can be priced.
+        unpriced_request_count:
+          type: integer
+          minimum: 0
+          description: Monthly requests omitted from the price estimate.
         percent_used: { type: [number, "null"], format: double }
         level:
           type: string
@@ -1638,8 +1761,8 @@ components:
         input_tokens: { type: integer, format: int64 }
         output_tokens: { type: integer, format: int64 }
         avg_duration_ms: { type: [number, "null"], format: double }
-        # Null unless at least one provider has token costs configured.
-        estimated_cost_usd: { type: [number, "null"], format: double }
+        estimated_cost_usd: { type: [number, "null"], format: double, description: Sum of priced calls or null if no call can be priced. }
+        unpriced_request_count: { type: integer, minimum: 0, description: Requests omitted from the cost estimate. }
         jobs_succeeded: { type: integer, format: int64 }
         jobs_failed: { type: integer, format: int64 }
         jobs_cancelled: { type: integer, format: int64 }
@@ -1652,6 +1775,8 @@ components:
         input_tokens: { type: integer, format: int64 }
         output_tokens: { type: integer, format: int64 }
         avg_duration_ms: { type: [number, "null"], format: double }
+        estimated_cost_usd: { type: [number, "null"], format: double }
+        unpriced_request_count: { type: integer, minimum: 0 }
     StatisticsThroughputPoint:
       type: object
       required: [bucket, succeeded, failed, cancelled]
@@ -1673,9 +1798,8 @@ components:
         input_tokens: { type: integer, format: int64 }
         output_tokens: { type: integer, format: int64 }
         avg_duration_ms: { type: [number, "null"], format: double }
-        # Only computed for the by-provider breakdown (costs are configured
-        # per provider); always null in by_model / by_stage rows.
-        estimated_cost_usd: { type: [number, "null"], format: double }
+        estimated_cost_usd: { type: [number, "null"], format: double, description: Sum of priced calls in this row across providers. }
+        unpriced_request_count: { type: integer, minimum: 0 }
     StatisticsResponse:
       type: object
       required: [from, to, bucket, summary, time_series, throughput_series, by_provider, by_model, by_stage]
@@ -1708,6 +1832,9 @@ components:
       additionalProperties: true
       properties:
         paperless_document_id: { type: integer }
+        next_required_stage:
+          type: [string, "null"]
+          description: First unresolved enabled step from the current inventory status and completion tags, independent of selection rules.
         correspondent_id: { type: [integer, "null"] }
         correspondent_name:
           type: [string, "null"]
@@ -1803,13 +1930,42 @@ components:
             review UI can show the actual document title instead of falling
             back to "Document {id}" when the suggested_patch has no title.
         created_at: { type: string, format: date-time }
-    InventoryPage:
+    ReviewPage:
       type: object
-      required: [items, total, offset, limit]
+      required: [items, total, offset, has_more, catalog]
       properties:
         items:
           type: array
+          items: { $ref: "#/components/schemas/ReviewItem" }
+        catalog:
+          type: object
+          description: Cached names keyed by Paperless IDs referenced in the displayed patches. Missing IDs are omitted.
+          required: [tags, custom_fields]
+          properties:
+            tags:
+              type: object
+              additionalProperties: { type: string }
+            custom_fields:
+              type: object
+              additionalProperties: { type: string }
+        total: { type: integer, format: int64, minimum: 0 }
+        offset: { type: integer, format: int64, minimum: 0, description: Actual zero-based start of this page }
+        has_more: { type: boolean }
+    InventoryPage:
+      type: object
+      required: [items, total, offset, limit, next_before_id]
+      properties:
+        enabled_stages: { $ref: "#/components/schemas/WorkflowStages" }
+        workflow_revision: { type: string, format: uuid }
+        workflow_mode: { $ref: "#/components/schemas/ProcessingMode" }
+        workflow_dry_run: { type: boolean }
+        items:
+          type: array
           items: { $ref: "#/components/schemas/DocumentInventoryItem" }
+        next_before_id:
+          type: [integer, "null"]
+          format: int32
+          description: Pass this value as before_id with the same filters. Null marks the last page.
         total: { type: integer, format: int64 }
         offset: { type: integer, format: int64 }
         limit: { type: integer, format: int64 }
@@ -1900,6 +2056,29 @@ components:
         latest_event_hash: { type: [string, "null"] }
         broken_event_id: { type: [string, "null"], format: uuid }
         broken_reason: { type: [string, "null"] }
+    RetentionPreview:
+      type: object
+      required: [revision, as_of, audit_retention_days, ai_artifact_retention_days, runs_retention_days, counts]
+      properties:
+        revision: { type: string, format: uuid }
+        as_of: { type: string, format: date-time }
+        audit_retention_days: { type: integer }
+        ai_artifact_retention_days: { type: integer }
+        runs_retention_days: { type: integer }
+        counts:
+          type: object
+          description: >-
+            Estimated deletions for the whole installation. Each record counts
+            once, including younger artifacts and usage records of expired runs.
+          required: [audit_events, ai_artifacts, ocr_page_cache, pipeline_runs, provider_calls, jobs, dashboard_snapshots]
+          properties:
+            audit_events: { type: integer, format: int64, minimum: 0 }
+            ai_artifacts: { type: integer, format: int64, minimum: 0 }
+            ocr_page_cache: { type: integer, format: int64, minimum: 0 }
+            pipeline_runs: { type: integer, format: int64, minimum: 0 }
+            provider_calls: { type: integer, format: int64, minimum: 0 }
+            jobs: { type: integer, format: int64, minimum: 0 }
+            dashboard_snapshots: { type: integer, format: int64, minimum: 0 }
     RetentionResult:
       type: object
       required:
@@ -1960,8 +2139,17 @@ components:
       required: [older_than_seconds, items]
       properties:
         older_than_seconds: { type: integer }
+        counts:
+          type: object
+          description: All candidates matching the recovery window, including those beyond the sample.
+          required: [stale_leases, stuck_runs]
+          properties:
+            stale_leases: { type: integer, format: int64, minimum: 0 }
+            stuck_runs: { type: integer, format: int64, minimum: 0 }
         items:
           type: array
+          description: The oldest matching jobs and runs in a single sample.
+          maxItems: 100
           items: { $ref: "#/components/schemas/RecoveryCandidate" }
     RecoveryActionResponse:
       type: object
@@ -1974,7 +2162,7 @@ components:
       required: [id, stage, name, version, content, active, created_at]
       properties:
         id: { type: string, format: uuid }
-        stage: { $ref: "#/components/schemas/Stage" }
+        stage: { type: string, enum: [ocr, metadata] }
         name: { type: string }
         version: { type: integer }
         content: { type: string }
@@ -1982,6 +2170,12 @@ components:
         active: { type: boolean }
         experiment_group: { type: [string, "null"], enum: ["A", "B", null] }
         created_at: { type: string, format: date-time }
+    CreatePromptResponse:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, format: uuid }
+        prompt: { $ref: "#/components/schemas/Prompt" }
     PromptUsage:
       type: object
       required: [prompt_id, run_count, job_count, avg_duration_ms]
@@ -2077,6 +2271,16 @@ components:
         reused: { type: integer, format: int64, minimum: 0 }
         queued: { type: integer, format: int64, minimum: 0 }
         candidates: { type: integer, format: int64, minimum: 0 }
+    ReviewAutoFixIds:
+      type: array
+      minItems: 1
+      maxItems: 2000
+      uniqueItems: true
+      items: { type: string, format: uuid }
+      description: >-
+        Exact pending review IDs for this page. Send the same IDs to preview and
+        confirm. Their count must be within the requested limit (default 500).
+        Omit this field to select the newest pending reviews.
     ReviewAutoFixRequest:
       type: object
       additionalProperties: false
@@ -2085,12 +2289,14 @@ components:
           type: [integer, "null"]
           format: int64
           description: Requested batch size; the runtime clamps values to the range 1 through 2000.
+        ids: { $ref: "#/components/schemas/ReviewAutoFixIds" }
     ReviewAutoFixBulkRequest:
       type: object
       additionalProperties: false
       required: [preview_token]
       properties:
         limit: { type: [integer, "null"], format: int64 }
+        ids: { $ref: "#/components/schemas/ReviewAutoFixIds" }
         preview_token: { type: string, description: Snapshot returned by auto-fix-preview }
     ReviewAutoFixPreviewSample:
       type: object
@@ -2229,12 +2435,18 @@ components:
         content: { type: string }
         sample_text:
           type: [string, "null"]
+          description: Nonblank pasted text takes precedence over the document ID. Up to 20000 trimmed characters are prepared, of which at most 12000 (OCR) or 16000 (metadata) form the model excerpt.
         paperless_document_id:
           type: [integer, "null"]
+          format: int32
+          minimum: 1
         provider_name:
           type: [string, "null"]
         model:
           type: [string, "null"]
+        comparison_key:
+          type: [string, "null"]
+          description: Supply the previous result's key to compare prompt versions on unchanged input.
     PaperlessNamedOption:
       type: object
       additionalProperties: false
@@ -2276,8 +2488,11 @@ components:
     ReviewRetryOptions:
       type: object
       additionalProperties: false
-      required: [providers, default_provider, prompts]
+      required: [providers, default_provider, prompts, metadata_enabled]
       properties:
+        metadata_enabled:
+          type: boolean
+          description: Whether metadata processing is enabled for a replacement run.
         providers:
           type: array
           items: { $ref: "#/components/schemas/RetryProviderOption" }
@@ -2420,6 +2635,16 @@ components:
       type: object
       required: [provider, model, stage, raw_text, parsed, validation_errors, warnings, duration_ms]
       properties:
+        comparison_key:
+          type: string
+          description: Opaque identifier of the prepared sample, schema, provider, model and inference settings, excluding the prompt under test.
+        excerpt_chars:
+          type: integer
+          minimum: 0
+          description: Number of source characters used for the model excerpt.
+        excerpt_truncated:
+          type: boolean
+          description: True when the sample is longer than the excerpt shown to the model.
         provider: { type: string }
         model: { type: string }
         stage: { $ref: "#/components/schemas/Stage" }
@@ -2524,9 +2749,11 @@ components:
           # Frontends translate these via inventory.diagnose.reason.* keys.
         warnings:
           type: array
-          items:
-            type: object
-            additionalProperties: true
+          description: >-
+            Validation details preserved from the review. Entries can be
+            messages, plain validation codes or tagged objects such as
+            {"LowConfidence":{"actual":0.62,"threshold":0.9}}.
+          items: true
     DocumentChatSession:
       type: object
       required: [id, title, created_at, updated_at]
@@ -2901,14 +3128,18 @@ paths:
               type: object
               required: [stage, name, content]
               properties:
-                stage: { $ref: "#/components/schemas/Stage" }
+                stage: { type: string, enum: [ocr, metadata] }
                 name: { type: string }
                 content: { type: string }
                 output_schema: true
                 experiment_group: { type: [string, "null"], enum: ["A", "B", null] }
                 activate: { type: boolean }
       responses:
-        "200": { description: Created prompt }
+        "200":
+          description: Created immutable prompt version, including any requested activation in the same transaction.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CreatePromptResponse" }
         "400": { $ref: "#/components/responses/BadRequest" }
   /api/prompts/usage:
     get:
@@ -2967,7 +3198,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/TestPromptResponse" }
-        "409": { $ref: "#/components/responses/NotConfigured" }
+        "409":
+          description: A required service is unavailable or the comparison input has changed. A mismatched comparison key stops the test before a model call.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
   /api/paperless/sync-metadata:
     post:
       x-archivist-permission: write_batches
@@ -2977,7 +3212,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PaperlessSyncResponse" }
-        "409": { $ref: "#/components/responses/NotConfigured" }
+        "409":
+          description: Paperless is not configured, settings changed or a newer catalog sync already committed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
   /api/paperless/consistency:
     get:
       x-archivist-permission: read_inventory
@@ -3016,6 +3255,23 @@ paths:
       responses:
         "200":
           description: Document type options
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaperlessNamedOptionList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalServerError" }
+  /api/paperless/custom-fields:
+    get:
+      x-archivist-permission: read_inventory
+      summary: Synced Paperless custom field names
+      description: >-
+        Lists up to 5000 custom field names and IDs from the local metadata
+        mirror in name order. Document field values are excluded.
+      operationId: listPaperlessCustomFields
+      responses:
+        "200":
+          description: Custom field options
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PaperlessNamedOptionList" }
@@ -3107,6 +3363,24 @@ paths:
               schema: { $ref: "#/components/schemas/StatisticsResponse" }
         "400":
           description: Unparseable from/to, from not before to, or unknown bucket
+  /api/workflow/preview:
+    get:
+      x-archivist-permission: write_settings
+      security:
+        - cookieSession: []
+      parameters:
+        - in: query
+          name: stages
+          schema: { type: string }
+          allowEmptyValue: true
+          description: Comma-separated processing steps (ocr,metadata) to preview an unsaved selection. Omit for saved steps or pass an empty string to preview none.
+      responses:
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "200":
+          description: Snapshot of current controls and pending suggestions eligible for full autopilot. No work is claimed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkflowPreview" }
   /api/workflow/mode:
     put:
       x-archivist-permission: write_settings
@@ -3123,6 +3397,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RuntimeSettings" }
+        "409":
+          description: Settings have changed since the supplied expected_revision
   /api/workflow/controls:
     patch:
       x-archivist-permission: write_settings
@@ -3139,6 +3415,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RuntimeSettings" }
+        "409":
+          description: Settings have changed since the supplied expected_revision
   /api/inventory:
     get:
       summary: List inventory documents matching the filters
@@ -3151,6 +3429,10 @@ paths:
         - name: offset
           in: query
           schema: { type: integer, default: 0, minimum: 0 }
+        - name: before_id
+          in: query
+          description: Return IDs strictly below this document in descending order. Omit offset or set it to zero.
+          schema: { type: integer, format: int32, minimum: 1 }
         - { $ref: "#/components/parameters/InventoryId" }
         - { $ref: "#/components/parameters/InventoryQ" }
         - { $ref: "#/components/parameters/InventoryOcrStatus" }
@@ -3583,6 +3865,7 @@ paths:
     post:
       x-archivist-permission: write_runs
       parameters:
+        - $ref: "#/components/parameters/QueueRevision"
         - name: paperless_document_id
           in: path
           required: true
@@ -3611,16 +3894,39 @@ paths:
                   run_id: { type: string, format: uuid }
                   created: { type: boolean }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+  /api/batches/preview:
+    get:
+      x-archivist-permission: write_batches
+      summary: Preview matching documents for manual batches
+      description: >-
+        Uses the local inventory and current settings. Counts are a snapshot
+        and no work is reserved. Pass revision as expected_revision when queueing.
+      responses:
+        "200":
+          description: Current workflow and number of candidates per action
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BatchPreview" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalServerError" }
   /api/batches/ocr:
     post:
       x-archivist-permission: write_batches
+      parameters:
+        - $ref: "#/components/parameters/QueueRevision"
       responses:
         "200": { description: Queued missing OCR jobs }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/batches/full:
     post:
       x-archivist-permission: write_batches
+      parameters:
+        - $ref: "#/components/parameters/QueueRevision"
       responses:
         "200": { description: Queued missing full pipeline jobs }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/batches/rerun:
     post:
       x-archivist-permission: write_batches
@@ -3629,6 +3935,7 @@ paths:
         Requires the batches:write permission. At most 500 positive document
         IDs per request; duplicate document IDs are coalesced.
       parameters:
+        - $ref: "#/components/parameters/QueueRevision"
         - $ref: "#/components/parameters/ConditionalCsrfToken"
       requestBody:
         required: true
@@ -3644,6 +3951,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnprocessableEntity" }
@@ -3651,9 +3959,10 @@ paths:
   /api/batches/rerun-failed:
     post:
       x-archivist-permission: write_batches
-      summary: Queue every currently failed document again
-      description: Requires the batches:write permission; active reruns are skipped.
+      summary: Retry documents with failures in enabled stages
+      description: Requires the batches:write permission. Active runs are skipped.
       parameters:
+        - $ref: "#/components/parameters/QueueRevision"
         - $ref: "#/components/parameters/ConditionalCsrfToken"
       responses:
         "200":
@@ -3663,10 +3972,16 @@ paths:
               schema: { $ref: "#/components/schemas/RerunFailedBatchResponse" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalServerError" }
   /api/reviews:
     get:
       x-archivist-permission: read_reviews
+      summary: Browse reviews, newest first
+      description: >-
+        Orders by creation time and ID, both descending. The count and rows
+        are read from one snapshot. If the requested page emptied, the response
+        returns the last available page. Use the returned offset for navigation.
       parameters:
         - name: status
           in: query
@@ -3674,8 +3989,24 @@ paths:
         - name: limit
           in: query
           schema: { type: integer, default: 100 }
+          description: Page size, clamped to 1 through 500.
+        - name: offset
+          in: query
+          schema: { type: integer, format: int64, default: 0, minimum: 0 }
+        - name: focus_id
+          in: query
+          schema: { type: string, format: uuid }
+          description: Open the page containing this review if it matches the status filter. Otherwise use offset.
       responses:
-        "200": { description: Review queue }
+        "200":
+          description: Review queue
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewPage" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "500": { $ref: "#/components/responses/InternalServerError" }
   /api/reviews/auto-fix-preview:
     post:
       x-archivist-permission: write_reviews
@@ -3697,6 +4028,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnprocessableEntity" }
@@ -3724,7 +4056,7 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
-        "409": { description: Missing or stale preview token }
+        "409": { description: Missing or stale preview token or a review that is no longer pending }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedMediaType" }
         "422": { $ref: "#/components/responses/UnprocessableEntity" }
@@ -3914,8 +4246,9 @@ paths:
         Rejects the review and its still-pending siblings, then queues a new
         metadata-only run in manual-review mode whose job uses the chosen
         configuration once. Only metadata reviews can be retried (400). An
-        already decided review returns 409, as does a sibling that is being
-        applied or another active run for the document; an unknown review 404.
+        already decided review, a sibling being applied, another active run
+        or disabled metadata processing returns 409. A conflict leaves the
+        pending reviews unchanged. An unknown review returns 404.
       operationId: retryReview
       security:
         - cookieSession: []
@@ -4151,44 +4484,13 @@ paths:
           name: limit
           required: false
           schema: { type: integer, format: int64, minimum: 1, maximum: 500, default: 200 }
-        - in: query
-          name: actor
-          required: false
-          schema: { type: string, maxLength: 200 }
-          description: >-
-            Username (case-insensitive), user UUID, or raw actor id such as an
-            API token name.
-        - in: query
-          name: actor_type
-          required: false
-          schema: { type: string, maxLength: 200 }
-          description: Exact actor type, e.g. user, api_token, worker, system.
-        - in: query
-          name: document_id
-          required: false
-          schema: { type: integer }
-          description: Paperless document id.
-        - in: query
-          name: event_type
-          required: false
-          schema: { type: string }
-          description: Comma-separated exact event types (at most 20).
-        - in: query
-          name: outcome
-          required: false
-          schema: { type: string, maxLength: 200 }
-        - in: query
-          name: from
-          required: false
-          schema: { type: string }
-          description: Inclusive lower bound; RFC 3339 timestamp or YYYY-MM-DD (midnight UTC).
-        - in: query
-          name: to
-          required: false
-          schema: { type: string }
-          description: >-
-            Exclusive upper bound; RFC 3339 timestamp, or YYYY-MM-DD which
-            includes that whole day (UTC).
+        - $ref: "#/components/parameters/AuditActorFilter"
+        - $ref: "#/components/parameters/AuditActorTypeFilter"
+        - $ref: "#/components/parameters/AuditDocumentIdFilter"
+        - $ref: "#/components/parameters/AuditEventTypeFilter"
+        - $ref: "#/components/parameters/AuditOutcomeFilter"
+        - $ref: "#/components/parameters/AuditFromFilter"
+        - $ref: "#/components/parameters/AuditToFilter"
         - in: query
           name: cursor
           required: false
@@ -4206,7 +4508,18 @@ paths:
   /api/audit/export.csv:
     get:
       x-archivist-permission: read_audit
+      parameters:
+        - $ref: "#/components/parameters/AuditActorFilter"
+        - $ref: "#/components/parameters/AuditActorTypeFilter"
+        - $ref: "#/components/parameters/AuditDocumentIdFilter"
+        - $ref: "#/components/parameters/AuditEventTypeFilter"
+        - $ref: "#/components/parameters/AuditOutcomeFilter"
+        - $ref: "#/components/parameters/AuditFromFilter"
+        - $ref: "#/components/parameters/AuditToFilter"
       description: >-
+        Streams all events matching the same filters as GET /api/audit.
+        Filtered exports exclude the current export event and later appends.
+        Pagination parameters do not restrict the download.
         Requires the audit:read permission. Each export is itself audited, is
         limited to one concurrent export per actor (and a small global cap),
         and is aborted after a fixed deadline.
@@ -4216,6 +4529,7 @@ paths:
           content:
             text/csv:
               schema: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
@@ -4250,17 +4564,46 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/AuditIntegrityReport" }
+  /api/audit/retention/preview:
+    get:
+      x-archivist-permission: write_settings
+      security:
+        - cookieSession: []
+      description: >-
+        Estimate global retention counts in one read-only snapshot. No rows are
+        reserved. Pass revision and as_of with the confirmation.
+      responses:
+        "200":
+          description: Configured windows, reference time and estimated row counts
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RetentionPreview" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /api/audit/retention/apply:
     post:
       x-archivist-permission: write_settings
       security:
         - cookieSession: []
+      parameters:
+        - name: expected_revision
+          in: query
+          description: Settings revision from the preview. A mismatch stops the operation before deletion.
+          schema: { type: string, format: uuid }
+        - name: as_of
+          in: query
+          description: Reference time for all age cutoffs. Defaults to now and cannot be in the future.
+          schema: { type: string, format: date-time }
       responses:
         "200":
           description: Applied configured audit and AI artifact retention
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RetentionResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
   /api/users:
     get:
       x-archivist-permission: manage_users

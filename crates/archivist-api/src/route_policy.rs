@@ -137,6 +137,7 @@ pub(crate) const ROUTE_POLICIES: &[RoutePolicy] = &[
     route(Get, "/api/prompts/experiments", Require(ReadSettings), SessionOrToken),
     route(Post, "/api/prompts/test", Require(WriteSettings), SessionOnly("prompt tests require a user session")),
     route(Post, "/api/prompts/{id}/activate", Require(WriteSettings), PROMPT_SESSION),
+    route(Get, "/api/workflow/preview", Require(WriteSettings), SessionOnly("workflow preview requires a user session")),
     route(Put, "/api/workflow/mode", Require(WriteSettings), SessionOnly("workflow mode updates require a user session")),
     route(Patch, "/api/workflow/controls", Require(WriteSettings), SessionOnly("workflow control updates require a user session")),
     // Paperless sync and consistency.
@@ -145,6 +146,7 @@ pub(crate) const ROUTE_POLICIES: &[RoutePolicy] = &[
     // #420: synced correspondent / document type names for the review edit select.
     route(Get, "/api/paperless/correspondents", Require(ReadInventory), SessionOrToken),
     route(Get, "/api/paperless/document-types", Require(ReadInventory), SessionOrToken),
+    route(Get, "/api/paperless/custom-fields", Require(ReadInventory), SessionOrToken),
     route(Post, "/api/paperless/completion-tags/reconcile", Require(WriteBatches), SessionOrToken),
     // Dashboard, statistics, inventory.
     route(Get, "/api/dashboard", Require(ReadDashboard), SessionOrToken),
@@ -170,6 +172,7 @@ pub(crate) const ROUTE_POLICIES: &[RoutePolicy] = &[
     route(Post, "/api/chat/sessions/{id}/messages/stream", Require(UseChat), CHAT_SESSION),
     // Runs and batches.
     route(Post, "/api/documents/{paperless_document_id}/trigger", Require(WriteRuns), SessionOrToken),
+    route(Get, "/api/batches/preview", Require(WriteBatches), SessionOrToken),
     route(Post, "/api/batches/ocr", Require(WriteBatches), SessionOrToken),
     route(Post, "/api/batches/full", Require(WriteBatches), SessionOrToken),
     route(Post, "/api/batches/rerun", Require(WriteBatches), SessionOrToken),
@@ -202,6 +205,7 @@ pub(crate) const ROUTE_POLICIES: &[RoutePolicy] = &[
     route(Get, "/api/audit/export.csv", Require(ReadAudit), SessionOrToken),
     route(Get, "/api/audit/integrity", Require(ReadAudit), SessionOrToken),
     route(Get, "/api/audit/{id}", Require(ReadAudit), SessionOrToken),
+    route(Get, "/api/audit/retention/preview", Require(WriteSettings), SessionOnly("audit retention requires a user session")),
     route(Post, "/api/audit/retention/apply", Require(WriteSettings), SessionOnly("audit retention requires a user session")),
     // Users and API tokens.
     route(Get, "/api/users", Require(ManageUsers), USER_SESSION),

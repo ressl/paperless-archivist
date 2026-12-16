@@ -139,12 +139,20 @@ fn metadata_prompt_test_settings() -> RuntimeSettings {
     settings.workflow.enabled_stages = vec![Stage::Metadata];
     settings.tagging.tag_output_language = "de".to_owned();
     settings.fields.max_fields = 1;
-    settings.fields.mappings = vec![archivist_core::CustomFieldMapping {
-        field_name: "HiddenField".to_owned(),
-        enabled: false,
-        aliases: Vec::new(),
-        instructions: None,
-    }];
+    settings.fields.mappings = vec![
+        archivist_core::CustomFieldMapping {
+            field_name: "HiddenField".to_owned(),
+            enabled: false,
+            aliases: vec!["inactive-alias".to_owned()],
+            instructions: Some("inactive-hint".to_owned()),
+        },
+        archivist_core::CustomFieldMapping {
+            field_name: "invoicenumber".to_owned(),
+            enabled: true,
+            aliases: vec!["Rechnungskennung".to_owned()],
+            instructions: Some("Keep the leading zeroes".to_owned()),
+        },
+    ];
     settings.ai.providers[0].tuning.allowed_list_max = Some(2);
     settings.ai.providers[0].tuning.max_tags = Some(3);
     settings
@@ -168,6 +176,22 @@ fn metadata_prompt_test_catalog() -> MetadataPromptTestCatalog {
             ("HiddenField".to_owned(), Some("integer".to_owned())),
         ],
     }
+}
+
+#[test]
+fn prompt_test_excerpts_count_unicode_scalars_in_both_stages() {
+    let settings = metadata_prompt_test_settings();
+    let text = "🧾".repeat(16_001);
+    let ocr = build_ocr_prompt_test_chat_request(&text);
+    let metadata = build_metadata_prompt_test_chat_request(
+        &settings,
+        &settings.effective_tuning(),
+        &text,
+        metadata_prompt_test_catalog(),
+    )
+    .unwrap();
+    assert_eq!(ocr.user_prompt.matches('🧾').count(), 12_000);
+    assert_eq!(metadata.user_prompt.matches('🧾').count(), 16_000);
 }
 
 #[test]
@@ -201,11 +225,21 @@ fn metadata_prompt_test_request_matches_worker_prompt_schema_and_runtime_catalog
     assert!(request.user_prompt.contains("Urgent"));
     assert!(!request.user_prompt.contains("Finance"));
     assert!(request.user_prompt.contains("\"InvoiceNumber\" (text)"));
+    assert!(
+        request
+            .user_prompt
+            .contains("\"field_name\":\"InvoiceNumber\"")
+    );
+    assert!(request.user_prompt.contains("Rechnungskennung"));
+    assert!(request.user_prompt.contains("Keep the leading zeroes"));
+    assert!(!request.user_prompt.contains("inactive-alias"));
+    assert!(!request.user_prompt.contains("inactive-hint"));
     assert!(!request.user_prompt.contains("HiddenField"));
     assert!(request.user_prompt.contains("at most 3 tags"));
     assert!(request.user_prompt.contains("at most 1 entries"));
 
     let schema = request.response_schema.expect("metadata response schema");
+    assert!(!schema.to_string().contains("Rechnungskennung"));
     assert_eq!(
         schema["properties"]["correspondent"]["properties"]["name"]["enum"],
         json!(["Acme AG"])
@@ -349,6 +383,71 @@ fn api_provider_tuning_follows_selected_provider_without_cross_profile_leakage()
 }
 
 #[test]
+fn comparison_ignores_the_edited_system_prompt_but_tracks_the_input_and_provider() {
+    let settings = metadata_prompt_test_settings();
+    let provider = provider_for_default_text(&settings).unwrap();
+    let mut request = build_ocr_prompt_test_chat_request("sample");
+    request.model = provider.model.clone();
+    apply_api_provider_tuning(&provider, &mut request);
+    let key = |id, provider: &ApiProvider, request: &ChatRequest| {
+        prompt_comparison_key(Stage::Ocr, id, provider, request).unwrap()
+    };
+    let first = key(Some(42), &provider, &request);
+    apply_prompt_test_system_prompt(&mut request, "alternate system prompt");
+    assert_eq!(first, key(Some(42), &provider, &request));
+    assert_ne!(first, key(None, &provider, &request));
+    let mut other = provider_for_default_text(&settings).unwrap();
+    other.name.push_str("-other");
+    assert_ne!(first, key(Some(42), &other, &request));
+    let mut changed = request.clone();
+    changed.response_schema = Some(json!({"type":"string"}));
+    assert_ne!(first, key(Some(42), &provider, &changed));
+    changed = request.clone();
+    changed.user_prompt.push('!');
+    assert_ne!(first, key(Some(42), &provider, &changed));
+    changed = request.clone();
+    changed.model.push_str("-other");
+    assert_ne!(first, key(Some(42), &provider, &changed));
+    request.num_ctx = Some(100_000);
+    assert_ne!(first, key(Some(42), &provider, &request));
+}
+
+#[test]
+fn prompt_test_document_reference_only_tracks_the_sample_actually_used() {
+    let mut request: TestPromptRequest = serde_json::from_value(json!({
+        "stage": "metadata", "content": "test", "paperless_document_id": 42, "sample_text": "sample"
+    }))
+    .unwrap();
+    assert_eq!(request.sample_document_id(), None);
+    request.sample_text = Some("    ".into());
+    assert_eq!(request.sample_document_id(), Some(42));
+}
+
+#[test]
+fn text_requests_respect_disabled_providers_and_fixed_ocr_kinds() {
+    let mut settings = RuntimeSettings::default();
+    let request = TestPromptRequest {
+        stage: Stage::Metadata,
+        content: "metadata system".into(),
+        sample_text: Some("sample".into()),
+        paperless_document_id: None,
+        provider_name: Some("ollama".into()),
+        model: None,
+        comparison_key: None,
+    };
+    settings.ai.providers = vec![AiProviderSettings::ollama_default()];
+    settings.ai.providers[0].enabled = false;
+    assert!(provider_for_default_text(&settings).is_err());
+    assert!(provider_for_stage_text(&settings, Stage::Metadata).is_err());
+    assert!(prompt_test_provider(&settings, &request).is_err());
+    settings.ai.providers[0].enabled = true;
+    settings.ai.providers[0].kind = AiProviderKind::Mineru;
+    assert!(prompt_test_provider(&settings, &request).is_err());
+    settings.ai.providers.clear();
+    assert_eq!(provider_for_default_text(&settings).unwrap().name, "ollama");
+}
+
+#[test]
 fn prompt_tester_defaults_to_metadata_stage_provider_but_keeps_explicit_overrides() {
     let mut settings = api_provider_profile_settings(
         "https://first.example.test/v1",
@@ -366,6 +465,7 @@ fn prompt_tester_defaults_to_metadata_stage_provider_but_keeps_explicit_override
         paperless_document_id: None,
         provider_name: None,
         model: None,
+        comparison_key: None,
     };
 
     let stage_provider = prompt_test_provider(&settings, &request).unwrap();
@@ -658,6 +758,7 @@ async fn prompt_tester_and_document_chat_send_selected_provider_tuning_on_wire()
         paperless_document_id: None,
         provider_name: Some("second".to_owned()),
         model: Some(prompt_provider.model.clone()),
+        comparison_key: None,
     };
     let mut prompt_request = build_ocr_prompt_test_chat_request("sample");
     apply_prompt_test_system_prompt(&mut prompt_request, &prompt_input.content);

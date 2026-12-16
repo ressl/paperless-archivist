@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use archivist_config::AppConfig;
 use archivist_core::Timestamp;
-use archivist_core::{AuditEventInput, RuntimeSettings, Stage};
+use archivist_core::{AuditEventInput, MetadataRetryOverrides, RuntimeSettings, Stage};
 use archivist_db::{
     DbPool, JobRecord, append_audit, claim_jobs_for_archive, fail_job, get_runtime_settings,
     increment_metric_counter,
@@ -150,7 +150,7 @@ pub(crate) async fn process_available_jobs(
     for job in jobs {
         let job_pool = pool.clone();
         let config = Arc::clone(config);
-        let settings = Arc::clone(&settings);
+        let (settings, retry) = settings_for_job(&settings, &job);
         let paperless = Arc::clone(&paperless);
         let lease_owner = worker_id.to_owned();
         let trace_id = job.run_id;
@@ -188,6 +188,7 @@ pub(crate) async fn process_available_jobs(
                     paperless.as_ref(),
                     &job,
                     &lease_owner,
+                    retry.as_ref(),
                 ))
                 .await;
                 if let Err(error) = &result {
@@ -411,6 +412,28 @@ pub(crate) fn resolve_target_concurrency(env_cap: u32, settings: &RuntimeSetting
     desired.min(env_cap).max(1)
 }
 
+// Resolve a reviewer's one-off choice before checking provider cooldowns.
+// The claim, model call and failure handler must all use the same provider.
+fn settings_for_job(
+    settings: &Arc<RuntimeSettings>,
+    job: &JobRecord,
+) -> (Arc<RuntimeSettings>, Option<MetadataRetryOverrides>) {
+    if job.stage == Stage::Metadata
+        && let Some(retry) = MetadataRetryOverrides::from_job_payload(&job.payload)
+    {
+        return (Arc::new(retry.apply_to_settings(settings)), Some(retry));
+    }
+    (Arc::clone(settings), None)
+}
+
+// An operator can explicitly run OCR outside the default pipeline. Metadata
+// requires the workflow's field selection even on a manual request.
+fn stage_disabled_for_job(settings: &RuntimeSettings, job: &JobRecord) -> bool {
+    !settings
+        .workflow
+        .permits_job(job.stage, job.payload["workflow_managed"] == true)
+}
+
 async fn process_job(
     pool: &DbPool,
     config: &AppConfig,
@@ -418,6 +441,7 @@ async fn process_job(
     paperless: &PaperlessClient,
     job: &JobRecord,
     lease_owner: &str,
+    retry: Option<&MetadataRetryOverrides>,
 ) -> Result<()> {
     info!(job_id = %job.id, run_id = %job.run_id, document_id = job.paperless_document_id, stage = %job.stage, "processing job");
 
@@ -443,6 +467,26 @@ async fn process_job(
         return Ok(());
     }
 
+    // Configuration may have changed while the job waited. Settle the
+    // lease before contacting a model or downloading a document, keeping
+    // the inventory and outstanding trigger eligible for reactivation.
+    if stage_disabled_for_job(settings, job) {
+        if !archivist_db::complete_job(
+            pool,
+            job,
+            lease_owner,
+            json!({
+                "skipped": format!("{} is disabled in workflow settings", job.stage),
+                "skip_reason": archivist_db::STAGE_DISABLED_REASON,
+            }),
+        )
+        .await?
+        {
+            warn!(job_id = %job.id, "lease lost before recording disabled stage");
+        }
+        return Ok(());
+    }
+
     // Provider cooldown short-circuit. If the active provider for this
     // stage was previously flagged with a usage-limit 429, the worker
     // released the cooldown row and we'd just burn an attempt against
@@ -462,7 +506,7 @@ async fn process_job(
     match job.stage {
         Stage::Ocr => process_ocr(pool, config, paperless, settings, job, lease_owner).await,
         Stage::Metadata => {
-            process_metadata(pool, config, paperless, settings, job, lease_owner).await
+            process_metadata(pool, config, paperless, settings, job, lease_owner, retry).await
         }
         Stage::Apply => Err(anyhow!(
             "stage {} is not directly executable by the worker",
@@ -475,6 +519,64 @@ async fn process_job(
 mod tests {
     use super::*;
     use crate::test_support::test_app_config;
+
+    #[test]
+    fn queued_automatic_jobs_recheck_the_current_workflow_before_calling_a_provider() {
+        let mut settings = RuntimeSettings::default();
+        settings.workflow.enabled_stages = vec![Stage::Metadata];
+        let mut job = crate::test_support::vision_test_job();
+        job.stage = Stage::Ocr;
+        assert!(!stage_disabled_for_job(&settings, &job));
+        job.payload = json!({ "workflow_managed": true });
+        assert!(stage_disabled_for_job(&settings, &job));
+        settings.workflow.enabled_stages = vec![Stage::Ocr];
+        assert!(!stage_disabled_for_job(&settings, &job));
+        job.stage = Stage::Metadata;
+        assert!(stage_disabled_for_job(&settings, &job));
+        job.payload = json!({});
+        assert!(stage_disabled_for_job(&settings, &job));
+    }
+
+    #[test]
+    fn retry_uses_its_own_provider_for_cooldowns_without_changing_sibling_jobs() {
+        use archivist_core::{AiProviderSettings, ProcessingMode};
+        let mut base = RuntimeSettings::default();
+        base.workflow.mode = ProcessingMode::FullAuto;
+        let mut alternate = AiProviderSettings::ollama_default();
+        alternate.name = "second".to_owned();
+        alternate.default_text_model = Some("second-model".to_owned());
+        base.ai.providers.push(alternate);
+        let base = Arc::new(base);
+        let mut job = crate::test_support::vision_test_job();
+        job.stage = Stage::Metadata;
+        let normal = job.clone();
+        job.payload = json!({ "retry_overrides": { "provider_name": "second" } });
+        let (retry, choice) = settings_for_job(&base, &job);
+        assert_eq!(choice.unwrap().provider_name.as_deref(), Some("second"));
+        assert_eq!(
+            crate::providers::provider_name_for_stage(&retry, job.stage).unwrap(),
+            "second"
+        );
+        assert_eq!(
+            crate::providers::provider_for_stage(&retry, job.stage, false)
+                .unwrap()
+                .model,
+            "second-model"
+        );
+        assert_eq!(retry.workflow.mode, ProcessingMode::ManualReview);
+
+        let (sibling, choice) = settings_for_job(&base, &normal);
+        assert!(choice.is_none());
+        assert!(Arc::ptr_eq(&base, &sibling));
+        assert_eq!(sibling.workflow.mode, ProcessingMode::FullAuto);
+        assert_eq!(
+            crate::providers::provider_name_for_stage(&sibling, normal.stage).unwrap(),
+            "ollama"
+        );
+
+        job.stage = Stage::Ocr;
+        assert!(settings_for_job(&base, &job).1.is_none());
+    }
 
     #[test]
     fn continuous_claim_only_fills_free_slots() {

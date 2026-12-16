@@ -6,7 +6,7 @@ import {
   DashboardLiveStatus,
   DashboardRange,
   DashboardStats,
-  RecoveryCandidate
+  RecoveryStatus
 } from '../api/client';
 
 const DASHBOARD_REFRESH_INTERVAL_MS = 30_000;
@@ -54,13 +54,14 @@ function usePollHealth(baseIntervalMs: number) {
 // Runs `tick` immediately, then on `intervalMs` while the page is visible.
 // Pauses on `visibilitychange` -> hidden, force-refreshes once on -> visible,
 // and tears the interval down cleanly on unmount.
-function useVisibleInterval(tick: () => void, intervalMs: number) {
+function useVisibleInterval(tick: () => void, intervalMs: number, enabled = true) {
   const tickRef = useRef(tick);
   useEffect(() => {
     tickRef.current = tick;
   }, [tick]);
 
   useEffect(() => {
+    if (!enabled) return;
     let timer: number | null = null;
     const start = () => {
       if (timer != null) return;
@@ -99,7 +100,64 @@ function useVisibleInterval(tick: () => void, intervalMs: number) {
         document.removeEventListener('visibilitychange', handleVisibility);
       }
     };
-  }, [intervalMs]);
+  }, [intervalMs, enabled]);
+}
+
+/**
+ * An interval tick must not invalidate a slow response. Explicit refreshes
+ * (including range changes) do take priority. A superseded fetch may still
+ * settle, so its controller also acts as the request identity.
+ */
+function useDashboardRequest<T>(
+  intervalMs: number,
+  fetcher: (signal: AbortSignal) => Promise<T>,
+  accept: (data: T) => void,
+  enabled = true
+) {
+  const latest = useRef({ fetcher, accept });
+  useEffect(() => {
+    latest.current = { fetcher, accept };
+  }, [fetcher, accept]);
+
+  const active = useRef<AbortController | null>(null);
+  const { health, recordSuccess, recordFailure, shouldSkip } = usePollHealth(intervalMs);
+  useEffect(() => () => {
+    active.current?.abort();
+    active.current = null;
+  }, [enabled]);
+
+  const reload = useCallback(async () => {
+    if (!enabled) return;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    // A stalled connection must ultimately give the next poll a turn.
+    const timeout = window.setTimeout(() => {
+      controller.abort(new DOMException('Dashboard refresh timed out', 'TimeoutError'));
+    }, Math.max(60_000, intervalMs * 4));
+    const clear = () => window.clearTimeout(timeout);
+    controller.signal.addEventListener('abort', clear, { once: true });
+    try {
+      const data = await latest.current.fetcher(controller.signal);
+      if (active.current !== controller) return;
+      controller.signal.throwIfAborted();
+      latest.current.accept(data);
+      recordSuccess();
+    } catch (error) {
+      if (active.current !== controller) return;
+      recordFailure();
+      throw error;
+    } finally {
+      clear();
+      if (active.current === controller) active.current = null;
+    }
+  }, [enabled, intervalMs, recordSuccess, recordFailure]);
+
+  const poll = useCallback(() => {
+    if (!active.current && !shouldSkip()) reload().catch(ignorePollError);
+  }, [reload, shouldSkip]);
+  useVisibleInterval(poll, intervalMs, enabled);
+  return { reload, health };
 }
 
 const DEFAULT_COUNTS: Counts = {
@@ -128,47 +186,25 @@ export function useDashboardStats(range: DashboardRange): DashboardStatsState {
   const [counts, setCounts] = useState<Counts>(DEFAULT_COUNTS);
   const [lastLoadedAt, setLastLoadedAt] = useState<string | null>(null);
   const [budget, setBudget] = useState<CostBudgetStatus | null>(null);
-  // Monotonic request id so a slow response for an old range can't overwrite
-  // the data for a newer one (out-of-order guard).
-  const requestIdRef = useRef(0);
-  const { health, shouldSkip, recordSuccess, recordFailure } = usePollHealth(DASHBOARD_REFRESH_INTERVAL_MS);
-
-  const reload = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    try {
-      const data = await api.dashboard(range);
-      if (requestId !== requestIdRef.current) return;
+  const { reload, health } = useDashboardRequest(
+    DASHBOARD_REFRESH_INTERVAL_MS,
+    (signal) => api.dashboard(range, { signal }),
+    (data) => {
       setCounts(data.counts);
       setStats(data.stats);
       setBudget(data.budget ?? null);
       setLastLoadedAt(new Date().toISOString());
-      recordSuccess();
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      recordFailure();
-      // Explicit callers (Refresh button) surface the error; the poll swallows it.
-      throw err;
     }
-  }, [range, recordFailure, recordSuccess]);
+  );
 
-  const pollTick = useCallback(() => {
-    if (!shouldSkip()) reload().catch(ignorePollError);
-  }, [reload, shouldSkip]);
-
-  useVisibleInterval(pollTick, DASHBOARD_REFRESH_INTERVAL_MS);
-
-  // Refetch immediately when the range changes. useVisibleInterval only fires
-  // on mount and on its interval, so without this a range switch shows the
-  // previous range's data (under the new label) for up to 30s. The initial
-  // mount fetch is already done by useVisibleInterval, so skip the first run.
-  const isFirstRangeEffect = useRef(true);
+  // The interval handles the initial load. A new range needs an immediate
+  // request even if the previous one is still in flight or backing off.
+  const previousRange = useRef(range);
   useEffect(() => {
-    if (isFirstRangeEffect.current) {
-      isFirstRangeEffect.current = false;
-      return;
-    }
+    if (previousRange.current === range) return;
+    previousRange.current = range;
     reload().catch(ignorePollError);
-  }, [reload]);
+  }, [range, reload]);
 
   const updateStats = useCallback(
     (updater: (current: DashboardStats | null) => DashboardStats | null) => {
@@ -182,9 +218,10 @@ export function useDashboardStats(range: DashboardRange): DashboardStatsState {
 
 export type DashboardLiveState = {
   live: DashboardLiveStatus | null;
-  recovery: { older_than_seconds: number; items: RecoveryCandidate[] } | null;
+  recovery: RecoveryStatus | null;
   reload: () => Promise<void>;
   reloadRecovery: () => Promise<void>;
+  recoveryHealth: PollHealth;
   setLive: (updater: (current: DashboardLiveStatus | null) => DashboardLiveStatus | null) => void;
   health: PollHealth;
 };
@@ -196,46 +233,19 @@ export function useDashboardLive(
   canReadRuns: boolean
 ): DashboardLiveState {
   const [live, setLive] = useState<DashboardLiveStatus | null>(null);
-  const [recovery, setRecovery] = useState<{ older_than_seconds: number; items: RecoveryCandidate[] } | null>(null);
+  const [recovery, setRecovery] = useState<RecoveryStatus | null>(null);
 
-  // Monotonic request sequence per poll: the 5s tick can issue a new request
-  // before the previous one resolves, so an older (slower) response must not
-  // clobber a newer snapshot. Apply state only if this is still the latest
-  // request issued. (#296)
-  const liveSeqRef = useRef(0);
-  const recoverySeqRef = useRef(0);
-  const { health, shouldSkip, recordSuccess, recordFailure } = usePollHealth(LIVE_REFRESH_INTERVAL_MS);
-
-  const reload = useCallback(async () => {
-    const seq = ++liveSeqRef.current;
-    try {
-      const data = await api.dashboardLive();
-      if (seq !== liveSeqRef.current) return;
-      setLive(data);
-      recordSuccess();
-    } catch (err) {
-      if (seq !== liveSeqRef.current) return;
-      recordFailure();
-      throw err;
-    }
-  }, [recordFailure, recordSuccess]);
-
-  // Explicit callers see errors; the background poll swallows them and keeps
-  // the last recovery snapshot (#427).
-  const reloadRecovery = useCallback(async () => {
-    const seq = ++recoverySeqRef.current;
-    const data = await api.recoveryStatus();
-    if (seq === recoverySeqRef.current) setRecovery(data);
-  }, []);
-
-  const tick = useCallback(() => {
-    // Back off while the API keeps failing instead of hammering it every 5s.
-    if (shouldSkip()) return;
-    reload().catch(ignorePollError);
-    if (canReadRuns) reloadRecovery().catch(ignorePollError);
-  }, [reload, reloadRecovery, canReadRuns, shouldSkip]);
-
-  useVisibleInterval(tick, LIVE_REFRESH_INTERVAL_MS);
+  const { reload, health } = useDashboardRequest(
+    LIVE_REFRESH_INTERVAL_MS,
+    (signal) => api.dashboardLive({ signal }),
+    setLive
+  );
+  const { reload: reloadRecovery, health: recoveryHealth } = useDashboardRequest(
+    LIVE_REFRESH_INTERVAL_MS,
+    (signal) => api.recoveryStatus(600, { signal }),
+    setRecovery,
+    canReadRuns
+  );
 
   const updateLive = useCallback(
     (updater: (current: DashboardLiveStatus | null) => DashboardLiveStatus | null) => {
@@ -244,7 +254,7 @@ export function useDashboardLive(
     []
   );
 
-  return { live, recovery, reload, reloadRecovery, setLive: updateLive, health };
+  return { live, recovery: canReadRuns ? recovery : null, reload, reloadRecovery, recoveryHealth, setLive: updateLive, health };
 }
 
 export type FreshnessState = {

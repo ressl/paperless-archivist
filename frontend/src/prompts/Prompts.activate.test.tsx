@@ -111,6 +111,7 @@ describe('<Prompts> activate keeps unsaved edits', () => {
     // #417: activation is confirmed with the exact version first.
     const dialog = await screen.findByRole('alertdialog', { name: 'Activate prompt version?' });
     expect(dialog).toHaveTextContent('default v1');
+    expect(dialog).toHaveTextContent('Unsaved edits will stay in the editor.');
     fireEvent.click(within(dialog).getByRole('button', { name: /Activate Selected/i }));
     await waitFor(() => {
       expect(screen.getByRole('option', { name: 'default v1 (active)' })).toBeInTheDocument();
@@ -153,6 +154,33 @@ describe('<Prompts> activate keeps unsaved edits', () => {
     expect(screen.getByRole('textbox', { name: 'Prompt content' })).toBeEnabled();
     expect(screen.getByRole('textbox', { name: 'Prompt content' })).toHaveValue('Edited A');
     expect(within(stages).getByRole('button', { name: /^Metadata/ })).toHaveTextContent('default v3 [A]');
+  });
+
+  it('keeps the server-confirmed version if refreshing the list fails and preserves the next draft on retry', async () => {
+    const { api } = await import('../api/client');
+    const { Prompts } = await import('./Prompts');
+    render(<I18nProvider><Prompts setError={() => undefined} /></I18nProvider>);
+    const editor = await screen.findByDisplayValue('original v2 content');
+    const saved = { ...prompts[1], id: 'p3', version: 3, active: false, content: 'revision 3' };
+    vi.mocked(api.createPrompt).mockResolvedValueOnce({ id: saved.id, prompt: saved });
+    vi.mocked(api.prompts).mockRejectedValueOnce(new Error('offline'));
+    fireEvent.change(editor, { target: { value: saved.content } });
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Activate after save' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save New Version' }));
+    await screen.findByText('Could not load prompts');
+    expect(screen.getByRole('combobox', { name: 'Version' })).toHaveValue('p3');
+    expect(screen.getByText('Saved default v3.')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Save New Version' })).toBeDisabled();
+    expect(screen.queryByText('unsaved edits')).toBeNull();
+    expect(screen.getByRole('checkbox', { name: 'Activate after save' })).not.toBeChecked();
+    const options = within(screen.getByRole('combobox', { name: 'Version' }));
+    expect(options.getByRole('option', { name: 'default v2 (active)' })).toBeInTheDocument();
+    prompts.push(saved);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Prompt content' }), { target: { value: 'revision 4 draft' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.queryByText('Could not load prompts')).toBeNull());
+    expect(await screen.findByRole('textbox', { name: 'Prompt content' })).toHaveValue('revision 4 draft');
+    expect(screen.getByText('unsaved edits')).toBeInTheDocument();
   });
 
   it('does not activate when the confirmation is cancelled (#417)', async () => {

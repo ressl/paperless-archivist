@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { api, type StatisticsResponse } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
@@ -18,6 +18,24 @@ const empty: StatisticsResponse = {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+it('shows token inputs and priced subtotals with a per-row note for missing prices', async () => {
+  const usage = { request_count: 3, input_tokens: 12500, output_tokens: 60, estimated_cost_usd: 14, avg_duration_ms: null, unpriced_request_count: 1 };
+  vi.spyOn(api, 'statistics').mockResolvedValue({
+    ...empty,
+    summary: { ...empty.summary, ...usage },
+    by_model: [{ ...usage, model: 'shared' }],
+    by_stage: [{ ...usage, stage: 'ocr' }]
+  });
+  render(<I18nProvider><Statistics /></I18nProvider>);
+  expect(await screen.findByText(/Requests without token prices \(1\)/)).toBeVisible();
+  const model = within(screen.getByText('shared').closest('tr')!);
+  expect(model.getByText('12,500')).toBeVisible();
+  expect(model.getByText('1 unpriced')).toBeVisible();
+  expect(model.getByText('$14.00')).toBeVisible();
+  expect(model.getByText('—')).toBeVisible();
+  expect(screen.getAllByRole('columnheader', { name: 'Input tokens' })).toHaveLength(2);
 });
 
 it('clears old data, distinguishes a failed load from an empty range and retries the hourly query', async () => {

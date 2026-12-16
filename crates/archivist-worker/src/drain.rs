@@ -11,8 +11,8 @@ use archivist_config::AppConfig;
 use archivist_core::{DocumentPatch, RuntimeSettings};
 use archivist_db::{
     DbPool, ReviewItemRecord, claim_pending_review_for_autopilot_drain, get_runtime_settings,
-    get_workflow_safety_status, is_last_active_job, list_pending_review_items_for_autopilot_drain,
-    mark_claim_conflict, mark_review_auto_applied, selector_document_budget,
+    get_workflow_safety_status, list_pending_review_items_for_autopilot_drain, mark_claim_conflict,
+    mark_review_auto_applied, selector_document_budget,
 };
 use archivist_paperless::PaperlessClient;
 use serde_json::json;
@@ -112,7 +112,16 @@ async fn drain_pending_reviews_if_autopilot(
     if limit <= 0 {
         return Ok(0);
     }
-    let pending = list_pending_review_items_for_autopilot_drain(pool, limit).await?;
+    let Some(archive) = settings.paperless.archive_identity() else {
+        return Ok(0);
+    };
+    let pending = list_pending_review_items_for_autopilot_drain(
+        pool,
+        &archive,
+        &settings.workflow.enabled_stages,
+        limit,
+    )
+    .await?;
     if pending.is_empty() {
         return Ok(0);
     }
@@ -151,7 +160,7 @@ async fn drain_pending_reviews_if_autopilot(
         // around just the patch, a timeout becomes an `Err` and the existing
         // revert-to-pending path fires.
         let result =
-            apply_one_autopilot_drain_review(pool, &paperless, settings, review, &mut tag_cache)
+            apply_one_autopilot_drain_review(pool, &paperless, settings, review_id, &mut tag_cache)
                 .await;
         match result {
             Ok(true) => {
@@ -184,10 +193,13 @@ async fn apply_one_autopilot_drain_review(
     pool: &DbPool,
     paperless: &PaperlessClient,
     settings: &RuntimeSettings,
-    review: ReviewItemRecord,
+    review_id: uuid::Uuid,
     tag_cache: &mut Vec<archivist_paperless::PaperlessTag>,
 ) -> Result<bool> {
-    let Some(claimed) = claim_pending_review_for_autopilot_drain(pool, review.id).await? else {
+    let Some(claimed) =
+        claim_pending_review_for_autopilot_drain(pool, &paperless.archive_identity(), review_id)
+            .await?
+    else {
         // Raced — the row is no longer pending.
         return Ok(false);
     };
@@ -232,6 +244,9 @@ async fn apply_one_autopilot_drain_review(
                 None,
             )
             .await?;
+            if error.is::<archivist_db::AutomaticWriteDisabled>() {
+                return Ok(false);
+            }
             return Err(error);
         }
     };
@@ -255,23 +270,16 @@ async fn apply_autopilot_drain_patch(
     let pending_new_objects =
         archivist_apply::PendingNewObjects::from_patch_value(&patch_value, &settings.workflow.tags);
     let patch: DocumentPatch = serde_json::from_value(patch_value)?;
-    // run_id is None only for review items whose run was pruned by retention;
-    // those never reach the drain (retention deletes terminal runs only, and
-    // a pending review keeps its run in 'waiting_review').
-    let final_run_stage = if let (Some(run_id), Some(job_id)) = (review.run_id, review.job_id) {
-        is_last_active_job(pool, run_id, job_id).await?
-    } else {
-        false
-    };
     let tag_operations = if archivist_db::review_has_siblings(pool, review).await? {
         ReviewTagOperations::default()
     } else {
         archivist_apply::completion_tag_operations(
+            pool,
             paperless,
             tag_cache,
-            &settings.workflow.tags,
+            &settings.workflow,
             review.stage,
-            final_run_stage,
+            review.job_id,
         )
         .await?
     };

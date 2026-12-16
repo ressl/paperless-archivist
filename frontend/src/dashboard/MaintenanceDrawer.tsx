@@ -14,20 +14,22 @@ import {
 import {
   CompletionTagReconcileResult,
   PaperlessConsistencyResult,
-  RecoveryCandidate
+  RecoveryStatus
 } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import { ActionButton, useFocusTrap } from '../lib/ui';
 
 function RecoveryPanel({
   recovery,
+  stale,
   busy,
   onRefresh,
   onRecoverLeases,
   onRecoverRuns,
   onReleaseScheduled
 }: {
-  recovery: { older_than_seconds: number; items: RecoveryCandidate[] } | null;
+  recovery: RecoveryStatus | null;
+  stale: boolean;
   busy: boolean;
   onRefresh: () => void;
   onRecoverLeases: () => void;
@@ -36,26 +38,35 @@ function RecoveryPanel({
 }) {
   const { t, formatNumber } = useI18n();
   const items = recovery?.items ?? [];
-  const staleLeases = items.filter((item) => item.reason === 'stale_lease').length;
-  const stuckRuns = items.filter((item) => item.reason === 'stuck_run_without_active_jobs').length;
+  // Older servers only provided a bounded sample.
+  const staleLeases = recovery?.counts?.stale_leases ?? items.filter((item) => item.reason === 'stale_lease').length;
+  const stuckRuns = recovery?.counts?.stuck_runs ?? items.filter((item) => item.reason === 'stuck_run_without_active_jobs').length;
+  const sampled = !recovery?.counts && items.length === 100;
   return (
     <section className="recovery-panel">
       <div>
         <strong>{t('dashboard.recovery.title')}</strong>
         <p>{t('dashboard.recovery.description')}</p>
       </div>
-      <div className="recovery-counts">
-        <span>{t('dashboard.recovery.stale_leases')}: {formatNumber(staleLeases)}</span>
-        <span>{t('dashboard.recovery.stuck_runs')}: {formatNumber(stuckRuns)}</span>
-      </div>
+      {stale || !recovery ? (
+        <p role="status">{t(stale ? 'dashboard.recovery.unavailable' : 'generic.loading')}</p>
+      ) : (
+        <>
+          <div className="recovery-counts">
+            <span>{t('dashboard.recovery.stale_leases')}: {formatNumber(staleLeases)}</span>
+            <span>{t('dashboard.recovery.stuck_runs')}: {formatNumber(stuckRuns)}</span>
+          </div>
+          {sampled && <p>{t('dashboard.recovery.sample', { count: formatNumber(items.length) })}</p>}
+        </>
+      )}
       <div className="toolbar">
         <button type="button" disabled={busy} onClick={onRefresh}>
           <RefreshCw size={16} /> {t('generic.refresh')}
         </button>
-        <button type="button" disabled={busy || staleLeases === 0} onClick={onRecoverLeases}>
+        <button type="button" disabled={busy || stale || staleLeases === 0} onClick={onRecoverLeases}>
           <RotateCcw size={16} /> {t('dashboard.recovery.requeue_leases')}
         </button>
-        <button type="button" disabled={busy || stuckRuns === 0} onClick={onRecoverRuns}>
+        <button type="button" disabled={busy || stale || stuckRuns === 0} onClick={onRecoverRuns}>
           <AlertTriangle size={16} /> {t('dashboard.recovery.recover_runs')}
         </button>
         <button type="button" disabled={busy} onClick={onReleaseScheduled}>
@@ -135,6 +146,7 @@ export function MaintenanceDrawer({
   consistency,
   reconcile,
   recoveryBusy,
+  recoveryStale,
   maintenanceBusy,
   onRefreshRecovery,
   onRecoverLeases,
@@ -144,6 +156,8 @@ export function MaintenanceDrawer({
   onDryRunReconcile,
   onApplyReconcile,
   queueBusy,
+  pipelineDisabled,
+  fieldsStale,
   onQueueSync,
   onQueueOcr,
   onQueueFull,
@@ -151,7 +165,8 @@ export function MaintenanceDrawer({
 }: {
   open: boolean;
   onClose: () => void;
-  recovery: { older_than_seconds: number; items: RecoveryCandidate[] } | null;
+  recovery: RecoveryStatus | null;
+  recoveryStale: boolean;
   consistency: PaperlessConsistencyResult | null;
   reconcile: CompletionTagReconcileResult | null;
   recoveryBusy: boolean;
@@ -164,6 +179,8 @@ export function MaintenanceDrawer({
   onDryRunReconcile: () => void;
   onApplyReconcile: () => void;
   queueBusy: boolean;
+  pipelineDisabled: boolean;
+  fieldsStale: boolean;
   onQueueSync: () => void;
   onQueueOcr: () => void;
   onQueueFull: () => void;
@@ -193,6 +210,7 @@ export function MaintenanceDrawer({
         </header>
         <RecoveryPanel
           recovery={recovery}
+          stale={recoveryStale}
           busy={recoveryBusy}
           onRefresh={onRefreshRecovery}
           onRecoverLeases={onRecoverLeases}
@@ -209,11 +227,13 @@ export function MaintenanceDrawer({
         />
         <section className="drawer-section">
           <strong>{t('dashboard.maintenance.queue_section')}</strong>
+          {pipelineDisabled && <p className="field-hint">{t('workflow.steps.none')}</p>}
+          {fieldsStale && <p className="field-hint warning" role="status">{t('dashboard.sync.partial')}</p>}
           <div className="toolbar">
             <ActionButton icon={<RefreshCw />} label={t('dashboard.action.sync')} busy={queueBusy} onClick={onQueueSync} />
             <ActionButton icon={<FileText />} label={t('dashboard.action.queue_ocr')} busy={queueBusy} onClick={onQueueOcr} />
-            <ActionButton icon={<Play />} label={t('dashboard.action.queue_full')} busy={queueBusy} onClick={onQueueFull} />
-            <ActionButton icon={<RotateCcw />} label={t('dashboard.action.rerun_failed')} busy={queueBusy} onClick={onRerunFailed} />
+            <ActionButton icon={<Play />} label={t('dashboard.action.queue_full')} disabled={pipelineDisabled} busy={queueBusy} onClick={onQueueFull} />
+            <ActionButton icon={<RotateCcw />} label={t('dashboard.action.rerun_failed')} disabled={pipelineDisabled} busy={queueBusy} onClick={onRerunFailed} />
           </div>
         </section>
       </aside>

@@ -2,6 +2,11 @@
 
 use crate::*;
 
+// Metadata language detection and catalogue ranking may use more text than
+// the excerpt in the model request. Keep the two limits distinct in the UI.
+const SAMPLE_CHARS: usize = 20_000;
+const OCR_EXCERPT_CHARS: usize = 12_000;
+
 pub(crate) async fn prompts(
     State(state): State<AppState>,
     _auth: Authenticated,
@@ -43,6 +48,16 @@ pub(crate) async fn create_prompt_endpoint(
     Json(request): Json<CreatePromptRequest>,
 ) -> ApiResult<Json<Value>> {
     let actor_id = auth.session_user_id()?;
+    if request.stage == Stage::Apply {
+        return Err(ApiError::bad_request(
+            "the apply stage does not use prompts",
+        ));
+    }
+    if request.name.trim().is_empty() || request.content.trim().is_empty() {
+        return Err(ApiError::bad_request(
+            "prompt name and content must not be empty",
+        ));
+    }
     if let Some(group) = request.experiment_group.as_deref()
         && (request.stage != Stage::Metadata || !matches!(group, "A" | "B"))
     {
@@ -50,20 +65,20 @@ pub(crate) async fn create_prompt_endpoint(
             "experiment_group must be A or B for metadata prompts",
         ));
     }
-    let id = archivist_db::create_prompt_in_group(
+    let prompt = archivist_db::save_prompt_version(
         &state.pool,
-        request.stage,
-        &request.name,
-        &request.content,
-        request.output_schema,
-        request.experiment_group.as_deref(),
+        archivist_db::PromptVersionInput {
+            stage: request.stage,
+            name: request.name.trim(),
+            content: &request.content,
+            output_schema: request.output_schema,
+            experiment_group: request.experiment_group.as_deref(),
+            activate: request.activate.unwrap_or(false),
+        },
         actor_id,
     )
     .await?;
-    if request.activate.unwrap_or(false) {
-        archivist_db::activate_prompt(&state.pool, id, actor_id).await?;
-    }
-    Ok(Json(json!({ "id": id })))
+    Ok(Json(json!({ "id": prompt.id, "prompt": prompt })))
 }
 
 pub(crate) async fn activate_prompt_endpoint(
@@ -84,6 +99,47 @@ pub(crate) struct TestPromptRequest {
     pub(crate) paperless_document_id: Option<i32>,
     pub(crate) provider_name: Option<String>,
     pub(crate) model: Option<String>,
+    pub(crate) comparison_key: Option<String>,
+}
+
+impl TestPromptRequest {
+    fn pasted_sample(&self) -> Option<&str> {
+        self.sample_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    }
+
+    pub(crate) fn sample_document_id(&self) -> Option<i32> {
+        self.paperless_document_id
+            .filter(|_| self.pasted_sample().is_none())
+    }
+}
+
+/// Compare the input that reaches the model, excluding the operator's
+/// system prompt (the one part that should differ between versions).
+pub(crate) fn prompt_comparison_key(
+    stage: Stage,
+    document_id: Option<i32>,
+    provider: &ApiProvider,
+    request: &ChatRequest,
+) -> ApiResult<String> {
+    let payload = serde_json::to_vec(&(
+        stage,
+        document_id,
+        &provider.name,
+        &provider.kind,
+        &provider.base_url,
+        &request.model,
+        &request.user_prompt,
+        &request.response_schema,
+        request.temperature,
+        request.num_ctx,
+        request.reasoning_effort,
+        request.max_output_tokens,
+        request.structured_output,
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(payload)))
 }
 
 pub(crate) async fn test_prompt_endpoint(
@@ -97,23 +153,28 @@ pub(crate) async fn test_prompt_endpoint(
     }
 
     let settings = get_runtime_settings(&state.pool).await?;
-    let sample_text = prompt_test_sample_text(&state, &settings, &request).await?;
     let provider = prompt_test_provider(&settings, &request)
         .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let sample_text = prompt_test_sample_text(&state, &settings, &request).await?;
+    let document_id = request.sample_document_id();
 
-    let mut chat_request = match request.stage {
-        Stage::Ocr => build_ocr_prompt_test_chat_request(&sample_text),
+    let (mut chat_request, excerpt_limit) = match request.stage {
+        Stage::Ocr => (
+            build_ocr_prompt_test_chat_request(&sample_text),
+            OCR_EXCERPT_CHARS,
+        ),
         Stage::Metadata => {
             let enabled =
                 MetadataFieldFlags::from_enabled_stages(&settings.workflow.enabled_stages);
             let catalog = load_metadata_prompt_test_catalog(&state.pool, enabled).await?;
-            build_metadata_prompt_test_chat_request(
+            let chat = build_metadata_prompt_test_chat_request(
                 &settings,
                 &provider.tuning,
                 &sample_text,
                 catalog,
             )
-            .map_err(|error| ApiError::bad_request(error.to_string()))?
+            .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            (chat, archivist_ai::METADATA_EXCERPT_CHARS)
         }
         Stage::Apply => {
             return Err(ApiError::bad_request(format!(
@@ -125,9 +186,22 @@ pub(crate) async fn test_prompt_endpoint(
     apply_prompt_test_system_prompt(&mut chat_request, &request.content);
     chat_request.model = provider.model.clone();
     apply_api_provider_tuning(&provider, &mut chat_request);
-
-    let response = chat_with_api_provider(&state, &provider, chat_request.clone()).await?;
+    let comparison_key =
+        prompt_comparison_key(request.stage, document_id, &provider, &chat_request)?;
+    if request
+        .comparison_key
+        .as_ref()
+        .is_some_and(|expected| expected != &comparison_key)
+    {
+        return Err(ApiError::conflict(
+            "Prompt test input changed. Run the comparison again.",
+        ));
+    }
+    let response = chat_with_api_provider(&state, &provider, chat_request).await?;
     let parsed = parse_prompt_test_output(request.stage, &response.text);
+    let sample_chars = sample_text.chars().count();
+    let excerpt_chars = sample_chars.min(excerpt_limit);
+    let excerpt_truncated = sample_chars > excerpt_limit;
     append_audit(
         &state.pool,
         AuditEventInput {
@@ -136,14 +210,16 @@ pub(crate) async fn test_prompt_endpoint(
             actor_id: Some(actor_id.to_string()),
             run_id: None,
             job_id: None,
-            paperless_document_id: request.paperless_document_id,
+            paperless_document_id: document_id,
             before: None,
             after: None,
             metadata: Some(json!({
                 "stage": request.stage,
                 "provider": provider.name,
                 "model": provider.model,
-                "sample_chars": sample_text.chars().count(),
+                "sample_chars": sample_chars,
+                "excerpt_chars": excerpt_chars,
+                "excerpt_truncated": excerpt_truncated,
                 "duration_ms": response.duration_ms,
                 "valid": parsed.validation_errors.is_empty()
             })),
@@ -163,6 +239,9 @@ pub(crate) async fn test_prompt_endpoint(
         "provider": response.provider,
         "model": response.model,
         "stage": request.stage,
+        "comparison_key": comparison_key,
+        "excerpt_chars": excerpt_chars,
+        "excerpt_truncated": excerpt_truncated,
         "raw_text": response.text,
         "parsed": parsed.parsed,
         "validation_errors": parsed.validation_errors,
@@ -180,7 +259,7 @@ pub(crate) fn prompt_test_provider(
         .as_deref()
         .filter(|provider_name| !provider_name.trim().is_empty())
     {
-        provider_by_name(settings, provider_name)?
+        provider_for_text(settings, provider_name, None)?
     } else {
         match request.stage {
             Stage::Metadata => provider_for_stage_text(settings, Stage::Metadata)?,
@@ -209,12 +288,8 @@ pub(crate) async fn prompt_test_sample_text(
     settings: &RuntimeSettings,
     request: &TestPromptRequest,
 ) -> ApiResult<String> {
-    if let Some(sample_text) = request
-        .sample_text
-        .as_deref()
-        .filter(|sample_text| !sample_text.trim().is_empty())
-    {
-        return Ok(sample_text.trim().chars().take(20_000).collect());
+    if let Some(sample_text) = request.pasted_sample() {
+        return Ok(sample_text.chars().take(SAMPLE_CHARS).collect());
     }
     if let Some(document_id) = request.paperless_document_id {
         if document_id <= 0 {
@@ -229,7 +304,7 @@ pub(crate) async fn prompt_test_sample_text(
             .content
             .filter(|content| !content.trim().is_empty())
         {
-            return Ok(content.trim().chars().take(20_000).collect());
+            return Ok(content.trim().chars().take(SAMPLE_CHARS).collect());
         }
         return Err(ApiError::bad_request(
             "selected Paperless document has no content to test against",
@@ -246,7 +321,10 @@ pub(crate) fn build_ocr_prompt_test_chat_request(sample_text: &str) -> ChatReque
         system_prompt: String::new(),
         user_prompt: format!(
             "Test this OCR prompt against sample text. Return the best OCR text only.\n\nSample text:\n{}",
-            sample_text.chars().take(12_000).collect::<String>()
+            sample_text
+                .chars()
+                .take(OCR_EXCERPT_CHARS)
+                .collect::<String>()
         ),
         temperature: 0.0,
         num_ctx: None,
@@ -332,7 +410,7 @@ pub(crate) fn build_metadata_prompt_test_chat_request(
         .collect::<Vec<_>>();
     let detection = detect_document_language(sample_text);
     let language = PromptLanguageContext::new(&detection, &settings.tagging.tag_output_language);
-    let mut request = prompt_for_metadata(
+    let mut request = prompt_for_metadata_with_field_settings(
         sample_text,
         &correspondents,
         &document_types,
@@ -342,7 +420,7 @@ pub(crate) fn build_metadata_prompt_test_chat_request(
         archivist_ai::MetadataCatalogPolicy::from(settings),
         &language,
         tuning.max_tags as usize,
-        settings.fields.max_fields,
+        &settings.fields,
         "",
     );
     request.response_schema = schema_for_metadata(

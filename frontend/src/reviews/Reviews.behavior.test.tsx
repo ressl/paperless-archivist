@@ -3,6 +3,7 @@ import { axe, toHaveNoViolations } from 'jest-axe';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, ApiError, type ReviewItem } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
+import { UnsavedChangesProvider } from '../lib/unsavedChanges';
 
 expect.extend(toHaveNoViolations);
 
@@ -67,7 +68,9 @@ async function renderReviews() {
   const setSuccess = vi.fn();
   render(
     <I18nProvider>
-      <Reviews setError={setError} setSuccess={setSuccess} />
+      <UnsavedChangesProvider>
+        <Reviews setError={setError} setSuccess={setSuccess} />
+      </UnsavedChangesProvider>
     </I18nProvider>
   );
   return { setError, setSuccess };
@@ -89,6 +92,125 @@ describe('<Reviews> behaviour', () => {
     cleanup();
     vi.clearAllMocks();
     vi.mocked(api.batchReview).mockImplementation(async (ids: string[]) => ({ ok: true, succeeded: ids, failed: [] }));
+  });
+
+  it('keeps an edited title out of unedited decisions, keyboard shortcuts and bulk actions', async () => {
+    reviewsMock.mockResolvedValue(page([{ ...r1, stage: 'metadata' }, r2]));
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const first = within(card(101));
+    const title = first.getByRole('textbox');
+    fireEvent.change(title, { target: { value: 'Corrected invoice' } });
+    fireEvent.focus(card(101));
+    fireEvent.keyDown(window, { key: 'a' });
+    fireEvent.keyDown(window, { key: 'r' });
+    expect(api.approveReview).not.toHaveBeenCalled();
+    expect(api.rejectReview).not.toHaveBeenCalled();
+    expect(first.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(first.getByRole('button', { name: 'Reject' })).toBeDisabled();
+    expect(first.getByRole('button', { name: 'Fix' })).toBeDisabled();
+    expect(first.getByRole('button', { name: /Retry with/ })).toBeDisabled();
+    expect(first.getByRole('button', { name: 'Apply edited' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Auto-Fix all' })).toBeDisabled();
+
+    // Other documents are still actionable, including in a batch.
+    fireEvent.click(within(card(102)).getByRole('checkbox'));
+    expect(screen.getByRole('button', { name: 'Approve selected' })).toBeEnabled();
+    fireEvent.click(first.getByRole('checkbox'));
+    expect(screen.getByRole('button', { name: 'Approve selected' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reject selected' })).toBeDisabled();
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+
+    fireEvent.click(first.getByRole('button', { name: 'Reset edits' }));
+    expect(title).toHaveValue('Title 101');
+    expect(first.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Approve selected' })).toBeEnabled();
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  });
+
+  it('protects a draft when retrying a sibling review would discard the same document', async () => {
+    reviewsMock.mockResolvedValue(page([r1, { ...r2, stage: 'metadata', paperless_document_id: 101, paperless_title: 'Sibling' }]));
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const title = within(card(101)).getByRole('textbox');
+    fireEvent.change(title, { target: { value: 'Edited' } });
+    expect(screen.getByRole('button', { name: /Retry with/ })).toBeDisabled();
+    fireEvent.change(title, { target: { value: 'Title 101' } });
+    expect(screen.getByRole('button', { name: /Retry with/ })).toBeEnabled();
+  });
+
+  it('keeps an off-page draft separate from decisions and finds its new page', async () => {
+    const draft = { ...r2, id: '60259347-c551-417b-ab8f-03431952b807' };
+    reviewsMock.mockResolvedValueOnce({ ...page([r1, draft], 12, true), offset: 0 })
+      .mockResolvedValueOnce({ ...page([r3], 15, true), offset: 0 })
+      .mockResolvedValue({ ...page([draft], 15), offset: 14 });
+    await renderReviews();
+    await screen.findByText('Document 102');
+    fireEvent.change(within(card(102)).getByRole('textbox'), { target: { value: 'Invoice 2' } });
+    fireEvent.click(within(card(101)).getByRole('button', { name: 'Approve' }));
+    await screen.findByText('Document 103');
+    const edited = within(card(102));
+    expect(edited.getByRole('textbox')).toHaveValue('Invoice 2');
+    expect(edited.getByRole('button', { name: 'Apply edited' })).toBeDisabled();
+    expect(edited.getByRole('checkbox')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Auto-fix this page' })).toBeDisabled();
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+    fireEvent.click(edited.getByRole('button', { name: 'Find review' }));
+    await waitFor(() => expect(reviewsMock).toHaveBeenLastCalledWith(100, expect.objectContaining({ focusId: draft.id })));
+    await waitFor(() => expect(edited.getByRole('button', { name: 'Apply edited' })).toBeEnabled());
+    expect(edited.getByRole('textbox')).toHaveValue('Invoice 2');
+    expect(screen.queryByText('Document 103')).toBeNull();
+  });
+
+  it('retains a copyable draft when someone else has already decided the review', async () => {
+    reviewsMock.mockResolvedValueOnce(page([r1, r2])).mockResolvedValue(page([]));
+    await renderReviews();
+    await screen.findByText('Document 102');
+    fireEvent.change(within(card(102)).getByRole('textbox'), { target: { value: 'Still useful' } });
+    fireEvent.click(within(card(101)).getByRole('button', { name: 'Approve' }));
+    const locate = await screen.findByRole('button', { name: 'Find review' });
+    fireEvent.click(locate);
+    await screen.findByText(/no longer pending/i);
+    const edited = within(card(102));
+    expect(edited.getByRole('textbox')).toHaveValue('Still useful');
+    expect(edited.getByRole('button', { name: 'Apply edited' })).toBeDisabled();
+    fireEvent.click(edited.getByRole('button', { name: 'Reset edits' }));
+    expect(screen.queryByText('Document 102')).toBeNull();
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  });
+
+  it('freezes a submitted edit and keeps the other card editable until its own decision', async () => {
+    const pending = deferred<{ ok: boolean }>();
+    vi.mocked(api.editReview).mockReturnValueOnce(pending.promise);
+    reviewsMock.mockResolvedValueOnce(page([r1, r2])).mockResolvedValue(page([r2]));
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const first = within(card(101));
+    fireEvent.change(first.getByRole('textbox'), { target: { value: 'Invoice 1' } });
+    fireEvent.click(first.getByRole('button', { name: 'Apply edited' }));
+    expect(first.getByRole('textbox')).toBeDisabled();
+    expect(within(card(102)).getByRole('textbox')).toBeEnabled();
+    await act(async () => pending.resolve({ ok: true }));
+    await waitFor(() => expect(screen.queryByText('Document 101')).not.toBeInTheDocument());
+    expect(api.editReview).toHaveBeenCalledWith('r-1', { title: 'Invoice 1' });
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  });
+
+  it('does not offer to decide the same item twice when the follow-up refresh fails', async () => {
+    reviewsMock.mockResolvedValueOnce(page([r1]))
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue(page([r2]));
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const first = within(card(101));
+    fireEvent.click(first.getByRole('button', { name: 'Approve' }));
+    await screen.findByText('offline');
+    expect(first.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Auto-Fix all' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('Document 102');
+    expect(within(card(102)).getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(api.approveReview).toHaveBeenCalledTimes(1);
   });
 
   it.each(['approve', 'reject'] as const)('splits large %s selections into batches of at most 100 (#455)', async (decision) => {
@@ -198,6 +320,61 @@ describe('<Reviews> behaviour', () => {
     expect(screen.getByText('Document 102')).toBeInTheDocument();
   });
 
+  it('shows proposed Paperless creations even without a numeric correspondent or tags', async () => {
+    const suggested_patch = {
+      archivist_new_objects: { correspondent: 'Mountain Prints', tags: ['Local supplier', 'Hardware'] },
+      standard_metadata: { field: 'correspondent', new_object: true }
+    };
+    reviewsMock.mockResolvedValue(page([{ ...r1, stage: 'metadata', suggested_patch }]));
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const first = within(card(101));
+    for (const label of ['Proposed new correspondent', 'Mountain Prints', 'Proposed new tags', 'Hardware', 'Local supplier']) {
+      expect(first.getByText(label)).toBeVisible();
+    }
+    expect(first.getByRole('button', { name: 'Fix' })).toBeDisabled();
+    expect(first.getByRole('button', { name: 'Approve' })).toBeEnabled();
+  });
+
+  it('labels actual tag and field IDs without dropping false, zero or missing catalog entries', async () => {
+    const suggested_patch = {
+      tags: [41, 57],
+      custom_fields: [{ field: 23, value: false }, { field: 71, value: 0 }, { field: 99, value: true }],
+      standard_metadata: { field: 'tags', suggested_names: ['Discarded tag'] }
+    };
+    reviewsMock.mockResolvedValue({
+      ...page([{ ...r1, stage: 'metadata', suggested_patch }]),
+      catalog: { tags: { 41: 'Office' }, custom_fields: { 23: 'Paid' } }
+    });
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const first = within(card(101));
+    for (const value of ['Office', '#57', 'Paid', 'No', '#71', '0', '#99', 'Yes']) {
+      expect(first.getByText(value)).toBeVisible();
+    }
+    expect(first.queryByText('Discarded tag')).toBeNull();
+    expect(first.queryByText('Current: empty')).toBeNull();
+  });
+
+  it('shows only the effective edited proposal and distinguishes unknown from empty values', async () => {
+    reviewsMock.mockResolvedValue(page([{
+      ...r1, stage: 'metadata',
+      suggested_patch: { tags: [11], archivist_new_objects: { correspondent: 'Original sender' } },
+      edited_patch: { title: 'Corrected', tags: [22] }
+    }, {
+      ...r2, stage: 'metadata',
+      suggested_patch: { title: 'Suggested', standard_metadata: { current_title: null } }
+    }]));
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const first = within(card(101));
+    expect(first.queryByText('Original sender')).toBeNull();
+    expect(first.queryByText('#11')).toBeNull();
+    expect(first.getByText('#22')).toBeVisible();
+    expect(first.queryByText('Current: empty')).toBeNull();
+    expect(within(card(102)).getByText('Current: empty')).toBeVisible();
+  });
+
   it('can edit all fields in a composite metadata proposal', async () => {
     const suggested_patch = { title: 'Original', correspondent: 1, document_type: 3, created: '2025-03-04' };
     reviewsMock.mockResolvedValue(page([{ ...r1, stage: 'metadata', suggested_patch }]));
@@ -239,8 +416,68 @@ describe('<Reviews> behaviour', () => {
     expect(await axe(dialog)).toHaveNoViolations();
 
     fireEvent.click(within(dialog).getByRole('button', { name: /Auto-Fix all/ }));
-    await waitFor(() => expect(api.autoFixReviewBulk).toHaveBeenCalledWith(3, 'snapshot'));
+    const ids = [r1.id, r2.id, r3.id];
+    expect(api.autoFixReviewPreview).toHaveBeenCalledWith(3, ids);
+    await waitFor(() => expect(api.autoFixReviewBulk).toHaveBeenCalledWith(3, 'snapshot', ids));
     await waitFor(() => expect(setSuccess).toHaveBeenCalledWith(expect.stringMatching(/2 applied, 1 rejected/)));
+  });
+
+  it('pages through older reviews and restricts auto-fix to the visible page', async () => {
+    const latest = { ...page([r1, r2], 3, true), offset: 0 };
+    const older = { ...page([r3], 3), offset: 2 };
+    reviewsMock.mockResolvedValueOnce(latest).mockResolvedValueOnce(older).mockResolvedValue(latest);
+    vi.mocked(api.autoFixReviewPreview).mockResolvedValue({
+      total_pending: 1,
+      preview_token: 'older-snapshot',
+      skipped: 0,
+      would_apply: 1,
+      would_reject: 0,
+      sample: []
+    });
+    await renderReviews();
+    await screen.findByText('Document 101');
+    const title = within(card(101)).getByRole('textbox');
+    fireEvent.change(title, { target: { value: 'Draft' } });
+    expect(screen.getByRole('button', { name: 'Older' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset edits' }));
+    fireEvent.click(within(card(101)).getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'Older' }));
+    await screen.findByText('Document 103');
+    expect(api.reviews).toHaveBeenLastCalledWith(100, expect.objectContaining({ offset: 2 }));
+    expect(screen.getByText('3–3 of 3 pending')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Older' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Newer' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Approve selected' })).toBeDisabled();
+    expect(screen.getByRole('heading', { name: 'Review Queue' })).toHaveFocus();
+    fireEvent.click(screen.getByRole('button', { name: 'Auto-fix this page' }));
+    const dialog = await screen.findByRole('alertdialog');
+    expect(api.autoFixReviewPreview).toHaveBeenCalledWith(1, [r3.id]);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Auto-fix this page' }));
+    await waitFor(() => expect(api.autoFixReviewBulk).toHaveBeenCalledWith(1, 'older-snapshot', [r3.id]));
+    await screen.findByText('Document 101');
+    expect(screen.getByText('1–2 of 3 pending')).toBeInTheDocument();
+    expect(within(card(101)).getByRole('checkbox')).not.toBeChecked();
+  });
+
+  it('keeps the previous window labelled correctly and retries a failed page change', async () => {
+    const latest = { ...page([r1, r2], 3, true), offset: 0 };
+    const older = { ...page([r3], 3), offset: 2 };
+    reviewsMock.mockResolvedValueOnce(latest)
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValueOnce(older)
+      .mockResolvedValue(latest);
+    await renderReviews();
+    await screen.findByText('Document 101');
+    fireEvent.click(screen.getByRole('button', { name: 'Older' }));
+    await screen.findByText('network down');
+    expect(screen.getByText('1–2 of 3 pending')).toBeInTheDocument();
+    expect(within(card(101)).getByRole('button', { name: 'Approve' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText('Document 103');
+    expect(api.reviews).toHaveBeenLastCalledWith(100, expect.objectContaining({ offset: 2 }));
+    fireEvent.click(screen.getByRole('button', { name: 'Newer' }));
+    await screen.findByText('Document 101');
+    expect(api.reviews).toHaveBeenLastCalledWith(100, expect.objectContaining({ offset: 0 }));
   });
 
   it('does not run auto-fix or a batch when the confirmation is cancelled (#417)', async () => {

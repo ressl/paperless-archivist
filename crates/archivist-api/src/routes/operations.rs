@@ -3,8 +3,100 @@
 use crate::*;
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct WorkflowPreviewQuery {
+    stages: Option<String>,
+}
+
+fn requested_stages<'a>(names: impl Iterator<Item = &'a str>) -> ApiResult<Vec<Stage>> {
+    let stages = names
+        .map(|name| match name.parse::<Stage>() {
+            Ok(Stage::Apply) => Err(ApiError::bad_request("apply is not an executable stage")),
+            Ok(stage) => Ok(stage),
+            Err(_) => Err(ApiError::bad_request(format!("unknown stage: {name}"))),
+        })
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(Stage::business_sequence(&stages))
+}
+
+// Explicit OCR works outside the default workflow. Metadata depends on
+// the enabled field set and cannot produce a result when disabled.
+pub(crate) fn check_manual_stages(settings: &RuntimeSettings, stages: &[Stage]) -> ApiResult<()> {
+    if stages.is_empty() || stages.contains(&Stage::Apply) {
+        return Err(ApiError::bad_request(
+            "expected one or more executable stages",
+        ));
+    }
+    if stages.contains(&Stage::Metadata)
+        && !settings.workflow.enabled_stages.contains(&Stage::Metadata)
+    {
+        return Err(ApiError::bad_request(
+            "metadata processing is disabled in the workflow",
+        ));
+    }
+    Ok(())
+}
+
+/// Evaluate the worker's review predicate for the active archive without
+/// claiming work, touching Paperless, or loading proposal bodies.
+pub(crate) async fn workflow_preview(
+    State(state): State<AppState>,
+    _auth: Authenticated,
+    Query(query): Query<WorkflowPreviewQuery>,
+) -> ApiResult<Json<Value>> {
+    let settings = get_runtime_settings(&state.pool).await?;
+    let stages = match query.stages.as_deref() {
+        None => settings.workflow.enabled_stages.clone(),
+        Some("") => vec![],
+        Some(raw) => requested_stages(raw.split(',').map(str::trim))?,
+    };
+    let (reviews, documents) = match settings.paperless.archive_identity() {
+        Some(archive) => {
+            archivist_db::autopilot_review_counts(&state.pool, &archive, &stages).await?
+        }
+        None => (0, 0),
+    };
+    Ok(Json(json!({
+        "revision": settings.revision,
+        "mode": settings.workflow.mode,
+        "paused": settings.workflow.paused,
+        "dry_run": settings.workflow.dry_run,
+        "enabled_stages": stages,
+        "eligible_reviews": reviews,
+        "eligible_documents": documents,
+    })))
+}
+
+pub(crate) fn check_settings_revision(
+    settings: &RuntimeSettings,
+    expected: Option<Uuid>,
+) -> ApiResult<()> {
+    if expected.is_some() && settings.revision != expected {
+        return Err(ApiError::conflict(
+            "Settings changed. Review the current settings before confirming.",
+        ));
+    }
+    Ok(())
+}
+
+/// Use the same snapshot for the operator's confirmation, mode and stage
+/// selection. Older clients that omit the query parameter keep their defaults.
+#[derive(Debug, Deserialize)]
+pub(crate) struct QueueConfirmation {
+    expected_revision: Option<Uuid>,
+}
+
+impl QueueConfirmation {
+    pub(crate) async fn settings(&self, pool: &DbPool) -> ApiResult<RuntimeSettings> {
+        let settings = get_runtime_settings(pool).await?;
+        check_settings_revision(&settings, self.expected_revision)?;
+        Ok(settings)
+    }
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct UpdateWorkflowModeRequest {
     pub(crate) mode: ProcessingMode,
+    pub(crate) expected_revision: Option<Uuid>,
 }
 
 #[tracing::instrument(
@@ -21,6 +113,7 @@ pub(crate) async fn update_workflow_mode(
     Span::current().record("mode", tracing::field::debug(request.mode));
     let mut tx = state.pool.begin().await?;
     let before = archivist_db::lock_runtime_settings_tx(&mut tx).await?;
+    check_settings_revision(&before, request.expected_revision)?;
     let mut settings = before.clone();
     settings.workflow.mode = request.mode;
     archivist_db::update_runtime_settings_tx(&mut tx, &before, &mut settings, actor_id).await?;
@@ -31,6 +124,7 @@ pub(crate) async fn update_workflow_mode(
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct UpdateWorkflowControlsRequest {
+    pub(crate) expected_revision: Option<Uuid>,
     pub(crate) paused: Option<bool>,
     pub(crate) dry_run: Option<bool>,
     #[serde(
@@ -58,6 +152,7 @@ pub(crate) async fn update_workflow_controls(
     Span::current().record("user_id", tracing::field::display(actor_id));
     let mut tx = state.pool.begin().await?;
     let before = archivist_db::lock_runtime_settings_tx(&mut tx).await?;
+    check_settings_revision(&before, request.expected_revision)?;
     let mut settings = before.clone();
     if let Some(paused) = request.paused {
         settings.workflow.paused = paused;
@@ -120,6 +215,25 @@ pub(crate) async fn update_workflow_controls(
     Ok(Json(settings))
 }
 
+pub(crate) async fn batch_preview(
+    State(state): State<AppState>,
+    _auth: Authenticated,
+) -> ApiResult<Json<Value>> {
+    let settings = get_runtime_settings(&state.pool).await?;
+    let workflow = &settings.workflow;
+    let counts =
+        archivist_db::manual_batch_counts(&state.pool, &workflow.enabled_stages, &workflow.rules)
+            .await?;
+    Ok(Json(json!({
+        "revision": settings.revision,
+        "mode": workflow.mode,
+        "dry_run": workflow.dry_run,
+        "paused": workflow.paused,
+        "enabled_stages": workflow.enabled_stages,
+        "counts": counts,
+    })))
+}
+
 #[tracing::instrument(
     skip(state, auth),
     fields(user_id = tracing::field::Empty, queued = tracing::field::Empty)
@@ -127,11 +241,12 @@ pub(crate) async fn update_workflow_controls(
 pub(crate) async fn queue_ocr_batch(
     State(state): State<AppState>,
     auth: Authenticated,
+    Query(confirmation): Query<QueueConfirmation>,
 ) -> ApiResult<Json<Value>> {
     if let Some(user_id) = auth.0.user_id {
         Span::current().record("user_id", tracing::field::display(user_id));
     }
-    let settings = get_runtime_settings(&state.pool).await?;
+    let settings = confirmation.settings(&state.pool).await?;
     let created = queue_missing_stage(
         &state.pool,
         Stage::Ocr,
@@ -153,11 +268,12 @@ pub(crate) async fn queue_ocr_batch(
 pub(crate) async fn queue_full_batch(
     State(state): State<AppState>,
     auth: Authenticated,
+    Query(confirmation): Query<QueueConfirmation>,
 ) -> ApiResult<Json<Value>> {
     if let Some(user_id) = auth.0.user_id {
         Span::current().record("user_id", tracing::field::display(user_id));
     }
-    let settings = get_runtime_settings(&state.pool).await?;
+    let settings = confirmation.settings(&state.pool).await?;
     // Emit ONE pipeline_run per eligible document with the full enabled-stages array
     // (e.g. `["ocr","metadata"]`), so the document drains the entire pipeline within a
     // single run. The previous per-stage loop created separate single-stage runs which
@@ -213,6 +329,7 @@ pub(crate) struct RerunBatchRequest {
 pub(crate) async fn rerun_batch(
     State(state): State<AppState>,
     auth: Authenticated,
+    Query(confirmation): Query<QueueConfirmation>,
     Json(request): Json<RerunBatchRequest>,
 ) -> ApiResult<Json<Value>> {
     if let Some(user_id) = auth.0.user_id {
@@ -225,24 +342,14 @@ pub(crate) async fn rerun_batch(
     }
 
     // Validate every requested stage against the known Stage set before queueing anything.
-    let stages = request
-        .stages
-        .iter()
-        .map(|raw| {
-            raw.parse::<Stage>()
-                .map_err(|_| ApiError::bad_request(format!("unknown stage: {raw}")))
-        })
-        .collect::<Result<Vec<Stage>, _>>()?;
-
-    if stages.contains(&Stage::Apply) {
-        return Err(ApiError::bad_request("apply is not an executable stage"));
-    }
+    let stages = requested_stages(request.stages.iter().map(String::as_str))?;
     // De-duplicate ids so a doubled id can't enqueue (or attempt) two runs.
     let mut document_ids: Vec<i32> = request.document_ids;
     document_ids.sort_unstable();
     document_ids.dedup();
 
-    let settings = get_runtime_settings(&state.pool).await?;
+    let settings = confirmation.settings(&state.pool).await?;
+    check_manual_stages(&settings, &stages)?;
     // Operator-initiated re-run jumps ahead of age-derived auto-selected runs (priority 0),
     // mirroring the manual single-document trigger.
     let (created, reused) = create_runs_counted(
@@ -263,34 +370,34 @@ pub(crate) async fn rerun_batch(
     ))
 }
 
-/// Re-run every document the dashboard counts as failed (a failed `ocr` or
-/// `metadata` stage, no active run) in one click, so an operator does not have
+/// Re-run documents with a failure in an enabled stage and no active run
+/// in one click, so an operator does not have
 /// to filter the inventory and hand-select after an upstream incident.
 /// Idempotent: documents already being reprocessed are skipped by the
 /// per-document active-run guard, so a double click cannot duplicate runs.
 pub(crate) async fn rerun_failed_batch(
     State(state): State<AppState>,
     auth: Authenticated,
+    Query(confirmation): Query<QueueConfirmation>,
 ) -> ApiResult<Json<Value>> {
     if let Some(user_id) = auth.0.user_id {
         Span::current().record("user_id", tracing::field::display(user_id));
     }
 
-    let document_ids = failed_document_ids(&state.pool).await?;
+    let settings = confirmation.settings(&state.pool).await?;
+    let stages = &settings.workflow.enabled_stages;
+    let document_ids = failed_document_ids(&state.pool, stages).await?;
     if document_ids.is_empty() {
         return Ok(Json(
             json!({ "queued": 0, "candidates": 0, "created": 0, "reused": 0 }),
         ));
     }
 
-    let settings = get_runtime_settings(&state.pool).await?;
-    // Re-run both stages: OCR is page-cached so a still-good result is cheap to
-    // revalidate and a failed OCR is redone. Priority 0 jumps ahead of
-    // age-derived auto-selected runs, mirroring the hand-picked rerun.
+    // Re-run the enabled pipeline with the same priority as a hand-picked rerun.
     let (created, reused) = create_runs_counted(
         &state.pool,
         &document_ids,
-        &[Stage::Ocr, Stage::Metadata],
+        stages,
         settings.workflow.mode,
         "rerun-failed",
         &auth.0.actor_type,
@@ -320,7 +427,9 @@ pub(crate) struct RecoveryRequest {
 }
 
 pub(crate) fn recovery_window_seconds(value: Option<i64>) -> i64 {
-    value.unwrap_or(600).clamp(60, 86_400)
+    value
+        .unwrap_or(archivist_db::DEFAULT_RECOVERY_WINDOW_SECONDS)
+        .clamp(60, 86_400)
 }
 
 pub(crate) async fn recovery_status(
@@ -329,9 +438,11 @@ pub(crate) async fn recovery_status(
     Query(query): Query<RecoveryQuery>,
 ) -> ApiResult<Json<Value>> {
     let older_than_seconds = recovery_window_seconds(query.older_than_seconds);
+    let overview = recovery_overview(&state.pool, older_than_seconds).await?;
     Ok(Json(json!({
         "older_than_seconds": older_than_seconds,
-        "items": recovery_candidates(&state.pool, older_than_seconds).await?
+        "counts": overview.counts,
+        "items": overview.items
     })))
 }
 

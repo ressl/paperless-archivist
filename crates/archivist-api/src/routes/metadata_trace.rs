@@ -193,11 +193,25 @@ pub(crate) fn compute_field_outcome(
         .and_then(|object| object.get("confidence"))
         .and_then(Value::as_f64);
 
+    let written = audit
+        .filter(|event| event.outcome == "success")
+        .and_then(|event| event.after.as_ref())
+        .and_then(|after| after.get(field.audit_key()));
+
     // ---- Branch 1: a review_item exists for this field. ------------------
     // Approval and editing are reversible decisions until the apply succeeds.
     if !matching.is_empty() {
         let chosen = pick_review_item(&matching);
-        let warnings = warnings_from_value(&chosen.validation_warnings);
+        let mut warnings = warnings_from_value(&chosen.validation_warnings);
+        // One composite review feeds several cards. Scope the worker's
+        // known field-specific diagnostics and retain unclassified notes.
+        if chosen
+            .suggested_patch
+            .pointer("/standard_metadata/field")
+            .is_none()
+        {
+            warnings.retain(|warning| warning_field(warning).is_none_or(|target| target == field));
+        }
         return match chosen.status.as_str() {
             "pending" | "approved" | "edited" | "applying" => FieldOutcome {
                 field,
@@ -210,7 +224,10 @@ pub(crate) fn compute_field_outcome(
             "applied" => FieldOutcome {
                 field,
                 outcome: "applied",
-                value: review_item_value(field, chosen).unwrap_or_else(|| suggestion_value.clone()),
+                value: written
+                    .cloned()
+                    .or_else(|| review_item_value(field, chosen))
+                    .unwrap_or(suggestion_value),
                 confidence: review_item_confidence(chosen).or(suggestion_confidence),
                 reason: None,
                 warnings,
@@ -237,15 +254,11 @@ pub(crate) fn compute_field_outcome(
     }
 
     // ---- Branch 2: audit `after` payload carries this field. -------------
-    if let Some(audit) = audit
-        && audit.outcome == "success"
-        && let Some(after) = audit.after.as_ref().and_then(Value::as_object)
-        && after.contains_key(field.audit_key())
-    {
+    if let Some(value) = written {
         return FieldOutcome {
             field,
             outcome: "applied",
-            value: suggestion_value,
+            value: value.clone(),
             confidence: suggestion_confidence,
             reason: None,
             warnings: Vec::new(),
@@ -365,16 +378,15 @@ pub(crate) fn review_item_value(field: MetadataField, item: &MetadataReviewItem)
         .as_ref()
         .unwrap_or(&item.suggested_patch)
         .as_object()?;
-    if item.edited_patch.is_some()
+    if field != MetadataField::Tags
+        && item.edited_patch.is_some()
         && let Some(value) = object.get(field.audit_key())
     {
         return Some(value.clone());
     }
     let pending = object.get(archivist_apply::PENDING_NEW_OBJECTS_KEY);
-    // Prefer the human-readable `suggested_name` / `suggested_date` /
-    // `suggested_names` from `standard_metadata` so the UI shows names
-    // rather than ID integers. Falls back to the raw patch fields for
-    // legacy worker code that didn't set the friendly hints.
+    // Single-field decisions may include friendly labels. Resolve remaining
+    // numeric keys in a single pass after the outcome selection.
     let standard = object.get("standard_metadata").and_then(Value::as_object);
     match field {
         MetadataField::Title => object.get("title").cloned(),
@@ -391,15 +403,59 @@ pub(crate) fn review_item_value(field: MetadataField, item: &MetadataReviewItem)
             .and_then(|s| s.get("suggested_date"))
             .cloned()
             .or_else(|| object.get("created").cloned()),
-        MetadataField::Tags => standard
-            .and_then(|s| s.get("suggested_names"))
+        MetadataField::Tags => {
+            let existing = object.get("tags").and_then(Value::as_array);
+            let additions = pending
+                .and_then(|p| p.get("tags"))
+                .and_then(Value::as_array);
+            if existing.is_some() || additions.is_some() {
+                return Some(Value::Array(
+                    existing
+                        .into_iter()
+                        .chain(additions)
+                        .flatten()
+                        .cloned()
+                        .collect(),
+                ));
+            }
+            standard.and_then(|s| s.get("suggested_names")).cloned()
+        }
+        // Some proposals are dropped during ID resolution or type conversion.
+        // The names array can no longer be zipped with the accepted values.
+        MetadataField::Fields => object
+            .get("custom_fields")
             .cloned()
-            .or_else(|| object.get("tags").cloned())
-            .or_else(|| pending?.get("tags").cloned()),
-        MetadataField::Fields => standard
-            .and_then(|s| s.get("suggested_names"))
-            .cloned()
-            .or_else(|| object.get("custom_fields").cloned()),
+            .or_else(|| standard.and_then(|s| s.get("suggested_names")).cloned()),
+    }
+}
+
+fn missing_date_anchor(message: &str) -> bool {
+    message.starts_with("document_date suggestion '") && message.contains("' has no anchor phrase")
+}
+
+fn warning_field(warning: &Value) -> Option<MetadataField> {
+    let message = warning
+        .as_str()
+        .or_else(|| warning.get("DataQuality")?.as_str());
+    if message.is_some_and(missing_date_anchor) {
+        return Some(MetadataField::DocumentDate);
+    }
+    if message.is_some_and(|text| text.starts_with("dropped uncoercible custom field value: ")) {
+        return Some(MetadataField::Fields);
+    }
+    let kind = if let Some(map) = warning.as_object() {
+        if map.len() != 1 {
+            return None;
+        }
+        map.keys().next()?.as_str()
+    } else {
+        warning.as_str()?
+    };
+    match kind {
+        "TooManyTags" | "UnknownTag" | "WorkflowTag" => Some(MetadataField::Tags),
+        "InvalidDate" => Some(MetadataField::DocumentDate),
+        "InvalidTitle" | "TitleTooLong" => Some(MetadataField::Title),
+        _ => None,
     }
 }
 
@@ -410,6 +466,7 @@ pub(crate) fn review_item_value(field: MetadataField, item: &MetadataReviewItem)
 pub(crate) fn classify_review_reason(warnings: &[Value]) -> Option<&'static str> {
     for warning in warnings {
         match warning {
+            Value::String(text) if missing_date_anchor(text) => return Some("anchor_missing"),
             Value::String(text) if text.eq_ignore_ascii_case("LowConfidence") => {
                 return Some("below_threshold");
             }
@@ -513,6 +570,60 @@ pub(crate) async fn load_current_state(
     }
 }
 
+/// Resolve numeric Paperless values in a single lookup. The same numeric id
+/// may occur in several catalogs. Keep unrecognised ids visible as #id.
+async fn resolve_outcome_names(pool: &DbPool, outcomes: &mut [FieldOutcome]) -> Result<()> {
+    let mut entries = Vec::new();
+    for outcome in outcomes {
+        let field = outcome.field;
+        if matches!(field, MetadataField::Title | MetadataField::DocumentDate) {
+            continue;
+        }
+        let values = match &mut outcome.value {
+            Value::Array(items) => items.as_mut_slice(),
+            single => std::slice::from_mut(single),
+        };
+        for value in values {
+            let id = if field == MetadataField::Fields {
+                value.get("field").and_then(Value::as_i64)
+            } else {
+                value.as_i64()
+            };
+            if let Some(id) = id.and_then(|n| i32::try_from(n).ok()) {
+                entries.push((field, id, value));
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i32> = entries.iter().map(|(_, id, _)| *id).collect();
+    let rows: Vec<(String, i32, String)> = sqlx::query_as(
+        "select 'correspondent', id, name from paperless_correspondents where id = any($1)
+         union all select 'document_type', id, name from paperless_document_types where id = any($1)
+         union all select 'tags', id, name from paperless_tags where id = any($1)
+         union all select 'fields', id, name from paperless_custom_fields where id = any($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let names: HashMap<_, _> = rows
+        .iter()
+        .map(|(field, id, name)| ((field.as_str(), *id), name))
+        .collect();
+    for (field, id, value) in entries {
+        let name = names
+            .get(&(field.as_str(), id))
+            .map_or_else(|| format!("#{id}"), |name| name.to_string());
+        if field == MetadataField::Fields {
+            value["name"] = Value::String(name);
+        } else {
+            *value = Value::String(name);
+        }
+    }
+    Ok(())
+}
+
 #[tracing::instrument(skip(state, auth), fields(user_id = tracing::field::Empty))]
 pub(crate) async fn inventory_metadata_trace(
     State(state): State<AppState>,
@@ -544,7 +655,7 @@ pub(crate) async fn inventory_metadata_trace(
         .and_then(|artifact| artifact.normalized_output.clone());
     let review_refs: Vec<&MetadataReviewItem> = review_items.iter().collect();
     let audit_ref = audit.as_ref();
-    let outcomes: Vec<Value> = MetadataField::all()
+    let mut outcomes: Vec<FieldOutcome> = MetadataField::all()
         .iter()
         .map(|field| {
             compute_field_outcome(
@@ -555,9 +666,9 @@ pub(crate) async fn inventory_metadata_trace(
                 &settings,
                 llm_suggestion.as_ref(),
             )
-            .to_json()
         })
         .collect();
+    resolve_outcome_names(&state.pool, &mut outcomes).await?;
 
     let response = metadata_trace_response_body(
         paperless_document_id,
@@ -565,8 +676,8 @@ pub(crate) async fn inventory_metadata_trace(
         artifact.as_ref(),
         audit_ref,
         &current,
-        outcomes,
-        llm_suggestion.clone(),
+        outcomes.iter().map(FieldOutcome::to_json).collect(),
+        llm_suggestion,
     );
     Ok((StatusCode::OK, Json(response)).into_response())
 }
@@ -803,6 +914,60 @@ mod metadata_trace_tests {
     }
 
     // -------- Branch 2: audit `after` carries the field → applied -------
+    #[test]
+    fn composite_review_scopes_known_warnings_without_losing_shared_context() {
+        let mut item = review_item(MetadataField::Title, "pending", json!({}));
+        item.suggested_patch =
+            json!({"title":"Draft","created":"2026-05-12","tags":[4],"custom_fields":[]});
+        item.validation_warnings = json!([
+            "document_date suggestion '2026-05-12' has no anchor phrase within 80 chars",
+            "dropped uncoercible custom field value: Count = x",
+            {"UnknownTag":"Legacy"},
+            {"OtherNote":"preserved"}
+        ]);
+        for (field, count, reason) in [
+            (MetadataField::Title, 1, None),
+            (MetadataField::DocumentDate, 2, Some("anchor_missing")),
+            (MetadataField::Tags, 2, Some("entity_not_found")),
+            (MetadataField::Fields, 2, None),
+        ] {
+            let outcome = compute_field_outcome(
+                field,
+                &[&item],
+                None,
+                &empty_current_state(),
+                &baseline_settings(),
+                None,
+            );
+            assert_eq!(outcome.warnings.len(), count);
+            assert_eq!(
+                outcome.warnings.last(),
+                Some(&json!({"OtherNote":"preserved"}))
+            );
+            assert_eq!(outcome.reason, reason);
+        }
+    }
+
+    #[test]
+    fn confirmed_value_wins_over_a_raw_proposal_or_earlier_edit() {
+        let mut item = review_item(MetadataField::Title, "applied", json!({"title":"Proposal"}));
+        item.edited_patch = Some(json!({"title":"  Edited  "}));
+        let audit = audit_with_after(json!({"title":"Edited"}));
+        let llm = json!({"title":{"title":"Proposal","confidence":0.8}});
+        for reviews in [vec![], vec![&item]] {
+            let outcome = compute_field_outcome(
+                MetadataField::Title,
+                &reviews,
+                Some(&audit),
+                &empty_current_state(),
+                &baseline_settings(),
+                Some(&llm),
+            );
+            assert_eq!(outcome.outcome, "applied");
+            assert_eq!(outcome.value, json!("Edited"));
+        }
+    }
+
     #[test]
     fn audit_applied_field_yields_applied_outcome_when_no_review_item_exists() {
         let audit = audit_with_after(json!({

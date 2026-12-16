@@ -247,30 +247,40 @@ pub async fn list_document_chat_messages(
     pool: &DbPool,
     session_id: Uuid,
 ) -> Result<Vec<DocumentChatMessageRecord>> {
+    // Read the transcript and its citations from one snapshot. Aggregating
+    // per message avoids both one round trip per row and repeating a long
+    // answer in the result for every source.
     let rows = sqlx::query(
         r#"
-        select id, session_id, role, content, provider, model, metadata, created_at
-          from document_chat_messages
-         where session_id = $1
-         order by created_at, id
+        select m.id, m.session_id, m.role, m.content, m.provider, m.model, m.metadata, m.created_at,
+               coalesce((
+                 select json_agg(json_build_object(
+                     'paperless_document_id', s.paperless_document_id,
+                     'title', s.title, 'snippet', s.snippet,
+                     'score', s.score, 'source_kind', s.source_kind
+                   ) order by s.score desc, s.created_at, s.id)
+                 from document_chat_sources s where s.message_id = m.id
+               ), '[]'::json) as sources
+          from document_chat_messages m
+         where m.session_id = $1
+         order by m.created_at, m.id
         "#,
     )
     .bind(session_id)
     .fetch_all(pool)
     .await?;
 
-    let mut messages = Vec::new();
+    let mut messages = Vec::with_capacity(rows.len());
     for row in rows {
-        let id: Uuid = row.try_get("id")?;
         messages.push(DocumentChatMessageRecord {
-            id,
+            id: row.try_get("id")?,
             session_id: row.try_get("session_id")?,
             role: row.try_get("role")?,
             content: row.try_get("content")?,
             provider: row.try_get("provider")?,
             model: row.try_get("model")?,
             metadata: row.try_get("metadata")?,
-            sources: list_document_chat_sources(pool, id).await?,
+            sources: serde_json::from_value(row.try_get("sources")?)?,
             created_at: row.try_get("created_at")?,
         });
     }
@@ -286,7 +296,7 @@ pub async fn list_document_chat_sources(
         select paperless_document_id, title, snippet, score, source_kind
           from document_chat_sources
          where message_id = $1
-         order by score desc, created_at
+         order by score desc, created_at, id
         "#,
     )
     .bind(message_id)

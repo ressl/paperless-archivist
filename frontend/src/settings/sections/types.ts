@@ -1,4 +1,4 @@
-import type { ModelCapability, OllamaInstalledModel, RuntimeSettings } from '../../api/client';
+import type { OllamaInstalledModel, RuntimeSettings } from '../../api/client';
 
 // Shared structural types for the decomposed Settings sections. Kept in one
 // place so every section file agrees on the same shapes without re-importing
@@ -12,6 +12,7 @@ export type ModelProviderDescriptor = Pick<
 >;
 
 export type OllamaModelLoadState = {
+  requiresSave?: boolean;
   loading: boolean;
   loaded: boolean;
   models: OllamaInstalledModel[];

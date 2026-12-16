@@ -79,6 +79,16 @@ async fn chat_exchanges_roll_back_on_source_failure_and_commit_in_pairs() {
     );
 
     sources[0].snippet = "valid".to_owned();
+    let sources = [
+        sources[0].clone(),
+        DocumentChatSource {
+            paperless_document_id: 42,
+            title: Some("Zürich".to_owned()),
+            snippet: "First line\nSecond line".to_owned(),
+            score: 0.875,
+            source_kind: "paperless_content".to_owned(),
+        },
+    ];
     let (q2, a2) = (question("Q2"), answer("A2"));
     let (one, two) = tokio::join!(
         persist_chat_exchange(&state, &q1, &sources, &a1, true),
@@ -99,7 +109,17 @@ async fn chat_exchanges_roll_back_on_source_failure_and_commit_in_pairs() {
         assert_eq!(pair[0].role, "user");
         assert_eq!(pair[1].role, "assistant");
         assert_eq!(pair[1].content, pair[0].content.replace('Q', "A"));
-        assert_eq!(pair[1].sources[0].snippet, "valid");
+        assert!(pair[0].sources.is_empty());
+        assert_eq!(pair[1].sources.len(), 2);
+        assert_eq!(pair[1].sources[0].paperless_document_id, 42);
+        assert_eq!(pair[1].sources[0].title.as_deref(), Some("Zürich"));
+        assert_eq!(pair[1].sources[0].snippet, "First line\nSecond line");
+        assert_eq!(pair[1].sources[1].snippet, "valid");
+        assert!(pair[1].sources[1].title.is_none());
+        let individual = archivist_db::list_document_chat_sources(&state.pool, pair[1].id)
+            .await
+            .unwrap();
+        assert_eq!(json!(pair[1].sources), json!(individual));
         assert_eq!(
             pair[1].metadata.as_ref().unwrap()["user_message_id"],
             json!(pair[0].id)

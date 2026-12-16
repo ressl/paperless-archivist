@@ -1,26 +1,43 @@
 # Paperless Archivist
 
-> A Rust and React companion for reviewing OCR and metadata suggestions in Paperless-ngx, with optional document chat and automation.
+> Paperless Archivist is a self-hosted AI companion for an existing Paperless-ngx archive. It combines vision OCR, tagging, metadata extraction, editable reviews, optional automatic processing and document chat with citations.
 
-## Documentation
+Paperless-ngx is the system of record. The Rust API and worker read and write through the Paperless REST API. Archivist uses PostgreSQL 18 for workflow state and serves a React and TypeScript interface. Local Ollama and hosted models are supported. The project is licensed under AGPL-3.0-or-later.
 
-- [README](https://raw.githubusercontent.com/ressl/paperless-archivist/main/README.md): What the project does and how to get started.
-- [Agent guide](https://raw.githubusercontent.com/ressl/paperless-archivist/main/AGENTS.md): Repository layout, constraints and verification steps.
-- [Installation](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/INSTALLATION.md): Deployment choices and prerequisites.
-- [User guide](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/USER_GUIDE.md): Review a suggestion and manage document jobs.
-- [API](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/API_REFERENCE.md): Endpoints and client integration.
-- [Agent reference](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/AI_AGENT_GUIDE.md): Architecture, validation and testing boundaries.
-- [Operations](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/OPERATIONS.md): Maintenance, backups and troubleshooting.
-- [Accessibility](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/ACCESSIBILITY.md): Current limitations and how to report a barrier.
-- [Security policy](https://raw.githubusercontent.com/ressl/paperless-archivist/main/SECURITY.md): How to report a concern privately.
-- [Licence](https://raw.githubusercontent.com/ressl/paperless-archivist/main/LICENSE): Licence text for this project.
+The default workflow is manual review (`manual_review`). Automatic selection can queue suggestions for review (`auto_select_review`) or apply validated changes (`full_auto`). Document chat uses retrieval-augmented generation (RAG) with text snippets and inventory metadata.
+
+Integrations use REST and OpenAPI 3.1. Review decisions and chat require a browser session. The project does not ship an MCP server.
+
+## Evaluate and install
+
+- [Project overview, screenshots and quick start](https://raw.githubusercontent.com/ressl/paperless-archivist/main/README.md)
+- [Comparison with native Paperless-ngx, paperless-gpt, Paperless-AI, Paperless-AIssist and Taan Mind](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/COMPARISON.md)
+- [Installation, Docker Compose, Ollama and Kubernetes](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/INSTALLATION.md)
+- [User guide for OCR, review modes, prompts and chat](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/USER_GUIDE.md)
+- [Release history and upgrade notes](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/RELEASE_NOTES.md)
+
+## Integrate and operate
+
+- [OpenAPI 3.1 YAML with paths, schemas and per-operation security](https://raw.githubusercontent.com/ressl/paperless-archivist/main/openapi/openapi.yaml)
+- [REST API, authentication, scopes and examples](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/API_REFERENCE.md)
+- [Operations, monitoring and recovery](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/OPERATIONS.md)
+- [Data handling and deployment security](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/SECURITY.md)
+
+## Work on the code
+
+- [Repository guide for contributors and agents](https://raw.githubusercontent.com/ressl/paperless-archivist/main/AGENTS.md)
+- [AI agent guide with repository map and verification commands](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/AI_AGENT_GUIDE.md)
+- [Development setup and local checks](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/DEVELOPMENT.md)
+- [Documentation index](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/README.md)
+- [Accessibility and reporting barriers](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/ACCESSIBILITY.md)
+- [Security policy and private reporting](https://raw.githubusercontent.com/ressl/paperless-archivist/main/SECURITY.md)
+- [GNU Affero General Public License](https://raw.githubusercontent.com/ressl/paperless-archivist/main/LICENSE)
 ## More documentation
 
 - [Changelog](https://raw.githubusercontent.com/ressl/paperless-archivist/main/CHANGELOG.md)
 - [Architecture Decisions](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/ARCHITECTURE_DECISIONS.md)
 - [Branding](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/BRANDING.md)
 - [Public Demo Plan](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/DEMO.md)
-- [Paperless Archivist Development Guide](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/DEVELOPMENT.md)
 - [FAQ](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/FAQ.md)
 - [Feature List](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/FEATURES.md)
 - [Feature Reference](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/FEATURE_REFERENCE.md)
@@ -36,13 +53,10 @@
 - [Prompt Pack](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/PROMPTS.md)
 - [Prompt Release Notes](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/PROMPT_RELEASE_NOTES.md)
 - [Per-Provider Tuning Profiles — Contract](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/PROVIDER_TUNING_PLAN.md)
-- [Paperless Archivist Documentation](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/README.md)
 - [GA Release Checklist](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/RELEASE_CHECKLIST.md)
-- [Release Notes](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/RELEASE_NOTES.md)
 - [Renovate — automated dependency updates](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/RENOVATE.md)
 - [Roadmap And Known Limitations](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/ROADMAP.md)
 - [Screenshot Workflow](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/SCREENSHOTS.md)
-- [Security Guide](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/SECURITY.md)
 - [Security Design](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/SECURITY_DESIGN.md)
 - [Paperless Archivist Solution Design](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/SOLUTION_DESIGN.md)
 - [Stability And Support Policy](https://raw.githubusercontent.com/ressl/paperless-archivist/main/docs/STABILITY.md)

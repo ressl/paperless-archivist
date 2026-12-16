@@ -16,8 +16,8 @@ use archivist_db::{
     ApplyIntentInput, ApplyIntentRecord, DbConnection, DbPool, fail_apply_intent,
     finalize_apply_intent, get_apply_intent, get_recoverable_apply_intent_by_source_key,
     get_review_status, list_recoverable_review_apply_intents_for_archive,
-    mark_apply_intent_confirmed, mark_apply_intent_in_flight, mark_review_applied,
-    mark_review_auto_applied, prepare_apply_intent, reconcile_apply_intent, release_review_claim,
+    mark_apply_intent_confirmed, mark_review_applied, mark_review_auto_applied,
+    prepare_apply_intent, reconcile_apply_intent, release_review_claim,
     release_transient_apply_intent, try_lock_apply_source,
 };
 use archivist_paperless::{
@@ -122,17 +122,25 @@ pub async fn ensure_tag_cached(
 }
 
 pub async fn completion_tag_operations(
+    pool: &DbPool,
     client: &PaperlessClient,
     catalog: &mut Vec<archivist_paperless::PaperlessTag>,
-    tags: &archivist_core::WorkflowTags,
+    workflow: &archivist_core::WorkflowSettings,
     stage: archivist_core::Stage,
-    final_stage: bool,
+    job_id: Option<Uuid>,
 ) -> Result<ReviewTagOperations> {
+    let tags = &workflow.tags;
+    let workflow_complete = match job_id {
+        Some(id) => {
+            archivist_db::job_completes_workflow(pool, id, &workflow.enabled_stages).await?
+        }
+        None => false,
+    };
     let mut operations = ReviewTagOperations::default();
     for name in tags
         .completion_tag_for_stage(stage)
         .into_iter()
-        .chain(final_stage.then_some(tags.completion_processed.as_str()))
+        .chain(workflow_complete.then_some(tags.completion_processed.as_str()))
         .filter(|name| !name.trim().is_empty())
     {
         operations
@@ -140,7 +148,7 @@ pub async fn completion_tag_operations(
             .push(ensure_tag_cached(client, catalog, name).await?.id);
     }
     let mut triggers = tags.trigger_tags_requesting_stage(stage);
-    if final_stage {
+    if workflow_complete {
         triggers.push(&tags.trigger_process);
     }
     for tag in catalog {
@@ -472,6 +480,26 @@ pub fn patch_hash(patch: &DocumentPatch) -> Result<String> {
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
 }
 
+/// A confirmed change must stay successful even if the optional local
+/// inventory refresh fails. The next ordinary sync will pick it up.
+async fn refresh_inventory(
+    connection: &mut DbConnection,
+    client: &PaperlessClient,
+    document_id: i32,
+    document: &PaperlessDocumentDetail,
+) {
+    if document.id == document_id
+        && let Err(error) = archivist_db::refresh_applied_document(
+            connection,
+            &client.archive_identity(),
+            &document.inventory_summary(),
+        )
+        .await
+    {
+        tracing::warn!(document_id, %error, "deferred inventory update until next sync");
+    }
+}
+
 /// Serialize read/modify/write tag maintenance with all document applies.
 pub async fn update_document_tags(
     pool: &DbPool,
@@ -481,12 +509,15 @@ pub async fn update_document_tags(
     removals: &[i32],
 ) -> Result<()> {
     let key = format!("document:{}:{document_id}", client.archive_identity());
-    let guard = try_lock_apply_source(pool, &key)
+    let mut guard = try_lock_apply_source(pool, &key)
         .await?
         .ok_or(ApplySourceBusy)?;
     let result = client
         .add_and_remove_tags(document_id, additions, removals)
         .await;
+    if let Ok(document) = &result {
+        refresh_inventory(guard.connection(), client, document_id, document).await;
+    }
     guard.release().await?;
     result.map(|_| ())
 }
@@ -545,6 +576,19 @@ pub async fn apply_document_with_objects(
             .context("read latest Paperless document for concurrency check")?;
         if let Some(mut precondition) = request.review_precondition.take() {
             if let Some((pending, policy)) = objects.filter(|(p, _)| !p.is_empty()) {
+                // Materializing a proposed tag or correspondent is itself a
+                // write. A policy change can arrive during the document GET.
+                if request.source == "worker_auto" || request.source == "autopilot_drain" {
+                    let live = archivist_db::get_runtime_settings_from(guard.connection()).await?;
+                    archivist_db::check_automatic_write(
+                        &live,
+                        &archive,
+                        archivist_db::AutomaticWrite::from_metadata(
+                            &request.source,
+                            &request.metadata,
+                        )?,
+                    )?;
+                }
                 // Check *all* intended fields before creating catalog objects.
                 // A proposed correspondent has no numeric id yet.
                 resolve_review_patch(
@@ -650,11 +694,10 @@ async fn resume_source(
         if intent.state == "prepared" {
             if !allow_dispatch {
                 if lease_owner.is_some() {
-                    fail_apply_intent(
+                    archivist_db::defer_automatic_apply(
                         guard.connection(),
                         intent.attempt_id,
                         &intent.owner_id,
-                        "automatic dispatch disabled before retry",
                     )
                     .await?;
                 }
@@ -664,9 +707,16 @@ async fn resume_source(
                 request.owner_id = owner.to_owned();
             }
         }
-        apply_document_inner(guard.connection(), client, request, false)
-            .await
-            .map(Some)
+        match apply_document_inner(guard.connection(), client, request, false).await {
+            Err(error)
+                if lease_owner.is_some() && error.is::<archivist_db::AutomaticWriteDisabled>() =>
+            {
+                // As with a retry already disabled at claim time, let the job
+                // produce a proposal for manual review under the new policy.
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
     }
     .await;
     guard.release().await?;
@@ -797,29 +847,13 @@ async fn apply_document_inner(
             state => return Err(anyhow!("unknown Paperless apply state {state}")),
         }
 
-        // The recovery sweep can resume a prepared drain long after the
-        // original tick. An operator may have disabled automatic writes.
-        if intent.source == "autopilot_drain" {
-            let live = archivist_db::get_runtime_settings_from(&mut *connection).await?;
-            if live.workflow.dry_run
-                || live.workflow.paused
-                || !live.workflow.mode.auto_apply_validated_suggestions()
-                || live.paperless.archive_identity().as_deref()
-                    != Some(client.archive_identity().as_str())
-            {
-                let message = "automatic review dispatch disabled before PATCH";
-                fail_apply_intent(
-                    &mut *connection,
-                    intent.attempt_id,
-                    &intent.owner_id,
-                    message,
-                )
-                .await?;
-                return Err(anyhow!(message));
-            }
-        }
-        if !mark_apply_intent_in_flight(&mut *connection, intent.attempt_id, &request.owner_id)
-            .await?
+        if !archivist_db::claim_apply_dispatch(
+            connection,
+            &intent,
+            &request.owner_id,
+            &client.archive_identity(),
+        )
+        .await?
         {
             let current = get_apply_intent(&mut *connection, intent.attempt_id)
                 .await?
@@ -844,7 +878,7 @@ async fn apply_document_inner(
         let duration_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         match result {
             Ok(document) => {
-                let response = serde_json::to_value(document)
+                let response = serde_json::to_value(&document)
                     .context("serialize confirmed Paperless response")?;
                 if mark_apply_intent_confirmed(
                     &mut *connection,
@@ -855,6 +889,8 @@ async fn apply_document_inner(
                 )
                 .await?
                 {
+                    refresh_inventory(connection, client, request.paperless_document_id, &document)
+                        .await;
                     return Ok(ApplyExecution::Confirmed {
                         attempt_id: intent.attempt_id,
                         applied_patch: request.patch,
@@ -875,7 +911,7 @@ async fn apply_document_inner(
             }
             Err(patch_error) => match client.get_document(request.paperless_document_id).await {
                 Ok(document) if document_matches_patch(&document, &request.patch) => {
-                    let response = serde_json::to_value(document)
+                    let response = serde_json::to_value(&document)
                         .context("serialize reconciled Paperless response")?;
                     if archivist_db::reconcile_apply_intent_with_duration(
                         &mut *connection,
@@ -886,6 +922,13 @@ async fn apply_document_inner(
                     )
                     .await?
                     {
+                        refresh_inventory(
+                            connection,
+                            client,
+                            request.paperless_document_id,
+                            &document,
+                        )
+                        .await;
                         return Ok(ApplyExecution::Reconciled {
                             attempt_id: intent.attempt_id,
                             applied_patch: request.patch,
@@ -1185,14 +1228,17 @@ async fn reconcile_existing(
         .await?;
         return Err(anyhow!(message));
     }
-    let response = serde_json::to_value(document).context("serialize reconciled document")?;
-    reconcile_apply_intent(
+    let response = serde_json::to_value(&document).context("serialize reconciled document")?;
+    if reconcile_apply_intent(
         &mut *connection,
         intent.attempt_id,
         &request.owner_id,
         Some(response),
     )
-    .await?;
+    .await?
+    {
+        refresh_inventory(connection, client, request.paperless_document_id, &document).await;
+    }
     Ok(ApplyExecution::Reconciled {
         attempt_id: intent.attempt_id,
         applied_patch: request.patch.clone(),

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { createPortal } from 'react-dom';
 import { AlertTriangle, Info } from 'lucide-react';
 import { useI18n } from '../i18n/I18nProvider';
-import { useFocusTrap } from './ui';
+import { useFocusTrap, useScrollTabIndex } from './ui';
 
 export type ConfirmTone = 'danger' | 'default';
 
@@ -13,6 +13,8 @@ export type ConfirmOptions = {
   description: string;
   /** Label of the confirming (right-hand) button. */
   confirmLabel: string;
+  /** Keep cancellation available while a scope preview is loading. */
+  confirmDisabled?: boolean;
   /** Label of the cancelling button (defaults to the generic "Cancel"). */
   cancelLabel?: string;
   /** `danger` renders the confirm button in the destructive style. */
@@ -37,6 +39,7 @@ export function ConfirmDialog({
   title,
   description,
   confirmLabel,
+  confirmDisabled,
   cancelLabel,
   tone = 'danger',
   details,
@@ -45,6 +48,8 @@ export function ConfirmDialog({
 }: ConfirmOptions & { onConfirm: () => void; onCancel: () => void }) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const bodyTabIndex = useScrollTabIndex(bodyRef, details);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const descriptionId = useId();
@@ -52,6 +57,9 @@ export function ConfirmDialog({
 
   useEffect(() => {
     cancelRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
     // Capture phase + stopImmediatePropagation: Escape must only cancel this
     // dialog, not also close a drawer that listens for Escape on `window`.
     const cancelOnEscape = (event: KeyboardEvent) => {
@@ -76,12 +84,14 @@ export function ConfirmDialog({
         aria-describedby={descriptionId}
         tabIndex={-1}
       >
-        <header>
-          {tone === 'danger' ? <AlertTriangle size={20} aria-hidden="true" /> : <Info size={20} aria-hidden="true" />}
-          <h3 id={titleId}>{title}</h3>
-        </header>
-        <p id={descriptionId}>{description}</p>
-        {details && <div className="confirm-dialog-details">{details}</div>}
+        <div className="confirm-dialog-body" ref={bodyRef} tabIndex={bodyTabIndex} role="group" aria-labelledby={titleId}>
+          <header>
+            {tone === 'danger' ? <AlertTriangle size={20} aria-hidden="true" /> : <Info size={20} aria-hidden="true" />}
+            <h3 id={titleId}>{title}</h3>
+          </header>
+          <p id={descriptionId}>{description}</p>
+          {details && <div className="confirm-dialog-details">{details}</div>}
+        </div>
         <div className="confirm-dialog-actions">
           <button ref={cancelRef} className="secondary-button" type="button" onClick={onCancel}>
             {cancelLabel ?? t('generic.cancel')}
@@ -89,6 +99,7 @@ export function ConfirmDialog({
           <button
             className={tone === 'danger' ? 'primary-button danger-button' : 'primary-button'}
             type="button"
+            disabled={confirmDisabled}
             onClick={onConfirm}
           >
             {confirmLabel}
@@ -146,6 +157,7 @@ export function useConfirm() {
       title={pending.title}
       description={pending.description}
       confirmLabel={pending.confirmLabel}
+      confirmDisabled={pending.confirmDisabled}
       cancelLabel={pending.cancelLabel}
       tone={pending.tone}
       details={pending.details}

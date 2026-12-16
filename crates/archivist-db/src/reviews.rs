@@ -209,63 +209,198 @@ pub async fn list_reviews(
     status: Option<&str>,
     limit: i64,
 ) -> Result<Vec<ReviewItemRecord>> {
-    let rows = if let Some(status) = status {
-        sqlx::query(
+    let mut conn = pool.acquire().await?;
+    review_rows(&mut conn, status, None, limit, 0, &[]).await
+}
+
+pub async fn pending_reviews_by_id(pool: &DbPool, ids: &[Uuid]) -> Result<Vec<ReviewItemRecord>> {
+    let mut conn = pool.acquire().await?;
+    review_rows(
+        &mut conn,
+        Some("pending"),
+        Some(ids),
+        ids.len() as i64,
+        0,
+        &[],
+    )
+    .await
+}
+
+pub struct ReviewPage {
+    pub settings: RuntimeSettings,
+    pub items: Vec<ReviewItemRecord>,
+    pub total: i64,
+    pub offset: i64,
+    pub catalog: ReviewCatalog,
+}
+
+#[derive(Default, Serialize)]
+pub struct ReviewCatalog {
+    tags: HashMap<i32, String>,
+    custom_fields: HashMap<i32, String>,
+}
+
+// Fetch only names referenced on the page, in one round trip. Missing mirror
+// entries and legacy patches keep their original identifiers on the card.
+async fn review_catalog(
+    conn: &mut PgConnection,
+    items: &[ReviewItemRecord],
+) -> Result<ReviewCatalog> {
+    let mut catalog = ReviewCatalog::default();
+    let mut tags = Vec::new();
+    let mut fields = Vec::new();
+    let id = |v: &Value| i32::try_from(v.as_i64()?).ok();
+    for item in items {
+        let patch = item.edited_patch.as_ref().unwrap_or(&item.suggested_patch);
+        if let Some(values) = patch.get("tags").and_then(Value::as_array) {
+            tags.extend(values.iter().filter_map(id));
+        }
+        if let Some(values) = patch.get("custom_fields").and_then(Value::as_array) {
+            fields.extend(values.iter().filter_map(|v| id(v.get("field")?)));
+        }
+    }
+    if tags.is_empty() && fields.is_empty() {
+        return Ok(catalog);
+    }
+    let rows = sqlx::query_as::<_, (bool, i32, String)>(
+        "select true, id, name from paperless_tags where id = any($1)
+         union all
+         select false, id, name from paperless_custom_fields where id = any($2)",
+    )
+    .bind(&tags)
+    .bind(&fields)
+    .fetch_all(conn)
+    .await?;
+    for (is_tag, id, name) in rows {
+        if is_tag {
+            catalog.tags.insert(id, name);
+        } else {
+            catalog.custom_fields.insert(id, name);
+        }
+    }
+    Ok(catalog)
+}
+
+/// A direct link opens the page containing its review, even in a long queue.
+/// Rank, count and rows must agree if another reviewer acts during the read.
+pub async fn review_page(
+    pool: &DbPool,
+    status: Option<&str>,
+    limit: i64,
+    offset: i64,
+    focus_id: Option<Uuid>,
+) -> Result<ReviewPage> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read, read only")
+        .execute(&mut *tx)
+        .await?;
+    let limit = limit.clamp(1, 500);
+    let total = count_reviews(&mut *tx, status).await?;
+    let mut offset = offset.max(0);
+    if let Some(id) = focus_id {
+        // Count through the target (inclusive). Missing or already decided
+        // targets produce zero, so callers can show the ordinary page.
+        let through = sqlx::query_scalar::<_, i64>(
             r#"
-            select ri.id, ri.run_id, ri.job_id, ri.paperless_document_id, ri.stage, ri.status,
-                   ri.suggested_patch, ri.edited_patch, ri.baseline,
-                   ri.conflict_fields, ri.conflicted_at,
-                   ri.validation_warnings, ri.created_at,
-                   di.title as paperless_title,
-                   jsonb_build_object(
-                     'detected_language', di.detected_language,
-                     'detected_language_confidence', di.detected_language_confidence,
-                     'detected_language_source', di.detected_language_source,
-                     'current_run_status', di.current_run_status,
-                     'last_error', di.last_error,
-                     'next_required_stage', di.next_required_stage
-                   ) as debug_context
-              from review_items ri
-              left join document_inventory di
-                on di.paperless_document_id = ri.paperless_document_id
-             where ri.status = $1
-             order by ri.created_at desc, ri.id desc
-             limit $2
+            select count(*) from review_items ri
+             where ($1::text is null or ri.status = $1)
+               and (ri.created_at, ri.id) >= (
+                    select created_at, id from review_items
+                    where id = $2 and ($1::text is null or status = $1)
+               )
             "#,
         )
         .bind(status)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?
-    } else {
-        sqlx::query(
-            r#"
-            select ri.id, ri.run_id, ri.job_id, ri.paperless_document_id, ri.stage, ri.status,
-                   ri.suggested_patch, ri.edited_patch, ri.baseline,
-                   ri.conflict_fields, ri.conflicted_at,
-                   ri.validation_warnings, ri.created_at,
-                   di.title as paperless_title,
-                   jsonb_build_object(
-                     'detected_language', di.detected_language,
-                     'detected_language_confidence', di.detected_language_confidence,
-                     'detected_language_source', di.detected_language_source,
-                     'current_run_status', di.current_run_status,
-                     'last_error', di.last_error,
-                     'next_required_stage', di.next_required_stage
-                   ) as debug_context
-              from review_items ri
-              left join document_inventory di
-                on di.paperless_document_id = ri.paperless_document_id
-             order by ri.created_at desc, ri.id desc
-             limit $1
-            "#,
-        )
-        .bind(limit)
-        .fetch_all(pool)
-        .await?
-    };
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if through > 0 {
+            offset = ((through - 1) / limit) * limit;
+        }
+    }
+    // Deciding the last review on the final page returns to the preceding page.
+    if offset >= total {
+        offset = (total - 1).max(0) / limit * limit;
+    }
+    let settings = get_runtime_settings_from(&mut *tx).await?;
+    let items = review_rows(
+        &mut tx,
+        status,
+        None,
+        limit,
+        offset,
+        &settings.workflow.enabled_stages,
+    )
+    .await?;
+    let catalog = review_catalog(&mut tx, &items).await?;
+    tx.commit().await?;
+    Ok(ReviewPage {
+        settings,
+        items,
+        total,
+        offset,
+        catalog,
+    })
+}
 
-    rows.into_iter().map(review_list_item_from_row).collect()
+async fn review_rows(
+    conn: &mut PgConnection,
+    status: Option<&str>,
+    ids: Option<&[Uuid]>,
+    limit: i64,
+    offset: i64,
+    stages: &[Stage],
+) -> Result<Vec<ReviewItemRecord>> {
+    let mut query = QueryBuilder::<Postgres>::new(
+        r#"
+        select ri.id, ri.run_id, ri.job_id, ri.paperless_document_id, ri.stage, ri.status,
+               ri.suggested_patch, ri.edited_patch, ri.baseline,
+               ri.conflict_fields, ri.conflicted_at,
+               ri.validation_warnings, ri.created_at,
+               di.title as paperless_title, di.paperless_document_id is not null as has_inventory,
+               di.ocr_status, di.metadata_status, di.has_ocr_completion_tag,
+               di.has_tagging_completion_tag, di.has_full_completion_tag,
+               jsonb_build_object(
+                 'detected_language', di.detected_language,
+                 'detected_language_confidence', di.detected_language_confidence,
+                 'detected_language_source', di.detected_language_source,
+                 'current_run_status', di.current_run_status,
+                 'last_error', di.last_error
+               ) as debug_context
+          from review_items ri
+          left join document_inventory di
+            on di.paperless_document_id = ri.paperless_document_id
+         where true
+        "#,
+    );
+    if let Some(status) = status {
+        query.push(" and ri.status = ").push_bind(status);
+    }
+    if let Some(ids) = ids {
+        query.push(" and ri.id = any(").push_bind(ids).push(")");
+    }
+    query
+        .push(" order by ri.created_at desc, ri.id desc limit ")
+        .push_bind(limit)
+        .push(" offset ")
+        .push_bind(offset);
+    let rows = query.build().fetch_all(conn).await?;
+    rows.into_iter()
+        .map(|row| {
+            // Reviews can outlive the inventory entry. Do not invent a missing
+            // step for a document that has disappeared from the archive.
+            let next = if !stages.is_empty() && row.try_get::<bool, _>("has_inventory")? {
+                InventoryStageState::from_row(&row)?.next_required_stage(stages)
+            } else {
+                None
+            };
+            let mut item = review_list_item_from_row(row)?;
+            if let Some(Value::Object(debug)) = item.debug_context.as_mut() {
+                debug.insert("next_required_stage".into(), json!(next));
+            }
+            Ok(item)
+        })
+        .collect()
 }
 
 fn review_list_item_from_row(row: PgRow) -> Result<ReviewItemRecord> {
@@ -318,15 +453,15 @@ pub async fn get_pending_review(
 
 /// Count review items matching the same optional `status` filter used by
 /// [`list_reviews`]. Lets the API report an honest total alongside a clamped page.
-pub async fn count_reviews(pool: &DbPool, status: Option<&str>) -> Result<i64> {
+pub async fn count_reviews<'e>(db: impl sqlx::PgExecutor<'e>, status: Option<&str>) -> Result<i64> {
     let count = if let Some(status) = status {
         sqlx::query_scalar::<_, i64>(r#"select count(*) from review_items where status = $1"#)
             .bind(status)
-            .fetch_one(pool)
+            .fetch_one(db)
             .await?
     } else {
         sqlx::query_scalar::<_, i64>(r#"select count(*) from review_items"#)
-            .fetch_one(pool)
+            .fetch_one(db)
             .await?
     };
     Ok(count)
@@ -378,6 +513,10 @@ pub enum ReviewRetryOutcome {
     },
     /// Only metadata-stage reviews can be regenerated with another model/prompt.
     UnsupportedStage,
+    /// A disabled stage cannot replace the pending suggestions.
+    StageDisabled,
+    /// The selected provider changed after the request was validated.
+    ProviderChanged,
     /// A sibling review of the same job is approved/edited/applying; the
     /// original run cannot be closed without racing that apply.
     SiblingInFlight,
@@ -422,6 +561,20 @@ pub async fn retry_review_with_overrides(
 
     // Same lock order as run creation: the document lock first, audit last.
     lock_active_run_document_tx(&mut tx, document_id).await?;
+
+    // The dialog may have opened before an operator disabled metadata. Keep
+    // the setting stable through the rejection and the replacement enqueue.
+    let live = read_runtime_settings_tx(&mut tx).await?;
+    if !live.workflow.enabled_stages.contains(&Stage::Metadata) {
+        tx.rollback().await?;
+        return Ok(ReviewRetryOutcome::StageDisabled);
+    }
+    let requested =
+        serde_json::from_value::<archivist_core::MetadataRetryOverrides>(overrides.clone())?;
+    if requested.normalized().validate(&live.ai).is_err() {
+        tx.rollback().await?;
+        return Ok(ReviewRetryOutcome::ProviderChanged);
+    }
 
     // Siblings share the job; a job-less (legacy) review is its own aggregate.
     let siblings =
@@ -1004,6 +1157,110 @@ pub async fn get_recoverable_apply_intent_by_source_key<'a>(
     row.map(apply_intent_from_row).transpose()
 }
 
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("automatic dispatch disabled before PATCH")]
+pub struct AutomaticWriteDisabled {
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum AutomaticWrite {
+    PendingReview(Stage),
+    Job {
+        stage: Stage,
+        workflow_managed: bool,
+    },
+}
+
+impl AutomaticWrite {
+    pub fn for_job(job: &JobRecord) -> Self {
+        Self::Job {
+            stage: job.stage,
+            workflow_managed: job.payload["workflow_managed"] == true,
+        }
+    }
+
+    /// Both the original dispatch and a resumed intent must apply the same
+    /// rule. Jobs created before workflow tracking keep manual OCR semantics.
+    pub fn from_metadata(source: &str, metadata: &Value) -> Result<Self> {
+        let stage = metadata["stage"]
+            .as_str()
+            .context("missing automatic write stage")?
+            .parse()?;
+        match source {
+            "autopilot_drain" => Ok(Self::PendingReview(stage)),
+            "worker_auto" => Ok(Self::Job {
+                stage,
+                workflow_managed: metadata["workflow_managed"] == true,
+            }),
+            _ => Err(anyhow!("unknown automatic write source")),
+        }
+    }
+}
+
+/// A pause stops automatic selection and review draining. Explicitly queued
+/// work can still run, subject to manual review and dry-run policy.
+pub fn check_automatic_write(
+    settings: &RuntimeSettings,
+    archive: &str,
+    write: AutomaticWrite,
+) -> Result<()> {
+    if settings.paperless.archive_identity().as_deref() != Some(archive) {
+        return Err(ApplyArchiveMismatch.into());
+    }
+    let workflow = &settings.workflow;
+    let permitted = match write {
+        AutomaticWrite::PendingReview(stage) => {
+            !workflow.paused && workflow.permits_job(stage, true)
+        }
+        AutomaticWrite::Job {
+            stage,
+            workflow_managed,
+        } => workflow.permits_job(stage, workflow_managed),
+    };
+    if settings.workflow.dry_run
+        || !settings.workflow.mode.auto_apply_validated_suggestions()
+        || !permitted
+    {
+        return Err(AutomaticWriteDisabled {
+            dry_run: settings.workflow.dry_run,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Re-read the mode after inference, catalog calls and document reads. Order
+/// the final decision with settings updates in the same transaction as the
+/// transition to in_flight. A dispatched request remains reconcilable.
+pub async fn claim_apply_dispatch(
+    connection: &mut DbConnection,
+    intent: &ApplyIntentRecord,
+    owner_id: &str,
+    archive: &str,
+) -> Result<bool> {
+    let draining = intent.source == "autopilot_drain";
+    if !(draining || intent.source == "worker_auto" && intent.job_id.is_some()) {
+        return mark_apply_intent_in_flight(connection, intent.attempt_id, owner_id).await;
+    }
+    let mut tx = connection.begin().await?;
+    let live = read_runtime_settings_tx(&mut tx).await?;
+    let permission = AutomaticWrite::from_metadata(&intent.source, &intent.metadata)
+        .and_then(|write| check_automatic_write(&live, archive, write));
+    if let Err(error) = permission {
+        if error.is::<AutomaticWriteDisabled>() {
+            defer_automatic_apply(&mut *tx, intent.attempt_id, owner_id).await?;
+        } else {
+            fail_apply_intent(&mut *tx, intent.attempt_id, owner_id, &error.to_string()).await?;
+        }
+        tx.commit().await?;
+        return Err(error);
+    }
+    let claimed = mark_apply_intent_in_flight(&mut *tx, intent.attempt_id, owner_id).await?;
+    tx.commit().await?;
+    Ok(claimed)
+}
+
 /// Claim a prepared attempt immediately before HTTP. A recovery worker may
 /// take over a prepared intent because no request has started yet.
 pub async fn mark_apply_intent_in_flight<'a>(
@@ -1060,43 +1317,15 @@ pub async fn mark_apply_intent_confirmed<'a>(
     .bind(&response)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(row) = row else {
-        tx.rollback().await?;
-        return Ok(false);
-    };
-    let run_id: Option<Uuid> = row.try_get("run_id")?;
-    let job_id: Option<Uuid> = row.try_get("job_id")?;
-    let document_id: i32 = row.try_get("paperless_document_id")?;
-    let patch: Value = row.try_get("patch")?;
-    append_audit_tx(
-        &mut tx,
-        AuditEventInput {
-            event_type: "document.patch_confirmed".to_owned(),
-            actor_type: row.try_get("owner_type")?,
-            actor_id: Some(row.try_get("owner_id")?),
-            run_id,
-            job_id,
-            paperless_document_id: Some(document_id),
-            before: row.try_get("before_state")?,
-            after: Some(apply_audit_patch(&patch)),
-            metadata: Some(json!({
-                "attempt_id": attempt_id,
-                "patch_hash": row.try_get::<String, _>("patch_hash")?,
-                "source": row.try_get::<String, _>("source")?,
-                "source_key": row.try_get::<String, _>("source_key")?,
-                "duration_ms": duration_ms,
-                "context": row.try_get::<Value, _>("metadata")?
-            })),
-            outcome: "success".to_owned(),
-            error_message: None,
-            source_ip: None,
-            user_agent: None,
-        },
+    finish_successful_apply(
+        tx,
+        row,
+        attempt_id,
+        "document.patch_confirmed",
+        Some(duration_ms),
+        response.as_ref(),
     )
-    .await?;
-    increment_metric_counter_tx(&mut tx, "apply_success_total", 1).await?;
-    tx.commit().await?;
-    Ok(true)
+    .await
 }
 
 pub async fn reconcile_apply_intent<'a>(
@@ -1131,28 +1360,64 @@ pub async fn reconcile_apply_intent_with_duration<'a>(
     .bind(&response)
     .fetch_optional(&mut *tx)
     .await?;
+    finish_successful_apply(
+        tx,
+        row,
+        attempt_id,
+        "document.patch_reconciled",
+        duration_ms,
+        response.as_ref(),
+    )
+    .await
+}
+
+/// A confirmed PATCH and a reconciliation after a lost response have the
+/// same effect on the local index. The guarded state transition above
+/// prevents a late retry from replacing a newer edit.
+async fn finish_successful_apply(
+    mut tx: Transaction<'_, Postgres>,
+    row: Option<PgRow>,
+    attempt_id: Uuid,
+    event_type: &str,
+    duration_ms: Option<i64>,
+    response: Option<&Value>,
+) -> Result<bool> {
     let Some(row) = row else {
         tx.rollback().await?;
         return Ok(false);
     };
+    let document_id: i32 = row.try_get("paperless_document_id")?;
+    let patch: Value = row.try_get("patch")?;
+    let metadata: Value = row.try_get("metadata")?;
+    let submitted = patch.get("content").and_then(Value::as_str);
+    // resolve_review_patch can omit text identical to the current document.
+    // For an OCR stage the returned document is still authoritative.
+    if (submitted.is_some() || metadata.get("stage").and_then(Value::as_str) == Some("ocr"))
+        && let Some(text) = response
+            .and_then(|value| value.get("content"))
+            .and_then(Value::as_str)
+            .or(submitted)
+    {
+        index_accepted_ocr_tx(&mut tx, document_id, text).await?;
+    }
     append_audit_tx(
         &mut tx,
         AuditEventInput {
-            event_type: "document.patch_reconciled".to_owned(),
+            event_type: event_type.to_owned(),
             actor_type: row.try_get("owner_type")?,
             actor_id: Some(row.try_get("owner_id")?),
             run_id: row.try_get("run_id")?,
             job_id: row.try_get("job_id")?,
-            paperless_document_id: Some(row.try_get("paperless_document_id")?),
+            paperless_document_id: Some(document_id),
             before: row.try_get("before_state")?,
-            after: Some(apply_audit_patch(&row.try_get("patch")?)),
+            after: Some(apply_audit_patch(&patch)),
             metadata: Some(json!({
                 "attempt_id": attempt_id,
                 "patch_hash": row.try_get::<String, _>("patch_hash")?,
                 "source": row.try_get::<String, _>("source")?,
                 "source_key": row.try_get::<String, _>("source_key")?,
                 "duration_ms": duration_ms,
-                "context": row.try_get::<Value, _>("metadata")?
+                "context": metadata
             })),
             outcome: "success".to_owned(),
             error_message: None,
@@ -1182,12 +1447,44 @@ pub async fn fail_apply_intent_with_duration<'a>(
     error: &str,
     duration_ms: Option<i64>,
 ) -> Result<bool> {
+    settle_unapplied_intent(executor, attempt_id, failed_by, error, duration_ms, false).await
+}
+
+/// A prepared write stopped by the operator never reached Paperless. Keep
+/// the intent for audit without reporting a failed HTTP call. As with a
+/// definitive non-write, only a new decision can prepare it again.
+pub async fn defer_automatic_apply<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
+    attempt_id: Uuid,
+    owner_id: &str,
+) -> Result<bool> {
+    settle_unapplied_intent(
+        executor,
+        attempt_id,
+        owner_id,
+        "automatic dispatch disabled before PATCH",
+        None,
+        true,
+    )
+    .await
+}
+
+async fn settle_unapplied_intent<'a>(
+    executor: impl sqlx::Acquire<'a, Database = Postgres>,
+    attempt_id: Uuid,
+    failed_by: &str,
+    error: &str,
+    duration_ms: Option<i64>,
+    deferred: bool,
+) -> Result<bool> {
     let mut tx = executor.begin().await?;
     let row = sqlx::query(
         r#"
         update paperless_apply_intents
-           set state = 'failed', owner_id = $2, last_error = $3, updated_at = now()
-         where attempt_id = $1 and state in ('prepared', 'in_flight')
+           set state = 'failed', owner_id = $2, last_error = $3, updated_at = now(),
+               metadata = case when $4 then metadata || '{"automatic_deferred":true}'::jsonb else metadata end,
+               finalized_at = case when $4 and review_id is null then now() else finalized_at end
+         where attempt_id = $1 and (state = 'prepared' or (not $4 and state = 'in_flight'))
         returning source, source_key, owner_type, owner_id, run_id, job_id,
                   paperless_document_id, patch_hash, patch, before_state, metadata
         "#,
@@ -1195,6 +1492,7 @@ pub async fn fail_apply_intent_with_duration<'a>(
     .bind(attempt_id)
     .bind(failed_by)
     .bind(error)
+    .bind(deferred)
     .fetch_optional(&mut *tx)
     .await?;
     let Some(row) = row else {
@@ -1204,7 +1502,12 @@ pub async fn fail_apply_intent_with_duration<'a>(
     append_audit_tx(
         &mut tx,
         AuditEventInput {
-            event_type: "document.patch_failed".to_owned(),
+            event_type: if deferred {
+                "document.patch_deferred"
+            } else {
+                "document.patch_failed"
+            }
+            .to_owned(),
             actor_type: row.try_get("owner_type")?,
             actor_id: Some(row.try_get("owner_id")?),
             run_id: row.try_get("run_id")?,
@@ -1220,14 +1523,16 @@ pub async fn fail_apply_intent_with_duration<'a>(
                 "duration_ms": duration_ms,
                 "context": row.try_get::<Value, _>("metadata")?
             })),
-            outcome: "failed".to_owned(),
-            error_message: Some(error.to_owned()),
+            outcome: if deferred { "skipped" } else { "failed" }.to_owned(),
+            error_message: (!deferred).then(|| error.to_owned()),
             source_ip: None,
             user_agent: None,
         },
     )
     .await?;
-    increment_metric_counter_tx(&mut tx, "apply_failure_total", 1).await?;
+    if !deferred {
+        increment_metric_counter_tx(&mut tx, "apply_failure_total", 1).await?;
+    }
     tx.commit().await?;
     Ok(true)
 }
@@ -1831,11 +2136,13 @@ async fn settle_review_applied<'a>(
     Ok(())
 }
 
-// Use the same predicate when listing and claiming: a person can act on the
-// review while the worker is still processing earlier rows in the batch.
+// Preview, list and claim use the same predicate. $1 is the active archive
+// and $2 is the set of enabled stages. Filter before the per-tick limit.
 macro_rules! drain_eligibility {
     () => {
         r#"status = 'pending'
+           and baseline->>'archive_identity' = $1
+           and stage = any($2::text[])
            and edited_patch is null
            and conflicted_at is null
            and not exists (
@@ -1854,65 +2161,70 @@ macro_rules! drain_eligibility {
            and not exists (
              select 1 from paperless_apply_intents pai
               where pai.review_id = review_items.id and pai.state = 'failed'
+                and (pai.metadata->>'automatic_deferred') is distinct from 'true'
            )"#
     };
 }
 
-/// List `pending` review_items for the autopilot drain.
-///
-/// Oldest-first so the operator-visible backlog is whittled down from the
-/// front (and any "stuck for hours" rows leave the dashboard first). The
-/// returned shape is identical to [`pending_review_for_apply`] so the worker
-/// drain can reuse the same apply path.
-///
-/// Items that failed validation are never drained (#403): the worker stores
-/// hard `ValidationError`s (`{"LowConfidence": ...}`, `"EmptyOutput"`, ...)
-/// in `validation_warnings`, and such a suggestion needs a human decision.
-/// Free-text soft warnings (e.g. the dry-run notice or a date-format note on
-/// an otherwise valid suggestion) do not block the drain. A non-array value
-/// is treated as blocking because its shape cannot be classified.
-pub async fn list_pending_review_items_for_autopilot_drain(
-    pool: &DbPool,
-    limit: i64,
-) -> Result<Vec<ReviewItemRecord>> {
-    let rows = sqlx::query(concat!(
-        r#"
-        select id, run_id, job_id, paperless_document_id, stage, status,
-               suggested_patch, edited_patch, baseline,
-               conflict_fields, conflicted_at, validation_warnings, created_at
-          from review_items where "#,
-        drain_eligibility!(),
-        " order by created_at asc, id asc limit $1",
-    ))
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+/// A drain claims one proposal at a time. Keep the initial queue light, so
+/// hundreds of OCR bodies need not be loaded twice or held during HTTP.
+pub struct DrainCandidate {
+    pub id: Uuid,
+    pub paperless_document_id: i32,
+}
 
-    rows.into_iter()
-        .map(|row| {
-            let stage: String = row.try_get("stage")?;
-            Ok(ReviewItemRecord {
-                apply_claim_id: None,
-                id: row.try_get("id")?,
-                run_id: row.try_get("run_id")?,
-                job_id: row.try_get("job_id")?,
-                paperless_document_id: row.try_get("paperless_document_id")?,
-                stage: stage.parse()?,
-                status: row.try_get("status")?,
-                suggested_patch: row.try_get("suggested_patch")?,
-                edited_patch: row.try_get("edited_patch")?,
-                baseline: row.try_get("baseline")?,
-                conflict_fields: row.try_get("conflict_fields")?,
-                conflicted_at: row.try_get("conflicted_at")?,
-                validation_warnings: row.try_get("validation_warnings")?,
-                debug_context: None,
-                paperless_title: None,
-                created_at: row.try_get("created_at")?,
-            })
-        })
+fn drain_stages(enabled: &[Stage]) -> Vec<String> {
+    Stage::business_sequence(enabled)
+        .iter()
+        .map(ToString::to_string)
         .collect()
 }
 
+/// Count pending suggestions and distinct documents, including multiple
+/// independently reviewable fields of one document. This is a snapshot,
+/// not a reservation or a guarantee that the remote baseline still matches.
+pub async fn autopilot_review_counts(
+    pool: &DbPool,
+    archive: &str,
+    enabled: &[Stage],
+) -> Result<(i64, i64)> {
+    Ok(sqlx::query_as(concat!(
+        "select count(*), count(distinct paperless_document_id) from review_items where ",
+        drain_eligibility!(),
+    ))
+    .bind(archive)
+    .bind(drain_stages(enabled))
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Oldest eligible reviews first. Full proposals and the baseline are fetched
+/// only when the worker claims the item, rechecking its current eligibility.
+pub async fn list_pending_review_items_for_autopilot_drain(
+    pool: &DbPool,
+    archive: &str,
+    enabled: &[Stage],
+    limit: i64,
+) -> Result<Vec<DrainCandidate>> {
+    sqlx::query(concat!(
+        "select id, paperless_document_id from review_items where ",
+        drain_eligibility!(),
+        " order by created_at asc, id asc limit $3",
+    ))
+    .bind(archive)
+    .bind(drain_stages(enabled))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(DrainCandidate {
+            id: row.try_get("id")?,
+            paperless_document_id: row.try_get("paperless_document_id")?,
+        })
+    })
+    .collect()
+}
 /// For each document, the finish time of its most recent pipeline run when
 /// that run is terminal (`succeeded`, `rejected`, `failed`, `cancelled`).
 /// Documents whose latest run is still active, or that never had a run, are
@@ -2020,7 +2332,7 @@ pub async fn tag_catalog_entries_for_ids(
 
 /// Atomically claim a pending review item for autopilot drain.
 ///
-/// Flips the row from `pending` → `approved` and stamps a `review.approved`
+/// Flips the row from `pending` → `applying` and stamps a `review.approved`
 /// audit event with `actor_type = "worker"` and `trigger = "autopilot_drain"`
 /// in the metadata so post-hoc analysis can distinguish these from
 /// human-initiated approvals. Returns the claimed record when the transition
@@ -2028,9 +2340,11 @@ pub async fn tag_catalog_entries_for_ids(
 /// human reviewer or another worker tick).
 pub async fn claim_pending_review_for_autopilot_drain(
     pool: &DbPool,
+    archive: &str,
     review_id: Uuid,
 ) -> Result<Option<ReviewItemRecord>> {
     let mut tx = pool.begin().await?;
+    let live = read_runtime_settings_tx(&mut tx).await?;
     // Claim straight into `applying` (not `approved`): the drain is about to
     // PATCH Paperless, so the row must be in the owned state that blocks a
     // concurrent human apply from patching the same document. #253.
@@ -2039,7 +2353,7 @@ pub async fn claim_pending_review_for_autopilot_drain(
         update review_items
            set status = 'applying', apply_claim_id = uuidv7(),
                reviewed_at = now()
-         where id = $1 and "#,
+         where id = $3 and "#,
         drain_eligibility!(),
         r#"
         returning id, apply_claim_id, run_id, job_id, paperless_document_id, stage, status,
@@ -2047,6 +2361,8 @@ pub async fn claim_pending_review_for_autopilot_drain(
                   conflict_fields, conflicted_at, validation_warnings, created_at
         "#,
     ))
+    .bind(archive)
+    .bind(drain_stages(&live.workflow.enabled_stages))
     .bind(review_id)
     .fetch_optional(&mut *tx)
     .await?

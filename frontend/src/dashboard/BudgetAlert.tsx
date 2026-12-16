@@ -43,20 +43,26 @@ export function BudgetAlert({ budget }: { budget: CostBudgetStatus | null }) {
     // toastMessage is derived from announceKey's inputs; re-announce only on a new level/month.
   }, [announceKey]);
 
-  if (!budget || level === 'ok') return null;
+  if (!budget) return null;
+  const unpriced = budget.unpriced_request_count ?? 0;
+  if (level === 'ok' && !unpriced) return null;
+  // No calls yet this month. An older API does not supply the count.
+  if (level === 'unknown' && budget.unpriced_request_count === 0) return null;
+  const excluded = unpriced > 0 ? t('usage.unpriced', { count: formatNumber(unpriced) }) : null;
   const severity = level === 'exceeded' ? 'critical' : level === 'warning' ? 'warning' : 'info';
   const message =
     level === 'exceeded'
       ? t('dashboard.budget.exceeded')
       : level === 'warning'
         ? t('dashboard.budget.warning', { percent: percent(budget.percent_used) })
-        : t('dashboard.budget.unknown');
+        : excluded ?? t('dashboard.budget.unknown');
   return (
     <section className={`budget-alert severity-${severity}`} aria-label={t('dashboard.budget.title')}>
-      {level === 'unknown' ? <Info size={16} aria-hidden="true" /> : <AlertTriangle size={16} aria-hidden="true" />}
+      {severity === 'info' ? <Info size={16} aria-hidden="true" /> : <AlertTriangle size={16} aria-hidden="true" />}
       <div className="alert-text">
         <strong>{t('dashboard.budget.title')}</strong>
         <span>{message}</span>
+        {excluded && severity !== 'info' && <small>{excluded}</small>}
         {budget.month_to_date_cost_usd != null && (
           <small>
             {t('dashboard.budget.summary', {

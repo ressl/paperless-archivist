@@ -134,12 +134,16 @@ const checks = [
   // polling); they must stay plain text, not live regions. (#425)
   ['status pills are not live regions', ui.includes('<span className={`status ${tone}`}>')],
   ['connection feedback live region', inAnySource('aria-live="polite"')],
-  ['model selects have accessible labels', settings.includes('aria-label={`${provider.name} ${capability} model`}')],
+  ['model selects have accessible labels',
+    /<select\b[^<]*?aria-label=\{modelLabel\}/.test(settings) &&
+    settings.includes("'settings.models.named_vision'") && settings.includes("'settings.models.named_text'")],
   ['tooltip uses describedby', inAnySource('aria-describedby={open ? tooltipId : undefined}')],
   ['tooltip supports escape close', inAnySource("event.key === 'Escape'")],
   ['tooltip closes outside pointer/touch', inAnySource("document.addEventListener('mousedown'") && inAnySource("document.addEventListener('touchstart'")],
   ['global focus visible styles', css.includes('button:focus-visible') && css.includes('input:focus-visible') && css.includes('textarea:focus-visible')],
-  ['icon reload button has aria-label', settings.includes("aria-label={t('settings.ollama.reload_models')}")],
+  ['icon reload button has aria-label',
+    /<button\b[^<]*?aria-label=\{refreshLabel\}/.test(settings) &&
+    settings.includes("'settings.ollama.reload_models'") && settings.includes("'settings.models.refresh'")],
   ['user admin controls have labels', users.includes("aria-label={t('auth.username')}") && users.includes("aria-label={t('auth.password')}")],
   ['prefers-reduced-motion respected', css.includes('@media (prefers-reduced-motion: reduce)')],
   ['text colour tokens reach WCAG AA 4.5:1 on base/surface backgrounds (light and dark)', contrastFailures.length === 0],

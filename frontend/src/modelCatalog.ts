@@ -116,8 +116,33 @@ const builtInProviderNames = new Set([
   'mineru'
 ]);
 
-function normalizedProviderName(name: string) {
+export function normalizedProviderName(name: string) {
   return name.trim().toLowerCase();
+}
+
+// Ambiguous names cannot be used as stage or default references.
+export function enabledProviderIndex(providers: AiProvider[]) {
+  const index = new Map<string, AiProvider | undefined>();
+  for (const provider of providers) {
+    const name = normalizedProviderName(provider.name);
+    if (name && provider.enabled) index.set(name, index.has(name) ? undefined : provider);
+  }
+  return index;
+}
+
+// Keep in sync with AiSettings::default_model_for_provider after name canonicalization.
+// Catalog recommendations and crash recovery models do not participate in this choice.
+export function defaultModelForProvider(
+  ai: RuntimeSettings['ai'],
+  provider: Pick<AiProvider, 'name' | 'default_text_model' | 'default_vision_model'>,
+  capability: ModelCapability
+) {
+  const vision = capability === 'vision';
+  const key = vision ? 'default_vision_model' : 'default_text_model';
+  const global = ai[key].trim();
+  const local = provider[key]?.trim();
+  const isDefault = normalizedProviderName(provider.name) === normalizedProviderName(ai.default_provider);
+  return (isDefault ? global || local : local || global) || (vision ? 'qwen2.5vl:7b' : 'qwen3:8b');
 }
 
 export function isBuiltInProviderName(name: string) {
@@ -361,12 +386,8 @@ const modelOptionsByProvider: Record<AiProviderKind, Record<ModelCapability, Mod
 };
 
 export function isOllamaCloudProvider(provider: ProviderDescriptor) {
-  return (
-    provider.kind === 'ollama' &&
-    (provider.name.toLowerCase().includes('cloud') ||
-      provider.name.toLowerCase().includes('commercial') ||
-      provider.base_url.trim().replace(/\/+$/, '') === 'https://ollama.com')
-  );
+  // Mirror the API's model discovery choice, independent of the editable label.
+  return provider.kind === 'ollama' && provider.base_url.toLowerCase().includes('ollama.com');
 }
 
 function baseModelOptions(provider: ProviderDescriptor, capability: ModelCapability) {
@@ -399,8 +420,20 @@ export function modelOptionLabel(option: ModelOption) {
   return option.recommendation ? `${option.label} (Recommendation)` : option.label;
 }
 
+// The built-in "ollama" connection uses the shared URL in both the worker and
+// model discovery. Other providers of kind "ollama" have independent URLs.
+export function runtimeProvider(ai: RuntimeSettings['ai'], provider: AiProvider): AiProvider {
+  return normalizedProviderName(provider.name) === 'ollama'
+    ? { ...provider, base_url: ai.ollama_base_url }
+    : provider;
+}
+
 export function defaultProvider(settings: RuntimeSettings): ProviderDescriptor {
-  return settings.ai.providers.find((provider) => provider.name === settings.ai.default_provider) ?? localOllamaProvider;
+  const { ai } = settings;
+  const provider = ai.providers.find(
+    (entry) => normalizedProviderName(entry.name) === normalizedProviderName(ai.default_provider)
+  );
+  return provider ? runtimeProvider(ai, provider) : localOllamaProvider;
 }
 
 export function providerDefaults(kind: AiProviderKind): Pick<AiProvider, 'default_text_model' | 'default_vision_model'> {
@@ -432,19 +465,14 @@ export function withModelDefaults(settings: RuntimeSettings): RuntimeSettings {
   ) {
     knownProviders.push(sglangMinimaxM3Provider);
   }
-  const providers = knownProviders.map((provider) => ({
-    ...provider,
-    default_text_model: isSglangMinimaxM3Provider(provider)
-      ? provider.default_text_model
-      : provider.default_text_model || recommendedModel(provider, 'text'),
-    default_vision_model:
-      provider.default_vision_model ||
-      (isExactSglangMinimaxM3Preset(provider)
-        ? MINIMAX_M3_MODEL
-        : isSglangMinimaxM3Provider(provider)
-          ? null
-          : recommendedModel(provider, 'vision'))
-  }));
+  // A null or empty model inherits from the runtime fallback. Replacing it
+  // with a recommendation here would pin a different model on the next save.
+  // Only mirror the server's upgrade of the exact legacy M3 preset.
+  const providers = knownProviders.map((provider) =>
+    isExactSglangMinimaxM3Preset(provider) && provider.default_vision_model == null
+      ? { ...provider, default_vision_model: MINIMAX_M3_MODEL }
+      : provider
+  );
   const modelCatalog = [...(settings.ai.model_catalog ?? [])];
   for (const capability of ['text', 'vision'] as const) {
     if (
@@ -452,7 +480,7 @@ export function withModelDefaults(settings: RuntimeSettings): RuntimeSettings {
         (entry) =>
           entry.provider_kind === 'openai_compatible' &&
           entry.capability === capability &&
-          entry.model_id === MINIMAX_M3_MODEL
+          entry.model_id.trim() === MINIMAX_M3_MODEL
       )
     ) {
       modelCatalog.push({
@@ -511,8 +539,9 @@ export function withModelDefaults(settings: RuntimeSettings): RuntimeSettings {
     },
     ai: {
       ...settings.ai,
-      default_text_model: settings.ai.default_text_model || recommendedModel(selectedProvider, 'text'),
-      default_vision_model: settings.ai.default_vision_model || recommendedModel(selectedProvider, 'vision'),
+      default_text_model: settings.ai.default_text_model ?? recommendedModel(selectedProvider, 'text'),
+      default_vision_model: settings.ai.default_vision_model ?? recommendedModel(selectedProvider, 'vision'),
+      stage_models: settings.ai.stage_models ?? [],
       providers,
       model_catalog: modelCatalog
     }

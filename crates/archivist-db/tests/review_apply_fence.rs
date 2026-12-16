@@ -10,10 +10,11 @@ use archivist_db::{
     ApplyIntentInput, DbPool, claim_pending_review_for_autopilot_drain, claim_review_for_apply,
     connect, fail_apply_intent, finalize_apply_intent, get_apply_intent,
     list_recoverable_review_apply_intents, mark_apply_intent_confirmed,
-    mark_apply_intent_in_flight, migrate, prepare_apply_intent, reset_stale_applying_reviews,
-    revert_review_from_applying,
+    mark_apply_intent_in_flight, migrate, prepare_apply_intent, reconcile_apply_intent,
+    reset_stale_applying_reviews, revert_review_from_applying,
 };
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use sqlx::Executor;
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
@@ -67,8 +68,8 @@ async fn seed_review(pool: &DbPool, status: &str) -> Uuid {
     .expect("insert run");
     sqlx::query_scalar(
         r#"
-        insert into review_items (run_id, paperless_document_id, stage, status, suggested_patch, validation_warnings)
-        values ($1, 1, $2, $3, '{"title":"x"}'::jsonb, '[]'::jsonb)
+        insert into review_items (run_id, paperless_document_id, stage, status, suggested_patch, validation_warnings, baseline)
+        values ($1, 1, $2, $3, '{"title":"x"}'::jsonb, '[]'::jsonb, '{"archive_identity":"test"}')
         returning id
         "#,
     )
@@ -101,7 +102,7 @@ async fn a_delayed_prepare_or_release_cannot_take_over_a_new_review_claim() {
     .await
     .unwrap();
     assert_eq!(reset_stale_applying_reviews(&pool, 300).await.unwrap(), 1);
-    let second = claim_pending_review_for_autopilot_drain(&pool, review_id)
+    let second = claim_pending_review_for_autopilot_drain(&pool, "test", review_id)
         .await
         .unwrap()
         .unwrap();
@@ -181,6 +182,82 @@ async fn concurrent_apply_claims_are_mutually_exclusive() {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn changing_mode_defers_only_unsent_reviews_and_allows_a_later_decision() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    let review_id = seed_review(&pool, "pending").await;
+    let mut input = intent_input(review_id);
+    input.source = "autopilot_drain".into();
+    input.owner_type = "worker".into();
+    input.review_revert_status = Some("pending".into());
+    for dispatched in [false, true] {
+        let claim = claim_pending_review_for_autopilot_drain(&pool, "test", review_id)
+            .await
+            .unwrap()
+            .expect("unattempted writes remain eligible");
+        input.metadata["apply_claim_id"] = json!(claim.apply_claim_id);
+        let attempt = prepare_apply_intent(&pool, &input).await.unwrap();
+        assert_eq!(attempt.state, "prepared");
+        assert!(attempt.metadata.get("automatic_deferred").is_none());
+        if dispatched {
+            assert!(
+                mark_apply_intent_in_flight(&pool, attempt.attempt_id, &input.owner_id)
+                    .await
+                    .unwrap()
+            );
+        }
+        assert_eq!(
+            archivist_db::defer_automatic_apply(&pool, attempt.attempt_id, &input.owner_id)
+                .await
+                .unwrap(),
+            !dispatched
+        );
+        if dispatched {
+            assert!(
+                fail_apply_intent(
+                    &pool,
+                    attempt.attempt_id,
+                    &input.owner_id,
+                    "rejected by Paperless"
+                )
+                .await
+                .unwrap()
+            );
+        }
+        assert!(
+            archivist_db::release_review_claim(
+                &pool,
+                review_id,
+                claim.apply_claim_id,
+                "pending",
+                None,
+                None
+            )
+            .await
+            .unwrap()
+        );
+    }
+    assert!(
+        claim_pending_review_for_autopilot_drain(&pool, "test", review_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "a genuine failed PATCH requires operator review"
+    );
+    let counts: (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where event_type = 'document.patch_deferred'),
+                count(*) filter (where event_type = 'document.patch_failed')
+           from audit_events",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (1, 1));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn autopilot_drain_claims_into_applying_and_blocks_human_apply() {
     let Some((_db_lock, pool)) = fresh_pool().await else {
         return;
@@ -188,7 +265,7 @@ async fn autopilot_drain_claims_into_applying_and_blocks_human_apply() {
     let review_id = seed_review(&pool, "pending").await;
 
     // The drain claims pending -> applying; a human apply cannot then claim it.
-    let drained = claim_pending_review_for_autopilot_drain(&pool, review_id)
+    let drained = claim_pending_review_for_autopilot_drain(&pool, "test", review_id)
         .await
         .expect("drain claim");
     assert!(drained.is_some());
@@ -234,6 +311,251 @@ async fn stale_applying_rows_are_recovered() {
         .await
         .expect("status");
     assert_eq!(status, "pending");
+}
+
+async fn begin_document_write(pool: &DbPool, stage: Stage, patch: serde_json::Value) -> Uuid {
+    let review_id = sqlx::query_scalar(
+        "insert into review_items (paperless_document_id, stage, status, suggested_patch, validation_warnings)
+         values (1, $1, 'approved', $2, '[]') returning id",
+    ).bind(stage.to_string()).bind(&patch).fetch_one(pool).await.unwrap();
+    let mut input = intent_input(review_id);
+    input.patch = patch;
+    input.metadata = json!({"stage": stage});
+    let intent = prepare_apply_intent(pool, &input).await.unwrap();
+    assert!(
+        mark_apply_intent_in_flight(pool, intent.attempt_id, &input.owner_id)
+            .await
+            .unwrap()
+    );
+    intent.attempt_id
+}
+
+async fn inventory_ocr(pool: &DbPool) -> (Option<String>, Option<String>) {
+    sqlx::query_as(
+        "select ocr_body, ocr_content_hash from document_inventory where paperless_document_id = 1",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn confirmed_edits_and_reconciled_writes_index_only_the_applied_ocr() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    pool.execute(
+        "insert into document_inventory (paperless_document_id, ocr_body, ocr_content_hash)
+        values (1, 'Existing accepted text', 'old')",
+    )
+    .await
+    .unwrap();
+    let original = inventory_ocr(&pool).await;
+    let first = begin_document_write(&pool, Stage::Ocr, json!({"content": "Edited text"})).await;
+    assert_eq!(inventory_ocr(&pool).await, original);
+    let text = "Edited text – Winterquartalsrechnung";
+    assert!(
+        mark_apply_intent_confirmed(
+            &pool,
+            first,
+            "operator-1",
+            Some(json!({"id":1, "content":text})),
+            12
+        )
+        .await
+        .unwrap()
+    );
+    let expected = |body: &str| {
+        (
+            Some(body.to_owned()),
+            Some(hex::encode(Sha256::digest(body.as_bytes()))),
+        )
+    };
+    assert_eq!(inventory_ocr(&pool).await, expected(text));
+    let found: bool = sqlx::query_scalar(
+        "select ocr_body_tsv @@ websearch_to_tsquery('simple', 'Winterquartalsrechnung')
+           from document_inventory where paperless_document_id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(found);
+    assert!(finalize_apply_intent(&pool, first).await.unwrap());
+
+    let metadata = begin_document_write(&pool, Stage::Metadata, json!({"title":"new title"})).await;
+    assert!(
+        mark_apply_intent_confirmed(
+            &pool,
+            metadata,
+            "operator-1",
+            Some(json!({"id":1,"content":""})),
+            3
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(inventory_ocr(&pool).await, expected(text));
+    assert!(finalize_apply_intent(&pool, metadata).await.unwrap());
+
+    let latest = "Confirmed on retry";
+    let second = begin_document_write(&pool, Stage::Ocr, json!({"content":latest})).await;
+    assert!(
+        reconcile_apply_intent(
+            &pool,
+            second,
+            "worker",
+            Some(json!({"id":1,"content":latest}))
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !mark_apply_intent_confirmed(&pool, first, "operator-1", Some(json!({"content":text})), 0)
+            .await
+            .unwrap()
+    );
+    assert_eq!(inventory_ocr(&pool).await, expected(latest));
+    assert!(finalize_apply_intent(&pool, second).await.unwrap());
+
+    let incomplete =
+        begin_document_write(&pool, Stage::Ocr, json!({"content":"Posted text"})).await;
+    assert!(
+        mark_apply_intent_confirmed(&pool, incomplete, "operator-1", Some(json!({"id":1})), 2)
+            .await
+            .unwrap()
+    );
+    assert_eq!(inventory_ocr(&pool).await, expected("Posted text"));
+    assert!(finalize_apply_intent(&pool, incomplete).await.unwrap());
+
+    // An unchanged text can be omitted from the outgoing patch.
+    let unchanged = begin_document_write(&pool, Stage::Ocr, json!({"tags":[13]})).await;
+    assert!(
+        mark_apply_intent_confirmed(
+            &pool,
+            unchanged,
+            "operator-1",
+            Some(json!({"content":latest})),
+            2
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(inventory_ocr(&pool).await, expected(latest));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn a_text_too_large_for_tsvector_replaces_the_hash_and_retires_the_stale_index() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    pool.execute(
+        "insert into document_inventory (paperless_document_id, ocr_body, ocr_content_hash)
+        values (1, 'Previously indexed', 'old')",
+    )
+    .await
+    .unwrap();
+    let text = (1..=100_000)
+        .map(|i| format!("doc{i} "))
+        .collect::<String>();
+    let attempt = begin_document_write(&pool, Stage::Ocr, json!({"content":text})).await;
+    assert!(
+        mark_apply_intent_confirmed(&pool, attempt, "operator-1", None, 3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        inventory_ocr(&pool).await,
+        (None, Some(hex::encode(Sha256::digest(text.as_bytes()))))
+    );
+    assert!(finalize_apply_intent(&pool, attempt).await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn old_ocr_proposals_are_repaired_only_with_matching_archive_run_and_text() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    let archive = archivist_db::get_runtime_settings(&pool)
+        .await
+        .unwrap()
+        .paperless
+        .archive_identity()
+        .unwrap();
+    let empty = format!("sha256:{}", hex::encode(Sha256::digest(b"\"\"")));
+    let draft_hash = hex::encode(Sha256::digest(b"draft"));
+    // Includes more than one repair batch. Rows 2–7 model ambiguous cases.
+    for doc in 1..=27 {
+        let run: Uuid = sqlx::query_scalar(
+            "insert into pipeline_runs (paperless_document_id, mode, trigger_tag, status, stages)
+             values ($1, 'manual_review', 'test', 'succeeded', '[]') returning id",
+        )
+        .bind(doc)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut baseline = json!({"content":empty,"archive_identity":archive});
+        if doc == 2 {
+            baseline["archive_identity"] = json!("other");
+        }
+        if doc == 4 {
+            baseline["content"] = json!("unknown-prior-text");
+        }
+        let status = match doc {
+            4 | 8 => "rejected",
+            9 => "pending",
+            _ => "applied",
+        };
+        let review: Uuid = sqlx::query_scalar(
+            r#"insert into review_items (run_id, paperless_document_id, stage, status,
+                suggested_patch, edited_patch, baseline, validation_warnings)
+               values ($1, $2, 'ocr', $3, '{"content":"draft"}', '{"content":"corrected"}', $4, '[]')
+               returning id"#
+        ).bind(run).bind(doc).bind(status).bind(&baseline).fetch_one(&pool).await.unwrap();
+        sqlx::query(
+            "insert into document_inventory (paperless_document_id, ocr_body, ocr_content_hash, last_run_id)
+             values ($1, $2, $3, $4)"
+        ).bind(doc).bind(if doc == 3 {"newer"} else {"draft"})
+            .bind(&draft_hash).bind((doc != 5).then_some(run)).execute(&pool).await.unwrap();
+        if status == "applied" && doc != 6 {
+            let identity = if doc == 7 { "other" } else { &archive };
+            sqlx::query(
+                r#"insert into paperless_apply_intents (source, source_key, owner_type, owner_id,
+                    paperless_document_id, run_id, review_id, patch_hash, patch, response_state, metadata, state, confirmed_at)
+                   values ('human_review', $1, 'user', 'test', $2, $3, $4, 'hash', '{"content":"corrected"}',
+                    '{"content":"accepted"}', $5, 'finalized', now())"#
+            ).bind(review.to_string()).bind(doc).bind(run).bind(review)
+                .bind(json!({"archive_identity":identity,"stage":"ocr"})).execute(&pool).await.unwrap();
+        }
+    }
+    let repaired = archivist_db::repair_review_ocr_index(&pool, &archive)
+        .await
+        .unwrap();
+    assert_eq!((repaired.corrected, repaired.removed), (19, 2));
+    let rows: Vec<(i32, Option<String>, Option<String>)> = sqlx::query_as(
+        "select paperless_document_id, ocr_body, ocr_content_hash from document_inventory order by 1"
+    ).fetch_all(&pool).await.unwrap();
+    for (doc, body, hash) in rows {
+        let expected = match doc {
+            3 => Some("newer"),
+            2..=7 => Some("draft"),
+            8 | 9 => None,
+            _ => Some("accepted"),
+        };
+        assert_eq!(body.as_deref(), expected, "document {doc}");
+        if doc != 3 {
+            assert_eq!(
+                hash,
+                expected.map(|s| hex::encode(Sha256::digest(s.as_bytes())))
+            );
+        }
+    }
+    let repeated = archivist_db::repair_review_ocr_index(&pool, &archive)
+        .await
+        .unwrap();
+    assert_eq!((repeated.corrected, repeated.removed), (0, 0));
 }
 
 #[tokio::test]

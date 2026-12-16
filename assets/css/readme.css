@@ -1,0 +1,125 @@
+/* The project README, documentation index and comparison use the full column. */
+:root {
+  color-scheme: light dark;
+  --paper: #fff;
+  --ink: #172c44;
+  --muted: #51657b;
+  --link: #056c63;
+  --wash: #f2f7fa;
+  --highlight: #e1f6f1;
+  --line: #d6e0e9;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #0d1926;
+    --ink: #e5eef8;
+    --muted: #b1c3d8;
+    --link: #62e4d1;
+    --wash: #152639;
+    --highlight: #123a3c;
+    --line: #30475e;
+  }
+}
+
+body {
+  max-width: 920px;
+  margin: 0 auto;
+  padding: 0 clamp(16px, 4vw, 40px);
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.6 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+
+div.wrapper, section, footer {
+  width: auto;
+  float: none;
+  position: static;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+  font: 600 13px/1 system-ui, sans-serif;
+}
+nav .home { display: flex; }
+nav .repo { margin-right: auto; }
+nav a { text-decoration: none; }
+nav a:not(.home) { padding-block: 8px; }
+footer {
+  margin: 32px 0;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+h1, h2, h3, strong, th { color: var(--ink); }
+h1, h2, h3 { margin: 1.4em 0 .6em; line-height: 1.2; letter-spacing: -.025em; }
+h1 { margin-top: .8em; font-size: clamp(1.8em, 5vw, 2.75em); }
+h2 { font-size: 1.55em; }
+h3 { font-size: 1.18em; }
+a, a:hover, a:focus { color: var(--link); font-weight: 600; }
+a { text-decoration: underline; text-underline-offset: .15em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 3px; }
+p, ul, ol, details, table, pre { margin: 0 0 1em; }
+ul, ol { padding-left: 1.35em; }
+li + li { margin-top: .45em; }
+img { vertical-align: middle; }
+picture img { border-radius: 10px; }
+section > picture:first-of-type + p { margin-top: .4em; font-size: .9em; color: var(--muted); }
+summary { color: var(--link); cursor: pointer; font-weight: 600; }
+details[open] summary { margin-bottom: 1em; }
+hr { background: var(--line); }
+code, pre { color: var(--ink); background: var(--wash); }
+code { font-size: .9em; }
+pre { padding: 1em; border-color: var(--line); }
+pre, pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.highlight code span[class] { color: inherit; }
+.highlight code :is(.nb, .nt) { color: var(--link); }
+
+table {
+  display: block;
+  overflow-x: auto;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: .93em;
+  line-height: 1.4;
+  overflow-wrap: normal;
+}
+th, td { padding: 10px; border-color: var(--line); }
+th { background: var(--wash); }
+#compare-paperless-tools ~ table:first-of-type tbody tr:first-child td {
+  background: var(--highlight);
+  font-weight: 600;
+}
+
+@media (max-width: 800px) {
+  #compare-paperless-tools ~ table:first-of-type :is(th, td):first-child {
+    position: sticky;
+    left: 0;
+    max-width: 8em;
+    background: var(--wash);
+    border-right: 1px solid var(--line);
+  }
+}
+
+@media (max-width: 600px) {
+  nav { gap: 8px; font-size: 12px; }
+  th, td { padding: 8px; }
+  #compare-paperless-tools ~ table:first-of-type :is(td, th) { min-width: 6em; }
+}
+
+@media (max-width: 380px) {
+  nav { justify-content: center; column-gap: 18px; }
+  nav .repo { margin-right: 0; }
+  #workflow-modes + table { font-size: .875em; }
+  #workflow-modes + table :is(th, td) { padding: 8px 5px; }
+}

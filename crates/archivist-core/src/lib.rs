@@ -1654,17 +1654,25 @@ pub enum ProviderConfigurationError {
     DuplicateName { name: String, existing: String },
     #[error("AI provider '{name}' is enabled but has no explicit base URL")]
     MissingBaseUrl { name: String },
+    #[error("AI provider '{name}' requires finite, non-negative token prices")]
+    InvalidTokenPrice { name: String },
     #[error("AI default provider '{name}' must reference exactly one enabled provider")]
     InvalidDefaultProvider { name: String },
     #[error("AI stage '{stage}' provider '{name}' must reference exactly one enabled provider")]
     InvalidStageProvider { stage: Stage, name: String },
     #[error("AI settings contain multiple overrides for stage '{stage}'")]
     DuplicateStageOverride { stage: Stage },
+    #[error("Model catalog row {row} requires a model ID")]
+    BlankModelId { row: usize },
+    #[error(
+        "Model catalog rows {first} and {row} repeat a model ID for the same provider kind and capability"
+    )]
+    DuplicateModelId { first: usize, row: usize },
 }
 
 /// Capability a catalog entry applies to. Mirrors the per-provider
 /// `default_text_model` / `default_vision_model` split.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelCapability {
     Text,
@@ -2014,6 +2022,30 @@ fn default_model_catalog() -> Vec<ModelCatalogEntry> {
 }
 
 impl AiSettings {
+    /// Picker values are exact provider model IDs. The same model can have
+    /// separate text and vision entries, each with its own recommendation.
+    pub fn normalize_and_validate_model_catalog(
+        &mut self,
+    ) -> Result<(), ProviderConfigurationError> {
+        let mut seen = HashMap::new();
+        for (index, entry) in self.model_catalog.iter_mut().enumerate() {
+            let row = index + 1;
+            entry.model_id = entry.model_id.trim().to_owned();
+            if entry.model_id.is_empty() {
+                return Err(ProviderConfigurationError::BlankModelId { row });
+            }
+            let key = (
+                &entry.provider_kind,
+                entry.capability,
+                entry.model_id.as_str(),
+            );
+            if let Some(first) = seen.insert(key, row) {
+                return Err(ProviderConfigurationError::DuplicateModelId { first, row });
+            }
+        }
+        Ok(())
+    }
+
     /// Canonicalize provider identity fields and enforce the invariants relied
     /// on by name-based default, stage, and secret resolution.
     pub fn normalize_and_validate_providers(&mut self) -> Result<(), ProviderConfigurationError> {
@@ -2038,6 +2070,11 @@ impl AiSettings {
                 return Err(ProviderConfigurationError::DuplicateName {
                     name: provider.name.clone(),
                     existing,
+                });
+            }
+            if !provider.valid_token_prices() {
+                return Err(ProviderConfigurationError::InvalidTokenPrice {
+                    name: provider.name.clone(),
                 });
             }
 
@@ -2118,7 +2155,7 @@ impl AiSettings {
             let already_present = self.model_catalog.iter().any(|entry| {
                 entry.provider_kind == AiProviderKind::OpenaiCompatible
                     && entry.capability == capability
-                    && entry.model_id == MINIMAX_M3_MODEL
+                    && entry.model_id.trim() == MINIMAX_M3_MODEL
             });
             if already_present {
                 continue;
@@ -2133,6 +2170,27 @@ impl AiSettings {
                 .expect("MiniMax M3 text and vision entries are part of the default catalog");
             self.model_catalog.push(entry);
         }
+    }
+
+    /// Resolve one named configuration, including the legacy Ollama entry.
+    /// An explicit disabled entry takes precedence over the legacy fallback.
+    /// Connection diagnostics may inspect a disabled provider, while jobs
+    /// and text requests must use an enabled one.
+    pub fn configured_provider(&self, name: &str) -> Option<AiProviderSettings> {
+        let name = name.trim();
+        let mut matches = self
+            .providers
+            .iter()
+            .filter(|entry| catalog_names_equal(entry.name.trim(), name));
+        let mut provider = match matches.next() {
+            Some(entry) if matches.next().is_none() => entry.clone(),
+            None if name.eq_ignore_ascii_case("ollama") => AiProviderSettings::ollama_default(),
+            _ => return None,
+        };
+        if provider.name.trim().eq_ignore_ascii_case("ollama") {
+            provider.base_url = self.ollama_base_url.clone();
+        }
+        Some(provider)
     }
 
     pub fn default_model_for_provider(
@@ -2156,7 +2214,7 @@ impl AiSettings {
             default_text_model()
         };
 
-        if provider.name == self.default_provider {
+        if catalog_names_equal(provider.name.trim(), self.default_provider.trim()) {
             non_empty_model(global_default)
                 .or_else(|| provider_default.and_then(non_empty_model))
                 .unwrap_or(hard_default)
@@ -2168,16 +2226,28 @@ impl AiSettings {
         }
     }
 
+    pub fn provider_name_for_stage(&self, stage: Stage) -> &str {
+        self.stage_models
+            .iter()
+            .find(|entry| entry.stage == stage)
+            .map(|entry| entry.provider.as_str())
+            .unwrap_or(&self.default_provider)
+    }
+
     pub fn model_for_stage_provider(
         &self,
         provider: &AiProviderSettings,
         stage: Stage,
         vision: bool,
     ) -> String {
+        if stage == Stage::Ocr && provider.kind == AiProviderKind::Mineru {
+            return "mineru".to_owned();
+        }
         self.stage_models
             .iter()
             .find(|override_model| {
-                override_model.stage == stage && override_model.provider == provider.name
+                override_model.stage == stage
+                    && catalog_names_equal(override_model.provider.trim(), provider.name.trim())
             })
             .and_then(|override_model| non_empty_model(&override_model.model))
             .unwrap_or_else(|| self.default_model_for_provider(provider, vision))
@@ -2272,11 +2342,14 @@ impl MetadataRetryOverrides {
     /// must be one the metadata stage could use today (enabled, not the
     /// OCR-only MinerU kind), and the model a bounded, printable identifier.
     pub fn validate(&self, ai: &AiSettings) -> std::result::Result<(), String> {
-        if let Some(name) = self.provider_name.as_deref()
-            && !ai
-                .metadata_retry_providers()
-                .iter()
-                .any(|option| option.name == name)
+        let name = self
+            .provider_name
+            .as_deref()
+            .unwrap_or_else(|| ai.provider_name_for_stage(Stage::Metadata));
+        if !ai
+            .metadata_retry_providers()
+            .iter()
+            .any(|option| option.name == name)
         {
             return Err(format!(
                 "AI provider '{name}' is not an enabled text provider"
@@ -2409,6 +2482,27 @@ mod metadata_retry_override_tests {
             .map(|option| option.name)
             .collect();
         assert_eq!(names, vec!["ollama".to_owned(), "cloud".to_owned()]);
+    }
+
+    #[test]
+    fn implicit_metadata_retries_also_require_a_text_provider() {
+        let mut ai = settings().ai;
+        let implicit = MetadataRetryOverrides::default();
+        ai.default_provider = "mineru".to_owned();
+        assert!(implicit.validate(&ai).is_err());
+        ai.stage_models.push(StageModelOverride {
+            stage: Stage::Metadata,
+            provider: "cloud".to_owned(),
+            model: String::new(),
+        });
+        assert!(implicit.validate(&ai).is_ok());
+        ai.stage_models[0].provider = "off".to_owned();
+        assert!(implicit.validate(&ai).is_err());
+        let explicit = MetadataRetryOverrides {
+            provider_name: Some("ollama".to_owned()),
+            ..implicit
+        };
+        assert!(explicit.validate(&ai).is_ok());
     }
 
     #[test]
@@ -2695,6 +2789,17 @@ pub struct EffectiveTuning {
 }
 
 impl AiProviderSettings {
+    /// An omitted price is unknown. Zero is a configured free rate.
+    pub fn valid_token_prices(&self) -> bool {
+        [
+            self.cost_per_1m_input_tokens_usd,
+            self.cost_per_1m_output_tokens_usd,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|price| price.is_finite() && price >= 0.0)
+    }
+
     pub fn default_providers() -> Vec<Self> {
         vec![
             Self::ollama_default(),
@@ -2902,7 +3007,7 @@ impl AiProviderSettings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProviderKind {
     Ollama,
@@ -2951,6 +3056,24 @@ impl Default for WorkflowSettings {
 }
 
 impl WorkflowSettings {
+    /// OCR can be requested explicitly for a scan outside the default
+    /// workflow. Metadata always needs the enabled field set.
+    pub fn permits_job(&self, stage: Stage, workflow_managed: bool) -> bool {
+        match stage {
+            Stage::Ocr => !workflow_managed || self.enabled_stages.contains(&stage),
+            Stage::Metadata => self.enabled_stages.contains(&stage),
+            Stage::Apply => false,
+        }
+    }
+
+    /// Only the active part of a Paperless trigger belongs in the queue.
+    /// An explicit manual request uses its own stage list.
+    pub fn stages_for_paperless_tags(&self, names: &[String]) -> Vec<Stage> {
+        let mut stages = self.tags.stages_requested_by_tags(names);
+        stages.retain(|stage| self.enabled_stages.contains(stage));
+        stages
+    }
+
     pub fn normalized(mut self) -> Self {
         self.enabled_stages = Stage::business_sequence(&self.enabled_stages);
         self.hourly_document_limit = normalized_optional_limit(self.hourly_document_limit);
@@ -3325,12 +3448,15 @@ impl FieldSettings {
         self
     }
 
-    pub fn field_enabled(&self, field_name: &str) -> bool {
+    pub fn mapping_for(&self, field_name: &str) -> Option<&CustomFieldMapping> {
         self.mappings
             .iter()
             .find(|mapping| catalog_names_equal(&mapping.field_name, field_name))
-            .map(|mapping| mapping.enabled)
-            .unwrap_or(true)
+    }
+
+    pub fn field_enabled(&self, field_name: &str) -> bool {
+        self.mapping_for(field_name)
+            .is_none_or(|mapping| mapping.enabled)
     }
 }
 
@@ -3614,7 +3740,7 @@ const DOCUMENT_DATE_ANCHOR_PHRASES: &[&str] = &[
 /// Search window in characters around a date occurrence to look for an
 /// anchor phrase. Empirically 60-120 chars cover phrases like
 /// "Rechnungsdatum: 12.05.2026" or "Issued on May 12, 2026".
-const DOCUMENT_DATE_ANCHOR_WINDOW: usize = 80;
+pub const DOCUMENT_DATE_ANCHOR_WINDOW: usize = 80;
 
 /// Test whether the suggested document date appears in the OCR text within
 /// `DOCUMENT_DATE_ANCHOR_WINDOW` chars of any anchor phrase from
@@ -4747,6 +4873,30 @@ pub struct QualityStats {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaWindow {
+    Hourly,
+    Daily,
+}
+
+/// Values for translated dashboard alerts. The server text remains available
+/// as a fallback to older clients and clients without translations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum NeedsAttentionDetails {
+    BlockedJobs {
+        blocked_by_failed: i64,
+        blocked_by_review: i64,
+    },
+    ProviderCooldown {
+        providers: Vec<String>,
+    },
+    Quota {
+        window: QuotaWindow,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NeedsAttentionItem {
     pub kind: String,
     pub severity: String,
@@ -4754,12 +4904,18 @@ pub struct NeedsAttentionItem {
     pub description: String,
     pub action_key: Option<String>,
     pub count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<NeedsAttentionDetails>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DashboardLiveStatus {
     pub generated_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_revision: Option<Uuid>,
     pub workflow_mode: ProcessingMode,
+    #[serde(default = "Stage::all_business_stages")]
+    pub enabled_stages: Vec<Stage>,
     pub autopilot_enabled: bool,
     pub workflow_safety: WorkflowSafetyStatus,
     pub selector: ServiceProcessingStatus,
@@ -4966,6 +5122,48 @@ pub fn normalize_model_json(raw: &str) -> Option<Value> {
     } else {
         None
     }
+}
+
+/// Catalog records shared by the Paperless client and the local mirror.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperlessTag {
+    pub id: i32,
+    pub name: String,
+    pub slug: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperlessNamedEntity {
+    pub id: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperlessCustomField {
+    pub id: i32,
+    pub name: String,
+    #[serde(default)]
+    pub data_type: Option<String>,
+}
+
+/// The Paperless fields shared by document-list sync and confirmed writes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaperlessDocumentSummary {
+    pub id: i32,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub created: Option<String>,
+    #[serde(default)]
+    pub modified: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<i32>,
+    pub correspondent: Option<i32>,
+    pub document_type: Option<i32>,
+    #[serde(default, alias = "original_file_name")]
+    pub original_file_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5496,6 +5694,32 @@ mod tests {
              \nRechnungsdatum: 2003-02-12\nKundennummer 38381"
         );
         assert!(document_date_has_anchor("2003-02-12", &text));
+    }
+
+    #[test]
+    fn automatic_paperless_tags_respect_enabled_stages_and_preserve_dependency_order() {
+        let mut workflow = WorkflowSettings::default();
+        let names = [
+            "ai-process".to_owned(),
+            "ai-ocr".to_owned(),
+            "ai-tags".to_owned(),
+        ];
+        workflow.enabled_stages = vec![Stage::Metadata, Stage::Ocr];
+        assert_eq!(
+            workflow.stages_for_paperless_tags(&names),
+            [Stage::Ocr, Stage::Metadata]
+        );
+        workflow.enabled_stages = vec![Stage::Metadata];
+        assert_eq!(
+            workflow.stages_for_paperless_tags(&names[..1]),
+            [Stage::Metadata]
+        );
+        assert!(workflow.stages_for_paperless_tags(&names[1..2]).is_empty());
+        workflow.enabled_stages = vec![Stage::Ocr];
+        assert_eq!(workflow.stages_for_paperless_tags(&names), [Stage::Ocr]);
+        assert!(workflow.stages_for_paperless_tags(&names[2..]).is_empty());
+        workflow.enabled_stages.clear();
+        assert!(workflow.stages_for_paperless_tags(&names).is_empty());
     }
 
     #[test]

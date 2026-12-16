@@ -1,18 +1,44 @@
 /* Editable model catalogue */
+.catalog-toolbar, .catalog-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.catalog-toolbar input[type=search] { flex: 1 1 220px; min-width: 0; }
+.catalog-pager { flex: 0 1 auto; justify-content: center; margin-inline-start: auto; }
+.catalog-pager .field-hint { margin: 0; text-align: center; font-variant-numeric: tabular-nums; }
+.catalog-pager button { flex: none; }
+.catalog-table :is(input, select, button) { scroll-margin-block: 144px; }
 .model-catalog .catalog-table { font-size: 12px; }
 .catalog-table :is(input, select) { font-size: 13px; padding-inline: 7px; }
 .catalog-table input[type=checkbox] { padding: 0; }
+.catalog-provider { display: flex; align-items: center; gap: 6px; }
+.catalog-provider span { color: var(--muted); font-variant-numeric: tabular-nums; font-weight: 500; }
+.catalog-provider select { flex: 1; min-width: 0; }
+.catalog-table .form-field-error { display: block; overflow-wrap: anywhere; text-align: start; margin-block-start: 4px; }
 
 @container records (min-width: 861px) {
   .model-catalog .catalog-table { table-layout: fixed; }
+  .catalog-table th:first-child { width: min(23%, 216px); }
+  .catalog-table th:nth-child(2) { width: 98px; }
   .catalog-table th:nth-child(3) { width: 21%; }
-  .catalog-table th:nth-child(4) { width: 96px; }
+  .catalog-table th:nth-child(4) { width: 96px; text-align: center; }
+  .catalog-table th:nth-child(5) { width: 114px; }
   .catalog-table th:last-child { width: 52px; }
   .catalog-table :is(th, td) { padding: 8px 5px; }
   .catalog-table td:nth-child(4) { text-align: center; }
 }
 
 @container records (max-width: 860px) {
-  .catalog-table td > :is(input:not([type=checkbox]), select) { width: 62%; }
+  .catalog-provider span { display: none; }
   .catalog-table td:first-child { grid-column: auto; }
+  .catalog-table tbody td[data-label]:has(> input:not([type=checkbox]), > select, > .catalog-provider) {
+    flex-direction: column;
+    justify-content: end;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .catalog-table tbody td[data-label]::before { max-width: none; }
+  .catalog-table td > :is(input:not([type=checkbox]), select) { width: 100%; }
 }

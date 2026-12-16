@@ -2,9 +2,11 @@ import { useEffect, useMemo, useRef } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
+import { useAuditTime } from './useAuditTime';
 import { ErrorState, LoadingState } from '../lib/states';
 import { Status, localizedErrorMessage, useFocusTrap } from '../lib/ui';
 import { useResource } from '../lib/useResource';
+import { RawJsonDetails } from '../lib/RawJsonDetails';
 import { diffAuditSnapshots, formatAuditValue } from './auditDiff';
 
 /**
@@ -13,7 +15,8 @@ import { diffAuditSnapshots, formatAuditValue } from './auditDiff';
  * field-level diff; the raw snapshots stay available below it.
  */
 export function AuditDiffDrawer({ eventId, onClose }: { eventId: string; onClose: () => void }) {
-  const { t, formatDateTime } = useI18n();
+  const { t } = useI18n();
+  const formatTime = useAuditTime();
   const drawerRef = useRef<HTMLElement>(null);
   const titleId = `audit-diff-title-${eventId}`;
   useFocusTrap(true, drawerRef);
@@ -56,7 +59,8 @@ export function AuditDiffDrawer({ eventId, onClose }: { eventId: string; onClose
           {detail.data && (
             <>
               <p className="field-hint">
-                {formatDateTime(detail.data.created_at)} · {detail.data.actor_username ?? detail.data.actor_id ?? detail.data.actor_type}
+                <time dateTime={detail.data.created_at} title={detail.data.created_at}>{formatTime(detail.data.created_at)} UTC</time>
+                {' · '}{detail.data.actor_username ?? detail.data.actor_id ?? detail.data.actor_type}
                 {detail.data.paperless_document_id != null ? ` · #${detail.data.paperless_document_id}` : ''}{' '}
                 <Status value={detail.data.outcome} />
               </p>
@@ -74,7 +78,7 @@ export function AuditDiffDrawer({ eventId, onClose }: { eventId: string; onClose
                     </thead>
                     <tbody>
                       {rows.map((row) => (
-                        <tr key={row.path || '(value)'} className={`audit-diff-${row.kind}`}>
+                        <tr key={row.path} className={`audit-diff-${row.kind}`}>
                           <th scope="row"><code>{row.path || '-'}</code></th>
                           <td data-label={t('audit.diff.before')}>{row.kind === 'added' ? '-' : <del>{formatAuditValue(row.before)}</del>}</td>
                           <td data-label={t('audit.diff.after')}>{row.kind === 'removed' ? '-' : <ins>{formatAuditValue(row.after)}</ins>}</td>
@@ -84,10 +88,10 @@ export function AuditDiffDrawer({ eventId, onClose }: { eventId: string; onClose
                   </table>
                 </div>
               )}
-              <details className="diagnose-raw">
-                <summary>{t('audit.diff.raw')}</summary>
-                <pre>{JSON.stringify({ before: detail.data.before ?? null, after: detail.data.after ?? null }, null, 2)}</pre>
-              </details>
+              <RawJsonDetails
+                label={t('audit.diff.raw')}
+                value={{ before: detail.data.before ?? null, after: detail.data.after ?? null }}
+              />
             </>
           )}
         </div>

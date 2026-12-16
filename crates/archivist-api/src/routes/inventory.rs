@@ -6,6 +6,7 @@ use crate::*;
 pub(crate) struct InventoryQueryParams {
     pub(crate) limit: Option<i64>,
     pub(crate) offset: Option<i64>,
+    pub(crate) before_id: Option<i32>,
     pub(crate) id: Option<i32>,
     pub(crate) q: Option<String>,
     pub(crate) ocr_status: Option<String>,
@@ -59,21 +60,30 @@ pub(crate) async fn inventory(
 ) -> ApiResult<Json<Value>> {
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let offset = query.offset.unwrap_or(0).max(0);
+    let before_id = query.before_id;
+    if before_id.is_some_and(|id| id <= 0 || offset != 0) {
+        return Err(ApiError::bad_request(
+            "'before_id' must be positive and cannot be combined with a nonzero offset",
+        ));
+    }
     let inventory_query = inventory_query_from_params(query)?;
-    let settings = get_runtime_settings(&state.pool).await?;
-    let (items, total) = tokio::try_join!(
-        async {
-            list_inventory(&state.pool, &inventory_query, limit, offset)
-                .await?
-                .into_iter()
-                .map(|item| inventory_item_with_debug(item, &settings))
-                .collect::<Result<Vec<_>>>()
-        },
-        async { archivist_db::count_inventory(&state.pool, &inventory_query).await }
-    )?;
+    let page =
+        archivist_db::inventory_page(&state.pool, &inventory_query, before_id, limit, offset)
+            .await?;
+    let settings = page.settings;
+    let items = page
+        .items
+        .into_iter()
+        .map(|item| inventory_item_with_debug(item, &settings))
+        .collect::<Result<Vec<_>>>()?;
     Ok(Json(json!({
         "items": items,
-        "total": total,
+        "total": page.total,
+        "enabled_stages": settings.workflow.enabled_stages,
+        "workflow_revision": settings.revision,
+        "workflow_mode": settings.workflow.mode,
+        "workflow_dry_run": settings.workflow.dry_run,
+        "next_before_id": page.next_before_id,
         "offset": offset,
         "limit": limit,
     })))
@@ -335,6 +345,15 @@ pub(crate) async fn inventory_export(
 
     let (format, canonical, inventory_query) =
         parse_inventory_export_query(raw_query.as_deref().unwrap_or_default())?;
+    let stages = match format {
+        InventoryExportFormat::Json => {
+            get_runtime_settings(&state.pool)
+                .await?
+                .workflow
+                .enabled_stages
+        }
+        InventoryExportFormat::Csv => Vec::new(),
+    };
 
     let actor = format!(
         "inventory:{}:{}",
@@ -376,6 +395,7 @@ pub(crate) async fn inventory_export(
         run_inventory_export(
             &pool,
             inventory_query,
+            &stages,
             format,
             tx,
             INVENTORY_EXPORT_DEADLINE,
@@ -433,6 +453,7 @@ pub(crate) fn parse_inventory_export_query(
 pub(crate) async fn run_inventory_export(
     pool: &DbPool,
     query: archivist_db::InventoryQuery,
+    stages: &[Stage],
     format: InventoryExportFormat,
     tx: AuditExportSender,
     deadline: std::time::Duration,
@@ -442,9 +463,12 @@ pub(crate) async fn run_inventory_export(
     let Ok(error_slot) = tx.clone().reserve_owned().await else {
         return;
     };
-    if tokio::time::timeout(deadline, write_inventory_export(pool, &query, format, tx))
-        .await
-        .is_err()
+    if tokio::time::timeout(
+        deadline,
+        write_inventory_export(pool, &query, stages, format, tx),
+    )
+    .await
+    .is_err()
     {
         warn!(
             deadline_seconds = deadline.as_secs(),
@@ -461,6 +485,7 @@ pub(crate) const INVENTORY_CSV_HEADER: &str = "paperless_document_id,title,origi
 pub(crate) async fn write_inventory_export(
     pool: &DbPool,
     query: &archivist_db::InventoryQuery,
+    stages: &[Stage],
     format: InventoryExportFormat,
     tx: AuditExportSender,
 ) {
@@ -480,11 +505,12 @@ pub(crate) async fn write_inventory_export(
     let mut before_id: Option<i32> = None;
     let mut first = true;
     loop {
-        let rows = match archivist_db::list_inventory_keyset(
+        let rows = match archivist_db::list_inventory_keyset_for_stages(
             pool,
             query,
             before_id,
             INVENTORY_EXPORT_PAGE_SIZE,
+            stages,
         )
         .await
         {
@@ -627,10 +653,16 @@ pub(crate) fn inventory_debug_context(
         "workflow_paused"
     } else if item.complete {
         "complete"
-    } else if item.current_run_status.as_deref().is_some_and(|status| {
-        matches!(status, "queued" | "running" | "waiting_review" | "applying")
-    }) {
+    } else if item.current_run_status.as_deref() == Some("waiting_review") {
+        "waiting_review"
+    } else if item
+        .current_run_status
+        .as_deref()
+        .is_some_and(|status| matches!(status, "queued" | "running" | "applying"))
+    {
         "already_active"
+    } else if settings.workflow.enabled_stages.is_empty() {
+        "no_enabled_stages"
     } else if !exclude_tags.is_empty() && exclude_tags.iter().any(has_rule_tag) {
         "excluded_by_tag"
     } else if !include_tags.is_empty() && !include_tags.iter().any(has_rule_tag) {
@@ -644,6 +676,7 @@ pub(crate) fn inventory_debug_context(
     };
     json!({
         "selector_reason": reason,
+        "current_run_status": item.current_run_status,
         "workflow_mode": settings.workflow.mode,
         "workflow_paused": settings.workflow.paused,
         "dry_run": settings.workflow.dry_run,

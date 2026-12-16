@@ -30,6 +30,68 @@ class DockerCleanupTests(unittest.TestCase):
                 self.assertEqual((directory / "calls").read_text().splitlines(), ["run"])
 
 
+class BenchmarkTests(unittest.TestCase):
+    def run_benchmark(self, docker_script, sizes="10 20"):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        docker = directory / "docker"
+        docker.write_text('#!/bin/sh\necho "$1" >> calls\n' + docker_script)
+        docker.chmod(0o700)
+        report = directory / "last good report.txt"
+        report.write_text("previous")
+        result = subprocess.run(
+            ["bash", str(SCRIPTS / "perf/run_postgres_inventory_benchmark.sh")],
+            cwd=directory,
+            env={"PATH": f"{directory}:/usr/bin:/bin", "BENCH_SIZES": sizes, "REPORT_FILE": str(report)},
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(list(directory.glob("last good report.txt.*")), [])
+        return result, report
+
+    def test_invalid_size_stops_before_docker_and_leaves_the_report_intact(self):
+        for sizes in ("0", "10 -5", "10 2.5", "2147483648", " ", "20 *"):
+            with self.subTest(sizes=sizes):
+                result, report = self.run_benchmark("exit 125", sizes)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((report.parent / "calls").exists())
+                self.assertEqual(report.read_text(), "previous")
+
+    def test_incomplete_run_preserves_the_last_report(self):
+        result, report = self.run_benchmark("""
+case "$*" in
+  run*) echo new-container ;;
+  *doc_count=20*) echo incomplete; exit 3 ;;
+  *doc_count=10*) echo first ;;
+esac
+""")
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("first", result.stdout)
+        self.assertEqual(report.read_text(), "previous")
+        self.assertEqual((report.parent / "calls").read_text().splitlines()[-1], "rm")
+
+    def test_successful_run_publishes_all_sizes_from_any_directory(self):
+        result, report = self.run_benchmark("""
+case "$*" in
+  run*) echo new-container ;;
+  *doc_count=*) grep -q '^rollback;$' || exit 3; echo plan ;;
+  *"select 1"*) exit 0 ;;
+  *"vacuum (full)"*) echo compacted ;;
+  exec*--single-transaction*) exit 0 ;;
+  exec*) exit 4 ;;
+esac
+""", "10  20")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contents = report.read_text()
+        self.assertIn("Applying migrations/0001", contents)
+        self.assertIn("Benchmark size: 10 documents", contents)
+        self.assertIn("Benchmark size: 20 documents", contents)
+        phases = [line for line in contents.splitlines() if line in ("plan", "compacted")]
+        self.assertEqual(phases, ["plan", "compacted", "plan"])
+
+
 class SeedTests(unittest.TestCase):
     def setUp(self):
         self.requests = Mock()

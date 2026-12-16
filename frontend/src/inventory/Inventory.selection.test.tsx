@@ -120,7 +120,7 @@ describe('<Inventory> selection query context', () => {
     fireEvent.click(secondCheckbox);
     fireEvent.click(screen.getByRole('button', { name: 'Re-run selected' }));
     await confirmRerun();
-    await waitFor(() => expect(bulkRerunMock).toHaveBeenCalledWith([2], ['ocr', 'metadata']));
+    await waitFor(() => expect(bulkRerunMock).toHaveBeenCalledWith([2], ['ocr', 'metadata'], undefined));
   });
 
   it('removes the stale selection context as soon as refresh starts', async () => {
@@ -201,6 +201,6 @@ describe('<Inventory> selection query context', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Re-run selected' }));
     await confirmRerun();
-    await waitFor(() => expect(bulkRerunMock).toHaveBeenCalledWith([1], ['ocr', 'metadata']));
+    await waitFor(() => expect(bulkRerunMock).toHaveBeenCalledWith([1], ['ocr', 'metadata'], undefined));
   });
 });

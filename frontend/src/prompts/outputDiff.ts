@@ -12,14 +12,26 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function fieldPath(prefix: string, key: string) {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) return `${prefix}[${JSON.stringify(key)}]`;
+  return prefix ? `${prefix}.${key}` : key;
+}
+
+// The order of fields in a JSON object is immaterial, including inside
+// array items. Keep array order and the actual field names intact.
+function orderedObject(_key: string, value: unknown) {
+  if (!isPlainObject(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]));
+}
+
 export function flattenOutput(value: unknown, prefix = '', out = new Map<string, string>(), depth = 0): Map<string, string> {
   if (isPlainObject(value) && depth < MAX_DEPTH && Object.keys(value).length > 0) {
     for (const [key, child] of Object.entries(value)) {
-      flattenOutput(child, prefix ? `${prefix}.${key}` : key, out, depth + 1);
+      flattenOutput(child, fieldPath(prefix, key), out, depth + 1);
     }
     return out;
   }
-  out.set(prefix || '(root)', JSON.stringify(value ?? null));
+  out.set(prefix || '(root)', JSON.stringify(value ?? null, orderedObject));
   return out;
 }
 

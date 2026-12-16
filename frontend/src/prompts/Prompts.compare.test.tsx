@@ -65,7 +65,11 @@ vi.mock('../api/client', async () => {
       promptUsage: vi.fn(async () => ({ items: [] })),
       promptExperiments: vi.fn(async () => ({ items: [] })),
       settings: vi.fn(async () => ({
+        workflow: { enabled_stages: ['ocr', 'metadata'] },
         ai: {
+          default_provider: 'ollama',
+          default_text_model: 'global-model',
+          stage_models: [{ stage: 'metadata', provider: 'cloud', model: 'metadata-model' }],
           providers: [
             { name: 'ollama', kind: 'ollama', enabled: true, default_text_model: 'qwen3:8b' },
             { name: 'cloud', kind: 'openai', enabled: true, default_text_model: 'gpt-large' },
@@ -131,6 +135,7 @@ describe('<Prompts> provider selection and version comparison', () => {
 
   it('discards stale comparison replies after switching input', async () => {
     await renderMetadataPrompts();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test sample text' }), { target: { value: 'original' } });
     let resolve!: (result: PromptTestResponse) => void;
     testPrompt.mockReturnValueOnce(new Promise<PromptTestResponse>((done) => { resolve = done; }));
     fireEvent.click(await screen.findByRole('button', { name: 'Test both versions' }));
@@ -140,6 +145,39 @@ describe('<Prompts> provider selection and version comparison', () => {
     await screen.findByRole('button', { name: 'Test both versions' });
     expect(testPrompt).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('region', { name: 'Side-by-side results' })).toBeNull();
+  });
+
+  it('shows removed and added lines together with keyboard-accessible full texts', async () => {
+    await renderMetadataPrompts();
+    const diff = await screen.findByRole('region', { name: 'Changes' });
+    expect(diff).toHaveAttribute('tabindex', '0');
+    expect(diff.querySelector('.removed code')).toHaveTextContent('Metadata prompt v1');
+    expect(diff.querySelector('.added code')).toHaveTextContent('Metadata prompt v2');
+    fireEvent.click(screen.getByRole('button', { name: 'Full texts' }));
+    expect(screen.getByRole('region', { name: 'metadata-default v1' })).toHaveAttribute('tabindex', '0');
+    expect(screen.getByRole('region', { name: 'Current editor' })).toHaveTextContent('Metadata prompt v2');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Prompt content' }), { target: { value: 'Metadata prompt v1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Changes' }));
+    expect(screen.getByText('No lines have changed.')).toBeVisible();
+  });
+
+  it('keeps validation details and raw replies visible on request without reporting invalid output as identical', async () => {
+    const failed = { ...response('same', 'm'), validation_errors: ['Invalid date'], raw_text: 'first raw' };
+    testPrompt.mockResolvedValueOnce(failed).mockResolvedValueOnce({
+      ...response('same', 'm'), warnings: ['Missing optional field']
+    });
+    await renderMetadataPrompts();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test sample text' }), { target: { value: 'input' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Test both versions' }));
+    const results = within(await screen.findByRole('region', { name: 'Side-by-side results' }));
+    expect(results.getByText('Invalid date')).toBeVisible();
+    expect(results.getByText('Missing optional field')).toBeVisible();
+    expect(results.queryByText('Both versions produced the same parsed output.')).toBeNull();
+    expect(results.queryByRole('table')).toBeNull();
+    fireEvent.click(results.getAllByText('Raw model response')[0]);
+    const raw = results.getByRole('region', { name: 'metadata-default v1 · Raw model response' });
+    expect(raw).toHaveAttribute('tabindex', '0');
+    expect(raw).toHaveTextContent('first raw');
   });
 
   it('runs two versions against the same input and shows a field diff', async () => {
@@ -165,9 +203,23 @@ describe('<Prompts> provider selection and version comparison', () => {
     expect(axeResults).toHaveNoViolations();
   });
 
+  it('reports the actual excerpt size for a Paperless sample and previews the pasted text limit', async () => {
+    testPrompt.mockResolvedValueOnce({ ...response('sample', 'm'), excerpt_chars: 16_000, excerpt_truncated: true });
+    await renderMetadataPrompts();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test document ID' }), { target: { value: '42' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Test Current Editor' }));
+    expect(await screen.findByText(/first 16,000 characters/)).toBeInTheDocument();
+    const input = screen.getByRole('textbox', { name: 'Test sample text' });
+    fireEvent.change(input, { target: { value: 'a'.repeat(16_000) } });
+    expect(screen.queryByText(/first 16,000 characters/)).toBeNull();
+    fireEvent.change(input, { target: { value: 'a'.repeat(16_001) } });
+    expect(screen.getByText(/first 16,000 characters/)).toBeVisible();
+  });
+
   it('reports identical outputs and a failed side without a diff table', async () => {
     testPrompt.mockImplementationOnce(async () => response('Same', 'm')).mockImplementationOnce(async () => response('Same', 'm'));
     await renderMetadataPrompts();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test sample text' }), { target: { value: 'input' } });
     fireEvent.click(await screen.findByRole('button', { name: 'Test both versions' }));
     expect(await screen.findByText('Both versions produced the same parsed output.')).toBeInTheDocument();
 
@@ -176,6 +228,49 @@ describe('<Prompts> provider selection and version comparison', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Test both versions' }));
     expect(await screen.findByText(/Test failed:/)).toBeInTheDocument();
+    expect(screen.queryByRole('table', { name: /differ/ })).toBeNull();
+  });
+
+  it('previews the effective model and keeps text precedence and positive document IDs explicit', async () => {
+    await renderMetadataPrompts();
+    const run = screen.getByRole('button', { name: 'Test Current Editor' });
+    const both = screen.getByRole('button', { name: 'Test both versions' });
+    const model = screen.getByRole('textbox', { name: 'Model' });
+    const document = screen.getByRole('textbox', { name: 'Test document ID' });
+    expect(run).toBeDisabled();
+    expect(both).toBeDisabled();
+    expect(model).toHaveAttribute('placeholder', 'metadata-model');
+    fireEvent.change(model, { target: { value: 'custom' } });
+    fireEvent.change(screen.getByRole('combobox', { name: 'Provider' }), { target: { value: 'ollama' } });
+    expect(model).toHaveValue('');
+    expect(model).toHaveAttribute('placeholder', 'global-model');
+    for (const value of ['1e2', '0', '-2', '4.5', '2147483648', '0x2a']) {
+      fireEvent.change(document, { target: { value } });
+      expect(document).toHaveAttribute('aria-invalid', 'true');
+      expect(run).toBeDisabled();
+      expect(both).toBeDisabled();
+    }
+    fireEvent.change(document, { target: { value: '42' } });
+    expect(run).toBeEnabled();
+    expect(document).toHaveAccessibleDescription(/Paperless document #42/);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test sample text' }), { target: { value: '   sample  ' } });
+    expect(document).toHaveAccessibleDescription(/pasted text/);
+    fireEvent.click(run);
+    await waitFor(() => expect(testPrompt).toHaveBeenCalledWith(expect.objectContaining({
+      sample_text: 'sample', paperless_document_id: null, provider_name: 'ollama'
+    })));
+  });
+
+  it('sends the first comparison key and reports a changed input without showing a misleading diff', async () => {
+    const { ApiError } = await import('../api/client');
+    testPrompt.mockResolvedValueOnce({ ...response('v1', 'm'), comparison_key: 'original' })
+      .mockRejectedValueOnce(new ApiError('Conflict', 409));
+    await renderMetadataPrompts();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test document ID' }), { target: { value: '034' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Test both versions' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/input or configuration changed/);
+    expect(testPrompt.mock.calls[0][0]).not.toHaveProperty('comparison_key');
+    expect(testPrompt.mock.calls[1][0]).toMatchObject({ comparison_key: 'original', paperless_document_id: 34 });
     expect(screen.queryByRole('table', { name: /differ/ })).toBeNull();
   });
 });

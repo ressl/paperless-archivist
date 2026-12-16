@@ -53,6 +53,9 @@ export type CompletionTagReconcileResult = {
 };
 
 export type RuntimeSettings = components['schemas']['RuntimeSettings'];
+export type WorkflowPreview = components['schemas']['WorkflowPreview'];
+export type BatchPreview = components['schemas']['BatchPreview'];
+export type WorkflowStages = components['schemas']['WorkflowStages'];
 export type RuntimeSettingsInput = components['schemas']['RuntimeSettingsInput'];
 
 export type Permissions = {
@@ -139,6 +142,7 @@ export type NeedsAttentionItem = {
   description: string;
   action_key?: string | null;
   count?: number | null;
+  details?: components['schemas']['NeedsAttentionItem']['details'];
 };
 
 export type DashboardComparison = {
@@ -310,7 +314,9 @@ export type DashboardLiveFailure = {
 
 export type DashboardLiveStatus = {
   generated_at: string;
+  workflow_revision?: string;
   workflow_mode: ProcessingMode;
+  enabled_stages?: WorkflowStages;
   autopilot_enabled: boolean;
   workflow_safety: WorkflowSafetyStatus;
   selector: ServiceProcessingStatus;
@@ -327,6 +333,7 @@ export type DashboardLiveStatus = {
 export type InventoryQueryParams = {
   limit?: number;
   offset?: number;
+  before_id?: number;
   id?: number;
   q?: string;
   ocr_status?: string[];
@@ -376,6 +383,7 @@ export type InventoryItem = {
   ocr_status: string;
   /** Consolidated v1.4+ metadata stage status. */
   metadata_status: string;
+  next_required_stage?: string | null;
   current_run_status?: string | null;
   last_error?: string | null;
   needs_review: boolean;
@@ -431,23 +439,18 @@ export type ReviewItem = {
   created_at: string;
 };
 
-export type RecoveryCandidate = {
-  run_id: string;
-  job_id?: string | null;
-  paperless_document_id: number;
-  stage?: PipelineStage | null;
-  status: string;
-  lease_owner?: string | null;
-  lease_until?: string | null;
-  updated_at: string;
-  reason: string;
+export type ReviewPage = {
+  items: ReviewItem[];
+  catalog?: components['schemas']['ReviewPage']['catalog'];
+  total: number;
+  has_more: boolean;
+  /** Missing when connected to a server predating review pagination. */
+  offset?: number;
 };
 
-export type RecoverySummary = {
-  stale_leases_requeued: number;
-  stuck_runs_failed: number;
-  stuck_runs_completed: number;
-};
+export type RecoveryCandidate = components['schemas']['RecoveryCandidate'];
+export type RecoveryStatus = components['schemas']['RecoveryStatusResponse'];
+export type RecoverySummary = components['schemas']['RecoverySummary'];
 
 export type ProviderCooldown = {
   provider_name: string;
@@ -549,27 +552,11 @@ export type AuditIntegrityReport = {
   broken_reason?: string | null;
 };
 
-export type RetentionResult = {
-  audit_events_deleted: number;
-  ai_artifacts_deleted: number;
-  ocr_page_cache_deleted: number;
-  pipeline_runs_deleted: number;
-  provider_calls_deleted: number;
-  jobs_deleted: number;
-  dashboard_snapshots_deleted: number;
-};
+export type RetentionResult = components['schemas']['RetentionResult'];
+export type RetentionPreview = components['schemas']['RetentionPreview'];
+export type RetentionConfirmation = Pick<RetentionPreview, 'revision' | 'as_of'>;
 
-export type Prompt = {
-  id: string;
-  stage: Stage;
-  name: string;
-  version: number;
-  content: string;
-  output_schema?: unknown;
-  active: boolean;
-  experiment_group?: 'A' | 'B' | null;
-  created_at: string;
-};
+export type Prompt = components['schemas']['Prompt'];
 
 export type PromptUsage = {
   prompt_id: string;
@@ -591,16 +578,7 @@ export type PromptExperiment = {
   mean_confidence?: number | null;
 };
 
-export type PromptTestResponse = {
-  provider: string;
-  model: string;
-  stage: Stage;
-  raw_text: string;
-  parsed: components['schemas']['PromptTestParsed'];
-  validation_errors: string[];
-  warnings: string[];
-  duration_ms: number;
-};
+export type PromptTestResponse = components['schemas']['TestPromptResponse'];
 
 export type SessionItem = {
   id: string;
@@ -635,54 +613,11 @@ export type StatisticsQueryParams = {
   bucket?: StatisticsBucket;
 };
 
-export type StatisticsSummary = {
-  request_count: number;
-  input_tokens: number;
-  output_tokens: number;
-  avg_duration_ms: number;
-  estimated_cost_usd?: number | null;
-  jobs_succeeded: number;
-  jobs_failed: number;
-  jobs_cancelled: number;
-};
-
-export type StatisticsTimePoint = {
-  bucket: string;
-  request_count: number;
-  input_tokens: number;
-  output_tokens: number;
-  avg_duration_ms: number;
-};
-
-export type StatisticsThroughputPoint = {
-  bucket: string;
-  succeeded: number;
-  failed: number;
-  cancelled: number;
-};
-
-export type StatisticsBreakdownRow = {
-  provider?: string;
-  model?: string;
-  stage?: string;
-  request_count: number;
-  input_tokens: number;
-  output_tokens: number;
-  avg_duration_ms: number;
-  estimated_cost_usd?: number | null;
-};
-
-export type StatisticsResponse = {
-  from: string;
-  to: string;
-  bucket: StatisticsBucket;
-  summary: StatisticsSummary;
-  time_series: StatisticsTimePoint[];
-  throughput_series: StatisticsThroughputPoint[];
-  by_provider: StatisticsBreakdownRow[];
-  by_model: StatisticsBreakdownRow[];
-  by_stage: StatisticsBreakdownRow[];
-};
+export type StatisticsSummary = components['schemas']['StatisticsSummary'];
+export type StatisticsTimePoint = components['schemas']['StatisticsTimePoint'];
+export type StatisticsThroughputPoint = components['schemas']['StatisticsThroughputPoint'];
+export type StatisticsBreakdownRow = components['schemas']['StatisticsBreakdownRow'];
+export type StatisticsResponse = components['schemas']['StatisticsResponse'];
 
 function csrfToken(): string | undefined {
   const match = document.cookie
@@ -826,9 +761,12 @@ type SseEvent = { event: string; data: string };
  * Comment lines (`: keep-alive`) and frames without data are skipped.
  */
 export function parseSseFrames(buffer: string): { events: SseEvent[]; rest: string } {
-  const normalized = buffer.replace(/\r\n?/g, '\n');
+  // A CR at the edge of a network chunk might be the first byte of CRLF.
+  // Normalizing it early turns the next LF into an extra frame boundary.
+  const trailingCR = buffer.endsWith('\r');
+  const normalized = (trailingCR ? buffer.slice(0, -1) : buffer).replace(/\r\n?/g, '\n');
   const frames = normalized.split('\n\n');
-  const rest = frames.pop() ?? '';
+  const rest = (frames.pop() ?? '') + (trailingCR ? '\r' : '');
   const events: SseEvent[] = [];
   for (const frame of frames) {
     let event = 'message';
@@ -894,7 +832,21 @@ async function streamChatMessage(
             if (typeof body.text === 'string' && body.text) handlers.onDelta?.(body.text);
             break;
           case 'done':
-            return body as unknown as ChatMessageResult;
+            if (
+              body.session_id !== id ||
+              typeof body.user_message_id !== 'string' || !body.user_message_id ||
+              typeof body.assistant_message_id !== 'string' || !body.assistant_message_id ||
+              typeof body.answer !== 'string' || !Array.isArray(body.sources)
+            ) {
+              throw new ApiError('Incomplete chat response', response.status, INVALID_RESPONSE_CODE);
+            }
+            return {
+              session_id: id,
+              user_message_id: body.user_message_id,
+              assistant_message_id: body.assistant_message_id,
+              answer: body.answer,
+              sources: body.sources
+            };
           case 'error':
             throw new ApiError(
               typeof body.error === 'string' && body.error ? body.error : 'Request failed',
@@ -910,6 +862,10 @@ async function streamChatMessage(
     void reader.cancel().catch(() => undefined);
   }
   throw new ApiError('The answer stream ended unexpectedly', 502, STREAM_ERROR_CODE);
+}
+
+function confirmedQueuePath(path: string, revision?: string) {
+  return revision ? `${path}?expected_revision=${encodeURIComponent(revision)}` : path;
 }
 
 export const api = {
@@ -947,11 +903,11 @@ export const api = {
     }),
   ollamaModels: (providerName: string) =>
     request<{ provider: string; models: OllamaInstalledModel[] }>(`/api/model-providers/${encodeURIComponent(providerName)}/models`, { method: 'POST' }),
-  aiRuntimeHints: (provider?: string) => {
+  aiRuntimeHints: (provider?: string, options?: RequestOptions) => {
     const query = provider ? `?provider=${encodeURIComponent(provider)}` : '';
-    return request<AiRuntimeHints>(`/api/ai/runtime-hints${query}`);
+    return request<AiRuntimeHints>(`/api/ai/runtime-hints${query}`, options);
   },
-  syncPaperless: () => request<Record<string, unknown>>('/api/paperless/sync-metadata', { method: 'POST' }),
+  syncPaperless: () => request<components['schemas']['PaperlessSyncResponse']>('/api/paperless/sync-metadata', { method: 'POST' }),
   paperlessConsistency: (options?: RequestOptions) => request<PaperlessConsistencyResult>('/api/paperless/consistency', options),
   reconcileCompletionTags: (input: { dry_run?: boolean; document_ids?: number[] }) =>
     request<CompletionTagReconcileResult>('/api/paperless/completion-tags/reconcile', {
@@ -968,12 +924,16 @@ export const api = {
     return request<StatisticsResponse>(`/api/statistics${query ? `?${query}` : ''}`, options);
   },
   dashboardLive: (options?: RequestOptions) => request<DashboardLiveStatus>('/api/dashboard/live', options),
-  updateWorkflowMode: (mode: ProcessingMode) =>
+  workflowPreview: ({ stages, signal }: RequestOptions & { stages?: WorkflowStages } = {}) => {
+    const query = stages ? `?stages=${encodeURIComponent(stages.join(','))}` : '';
+    return request<WorkflowPreview>(`/api/workflow/preview${query}`, { signal });
+  },
+  updateWorkflowMode: (mode: ProcessingMode, expectedRevision?: string) =>
     request<RuntimeSettings>('/api/workflow/mode', {
       method: 'PUT',
-      body: JSON.stringify({ mode })
+      body: JSON.stringify({ mode, expected_revision: expectedRevision })
     }),
-  updateWorkflowControls: (patch: Partial<Pick<RuntimeSettings['workflow'], 'paused' | 'dry_run' | 'hourly_document_limit' | 'daily_document_limit'>>) =>
+  updateWorkflowControls: (patch: components['schemas']['UpdateWorkflowControlsRequest']) =>
     request<RuntimeSettings>('/api/workflow/controls', {
       method: 'PATCH',
       body: JSON.stringify(patch)
@@ -981,9 +941,14 @@ export const api = {
   inventory: (params: InventoryQueryParams = {}, options?: RequestOptions) => {
     const qs = new URLSearchParams();
     qs.set('limit', String(params.limit ?? 500));
-    qs.set('offset', String(params.offset ?? 0));
+    if (params.before_id != null) qs.set('before_id', String(params.before_id));
+    else qs.set('offset', String(params.offset ?? 0));
     inventoryFilterSearchParams(params).forEach((value, key) => qs.set(key, value));
-    return request<{ items: InventoryItem[]; total: number; offset: number; limit: number }>(
+    return request<{
+      items: InventoryItem[]; total: number; offset: number; limit: number;
+      next_before_id?: number | null; enabled_stages?: WorkflowStages; workflow_revision?: string;
+      workflow_mode?: ProcessingMode; workflow_dry_run?: boolean;
+    }>(
       `/api/inventory?${qs.toString()}`, options
     );
   },
@@ -1011,19 +976,22 @@ export const api = {
     request<{ groups: DuplicateGroup[]; paperless_base: string }>('/api/inventory/duplicates'),
   inventoryMetadataTrace: (documentId: number, options?: RequestOptions) =>
     request<MetadataTrace>(`/api/inventory/${documentId}/metadata-trace`, options),
-  queueOcr: () => request<{ queued: number }>('/api/batches/ocr', { method: 'POST' }),
-  queueFull: () => request<{ queued: number }>('/api/batches/full', { method: 'POST' }),
-  bulkRerun: (document_ids: number[], stages: Stage[]) =>
-    request<{ queued: number; created: number; reused: number }>('/api/batches/rerun', {
+  batchPreview: (options?: RequestOptions) => request<BatchPreview>('/api/batches/preview', options),
+  queueOcr: (revision?: string) =>
+    request<{ queued: number }>(confirmedQueuePath('/api/batches/ocr', revision), { method: 'POST' }),
+  queueFull: (revision?: string) =>
+    request<{ queued: number }>(confirmedQueuePath('/api/batches/full', revision), { method: 'POST' }),
+  bulkRerun: (document_ids: number[], stages: Stage[], revision?: string) =>
+    request<{ queued: number; created: number; reused: number }>(confirmedQueuePath('/api/batches/rerun', revision), {
       method: 'POST',
       body: JSON.stringify({ document_ids, stages })
     }),
-  rerunFailed: () =>
-    request<{ queued: number; candidates: number; created: number; reused: number }>('/api/batches/rerun-failed', {
+  rerunFailed: (revision?: string) =>
+    request<{ queued: number; candidates: number; created: number; reused: number }>(confirmedQueuePath('/api/batches/rerun-failed', revision), {
       method: 'POST'
     }),
-  triggerDocument: (paperless_document_id: number, stages: Stage[]) =>
-    request<{ run_id: string; created: boolean }>(`/api/documents/${paperless_document_id}/trigger`, {
+  triggerDocument: (paperless_document_id: number, stages: Stage[], revision?: string) =>
+    request<{ run_id: string; created: boolean }>(confirmedQueuePath(`/api/documents/${paperless_document_id}/trigger`, revision), {
       method: 'POST',
       body: JSON.stringify({ stages })
     }),
@@ -1055,21 +1023,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(input)
     }),
-  reviews: (limit = 100, options?: RequestOptions) =>
-    request<{ items: ReviewItem[]; total: number; has_more: boolean }>(
-      `/api/reviews?status=pending&limit=${encodeURIComponent(String(limit))}`, options
-    ),
+  reviews: (limit = 100, { offset, focusId, signal }: RequestOptions & { offset?: number; focusId?: string } = {}) => {
+    const query = new URLSearchParams({ status: 'pending', limit: String(limit) });
+    if (offset) query.set('offset', String(offset));
+    if (focusId) query.set('focus_id', focusId);
+    return request<ReviewPage>(`/api/reviews?${query}`, { signal });
+  },
   approveReview: (id: string) => request<{ ok: boolean }>(`/api/reviews/${id}/approve`, { method: 'POST' }),
   rejectReview: (id: string) => request<{ ok: boolean }>(`/api/reviews/${id}/reject`, { method: 'POST' }),
-  autoFixReviewPreview: (limit?: number) =>
+  autoFixReviewPreview: (limit?: number, ids?: string[]) =>
     request<{ preview_token: string; total_pending: number; would_apply: number; would_reject: number; skipped: number; sample: unknown[] }>(
       '/api/reviews/auto-fix-preview',
-      { method: 'POST', body: JSON.stringify({ limit }) }
+      { method: 'POST', body: JSON.stringify({ limit, ids }) }
     ),
-  autoFixReviewBulk: (limit: number, preview_token: string) =>
+  autoFixReviewBulk: (limit: number, preview_token: string, ids?: string[]) =>
     request<{ applied: number; rejected: number; errors: unknown[] }>('/api/reviews/auto-fix', {
       method: 'POST',
-      body: JSON.stringify({ limit, preview_token }),
+      body: JSON.stringify({ limit, preview_token, ids }),
     }),
   autoFixReviewSingle: (id: string) =>
     request<{ action: 'applied' | 'rejected' }>(`/api/reviews/${id}/auto-fix`, { method: 'POST' }),
@@ -1088,6 +1058,8 @@ export const api = {
     request<PaperlessNamedOptionList>('/api/paperless/correspondents', options),
   paperlessDocumentTypes: (options?: RequestOptions) =>
     request<PaperlessNamedOptionList>('/api/paperless/document-types', options),
+  paperlessCustomFields: (options?: RequestOptions) =>
+    request<PaperlessNamedOptionList>('/api/paperless/custom-fields', options),
   reviewRetryOptions: (options?: RequestOptions) =>
     request<ReviewRetryOptions>('/api/reviews/retry-options', options),
   retryReview: (id: string, input: ReviewRetryRequest) =>
@@ -1098,9 +1070,10 @@ export const api = {
   // #445: same-origin proxy URLs; the browser never talks to Paperless.
   reviewThumbnailUrl: (id: string) => `/api/reviews/${encodeURIComponent(id)}/thumbnail`,
   reviewPreviewUrl: (id: string) => `/api/reviews/${encodeURIComponent(id)}/preview`,
-  recoveryStatus: (olderThanSeconds = 600) =>
-    request<{ older_than_seconds: number; items: RecoveryCandidate[] }>(
-      `/api/operations/recovery?older_than_seconds=${encodeURIComponent(String(olderThanSeconds))}`
+  recoveryStatus: (olderThanSeconds = 600, options?: RequestOptions) =>
+    request<RecoveryStatus>(
+      `/api/operations/recovery?older_than_seconds=${encodeURIComponent(String(olderThanSeconds))}`,
+      options
     ),
   recoverStaleLeases: (olderThanSeconds = 600) =>
     request<{ older_than_seconds: number; summary: RecoverySummary }>('/api/operations/recovery/stale-leases', {
@@ -1151,16 +1124,20 @@ export const api = {
   auditEvent: (id: string, options?: RequestOptions) =>
     request<AuditEventDetail>(`/api/audit/${encodeURIComponent(id)}`, options),
   auditIntegrity: (options?: RequestOptions) => request<AuditIntegrityReport>('/api/audit/integrity', options),
-  applyAuditRetention: () => request<RetentionResult>('/api/audit/retention/apply', { method: 'POST' }),
+  retentionPreview: (options?: RequestOptions) => request<RetentionPreview>('/api/audit/retention/preview', options),
+  applyAuditRetention: ({ revision, as_of }: RetentionConfirmation) => {
+    const params = new URLSearchParams({ expected_revision: revision, as_of });
+    return request<RetentionResult>(`/api/audit/retention/apply?${params}`, { method: 'POST' });
+  },
   prompts: (options?: RequestOptions) => request<{ items: Prompt[] }>('/api/prompts', options),
   promptUsage: (options?: RequestOptions) => request<{ items: PromptUsage[] }>('/api/prompts/usage', options),
   promptExperiments: (options?: RequestOptions) => request<{ items: PromptExperiment[] }>('/api/prompts/experiments', options),
   createPrompt: (input: { stage: Stage; name: string; content: string; output_schema?: unknown; experiment_group?: Prompt['experiment_group']; activate?: boolean }) =>
-    request<{ id: string }>('/api/prompts', {
+    request<components['schemas']['CreatePromptResponse']>('/api/prompts', {
       method: 'POST',
       body: JSON.stringify(input)
     }),
-  testPrompt: (input: { stage: Stage; content: string; sample_text?: string; paperless_document_id?: number | null; provider_name?: string | null; model?: string | null }) =>
+  testPrompt: (input: components['schemas']['TestPromptRequest']) =>
     request<PromptTestResponse>('/api/prompts/test', {
       method: 'POST',
       body: JSON.stringify(input)

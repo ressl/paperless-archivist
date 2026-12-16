@@ -6,9 +6,57 @@
 > `openapi/openapi.yaml` `info.version`, and `frontend/package.json`. See
 > `docs/RELEASE_CHECKLIST.md`.
 
-## Unreleased
+## v1.22.0 — Batch previews, faster sync and reliable reviews
 
-_No changes yet._
+### Before upgrading
+
+Follow the [upgrade procedure](MIGRATIONS.md#upgrade-procedure). Stop the
+workers, back up PostgreSQL and deploy the API first. It applies migrations
+`0063_catalog_sync.sql` and `0064_sync_tag_bindings.sql`. Start the matching
+workers after the API is ready. Allow time for one full document scan per
+consumer. See [sync and maintenance](OPERATIONS.md#paperless-sync-and-maintenance).
+
+The worker checks the local OCR search index once on startup. It repairs
+entries backed by a confirmed edit and removes unconfirmed text only when
+the prior empty state can be established. Ambiguous history stays unchanged.
+Older queued OCR jobs lack the new workflow marker and retain the behavior
+of explicit OCR requests. Check outstanding jobs before resuming processing.
+
+For rollback after migration, stop the services and restore the pre-upgrade
+PostgreSQL backup, matching configuration and previous API and worker images.
+Restoring the Archivist database does not undo writes to Paperless. Reconcile
+changes made since the backup before resuming automatic processing.
+
+### Processing and review
+
+- Preview the number of documents in a batch and the pending reviews affected
+  by automatic processing. If settings change before confirmation, the UI
+  asks you to review the new settings.
+- Choose OCR and metadata steps independently. The worker checks current
+  settings again before automatic writes. Retry routing respects the selected
+  model, context size and provider cooldown.
+- Navigate beyond 500 pending reviews, follow links directly to a review and
+  keep unsaved edits when refreshing or recovering from a failed request.
+  The inventory and review queue now explain the next outstanding step.
+- Diagnose metadata changes using the recorded write, readable catalog names
+  and field-specific warnings. Edit custom field mappings and test prompts
+  against the same input before choosing a version.
+
+### Inventory, chat and operations
+
+- Incremental sync detects tag renames. Publishing a complete catalog removes
+  obsolete local entries. Large unchanged catalogs and document lists now
+  require fewer database round trips.
+- Save inventory filters, share a filtered URL and load additional pages
+  without repeating documents after a new arrival. Audit CSV downloads
+  follow the applied filters across all matching pages.
+- Chat keeps drafts by conversation. Long histories load faster and the
+  answer stream handles split characters and line endings.
+- Dashboard updates continue when an earlier request is slow. Usage counters
+  count equivalent provider token fields once. Historical costs stay unchanged.
+- Preview global retention counts by category before deletion. Confirmation
+  uses the displayed time and settings revision. Audit filters only affect the
+  log and its export.
 
 ## v1.21.1 — Direct links and browser reloads
 

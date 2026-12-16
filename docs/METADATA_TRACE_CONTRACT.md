@@ -69,7 +69,7 @@ change, update this doc first and link the commit from the PR.
         "value": "2026-04-15",
         "confidence": 0.62,
         "reason": "below_threshold",
-        "warnings": [{ "kind": "LowConfidence", "threshold": 0.90, "got": 0.62 }]
+        "warnings": [{ "LowConfidence": { "actual": 0.62, "threshold": 0.90 } }]
       },
       {
         "field": "tags",
@@ -102,7 +102,15 @@ change, update this doc first and link the commit from the PR.
 * `value` is the field's value when known; `null` otherwise. Type per
   field: title=string, correspondent/document_type=string (name),
   document_date=string (ISO date), tags=`string[]`, fields=array of
-  `{name, value}`.
+  `{name, value}`. Reviewed custom fields may also carry a numeric `field` ID.
+  Numeric references use the current local Paperless catalog for the
+  corresponding object type. An unresolved ID is displayed as `#123`.
+  A pending tag creation keeps its proposed name. Older traces can contain
+  only an array of proposed field names.
+* `warnings` may include text, a validation code or a tagged object. The UI
+  also accepts the older `{kind, got, threshold}` representation. Composite
+  reviews associate identifiable field warnings with the affected card.
+  Unclassified notes stay visible on all fields in the review.
 
 ## Data sources
 
@@ -123,11 +131,12 @@ For each of the 6 fields, in order:
 1. If a `review_item` exists for this `run_id` with
    `standard_metadata.field == <field>` or the matching key in a composite patch:
    - status `pending`, `approved`, `edited` or `applying` → `review`
-   - status `applied` → `applied` (with the edited value when present)
+   - status `applied` → `applied` (use the last confirmed field value, then
+     the review edit or proposal if no corresponding write is available)
    - status `rejected` → `rejected`
 2. A successful metadata write (`document.patch_confirmed`,
    `document.patch_reconciled` or legacy `document.patch_applied`) with the
-   field in its `after` payload yields `applied`.
+   field in its `after` payload yields `applied` with that recorded value.
 3. Else if `current_state.<field>` is set AND the metadata setting
    `overwrite_existing_<field>` is `false` → `skipped`,
    reason=`overwrite_disabled`.
@@ -176,7 +185,7 @@ CI time instead of in prod.
     relative time, created_at.
   - Per-field grid: 6 cards (title, correspondent, document_type,
     document_date, tags, fields). Each card shows outcome chip
-    (color-coded), proposed value, confidence, reason/warnings.
+    (color-coded), proposed or applied value, confidence, reason/warnings.
   - Footer: a collapsed `<details>` with the raw `llm_suggestion` JSON
     for power users.
 * Outcome chip colors (Tailwind-ish equivalents via CSS):

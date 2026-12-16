@@ -25,6 +25,7 @@ import { ToastProvider, useToast } from './lib/toast';
 import { ThemeSelector } from './lib/theme';
 import { LanguageSelector } from './lib/LanguageSelector';
 import { isTab, navigate, parseRoute, replaceLocation, routePath, useLocation, type Route, type Tab } from './lib/router';
+import { parseDocumentId } from './lib/documentId';
 
 // Dashboard pulls in Recharts; keep it (and the other tab pages) out of the
 // critical shell/login chunk by loading them lazily on first navigation.
@@ -175,10 +176,9 @@ function AppShell() {
   useEffect(() => {
     if (!viewable || activeTab === null) return;
     if (route.tab === 'inventory' && route.id !== undefined) {
-      const documentId = Number(route.id);
-      replaceLocation(
-        Number.isInteger(documentId) && documentId > 0 ? `${routePath('inventory')}?id=${documentId}` : routePath('inventory')
-      );
+      // Keep malformed IDs visible so Inventory can report the invalid link.
+      const documentId = parseDocumentId(route.id) ?? route.id;
+      replaceLocation(`${routePath('inventory')}?id=${encodeURIComponent(documentId)}`);
       return;
     }
     if (activeTab !== route.tab || !route.known) replaceLocation(routePath('dashboard'));
@@ -368,7 +368,7 @@ function AppShell() {
         {page('reviews', <Reviews setError={setError} setSuccess={setSuccess} focusReviewId={route.tab === 'reviews' ? route.id : undefined} />)}
         {page('settings', <SettingsPage setError={setError} />)}
         {page('prompts', <Prompts setError={setError} />)}
-        {page('audit', <Audit setError={setError} />)}
+        {page('audit', <Audit setError={setError} canManageSettings={canManageSettings} />)}
         {page('users', <Users setError={setError} />)}
         {page('debug', <DebugConsole />)}
       </main>

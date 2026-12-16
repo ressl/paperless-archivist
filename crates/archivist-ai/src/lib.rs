@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 pub use archivist_core::MINIMAX_M3_MODEL;
 use archivist_core::{
-    LanguageDetection, MetadataFieldFlags, MetadataSuggestion, ReasoningEffort,
+    FieldSettings, LanguageDetection, MetadataFieldFlags, MetadataSuggestion, ReasoningEffort,
     StructuredOutputMode, normalize_model_json,
 };
 use async_trait::async_trait;
@@ -2824,6 +2824,54 @@ fn custom_field_allowlist_block(header: &str, fields: &[(String, Option<String>)
     format!("<{TAG}>\n{header}\n{quoted}\n</{TAG}>")
 }
 
+/// Keep extraction hints separate from the closed list of valid output names.
+/// Only include mappings for enabled fields that exist in this archive.
+fn custom_field_guidance(
+    fields: &[(String, Option<String>)],
+    settings: &FieldSettings,
+) -> Option<String> {
+    let mut hints = Vec::new();
+    for (name, _) in fields {
+        let Some(mapping) = settings.mapping_for(name).filter(|mapping| mapping.enabled) else {
+            continue;
+        };
+        let aliases = mapping
+            .aliases
+            .iter()
+            .map(|alias| alias.trim())
+            .filter(|alias| !alias.is_empty())
+            .collect::<Vec<_>>();
+        let instructions = mapping
+            .instructions
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        if aliases.is_empty() && instructions.is_none() {
+            continue;
+        }
+        let mut hint = json!({ "field_name": name });
+        if !aliases.is_empty() {
+            hint["aliases"] = json!(aliases);
+        }
+        if let Some(text) = instructions {
+            hint["instructions"] = json!(text);
+        }
+        hints.push(hint);
+    }
+    if hints.is_empty() {
+        return None;
+    }
+    let data = Value::Array(hints)
+        .to_string()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    Some(format!(
+        "<custom_field_guidance>\nUse these aliases and instructions to locate evidence in the document. \
+         For fields[].name use the exact field_name from the allowed list. Never return an alias as a field name.\n\
+         {data}\n</custom_field_guidance>"
+    ))
+}
+
 /// Canonical document-type categories produced by the cheap pre-pass
 /// classifier introduced in v1.5.13 (Bundle C of milestone v1.6.0). Kept
 /// small and stable so the per-category hint snippets in
@@ -3074,6 +3122,44 @@ pub fn prompt_for_metadata(
     max_fields: usize,
     doc_type_hint: &str,
 ) -> ChatRequest {
+    prompt_for_metadata_with_field_settings(
+        content,
+        allowed_correspondents,
+        allowed_document_types,
+        allowed_tags,
+        allowed_fields,
+        enabled_fields,
+        policy,
+        language,
+        max_tags,
+        &FieldSettings {
+            max_fields,
+            ..FieldSettings::default()
+        },
+        doc_type_hint,
+    )
+}
+
+/// Maximum number of source characters in the model's metadata document excerpt.
+pub const METADATA_EXCERPT_CHARS: usize = 16_000;
+
+/// Build the same prompt for the worker and the prompt workbench, including
+/// the operator's extraction hints for the selected Paperless custom fields.
+#[allow(clippy::too_many_arguments)]
+pub fn prompt_for_metadata_with_field_settings(
+    content: &str,
+    allowed_correspondents: &[String],
+    allowed_document_types: &[String],
+    allowed_tags: &[String],
+    allowed_fields: &[(String, Option<String>)],
+    enabled_fields: &MetadataFieldFlags,
+    policy: MetadataCatalogPolicy,
+    language: &PromptLanguageContext,
+    max_tags: usize,
+    field_settings: &FieldSettings,
+    doc_type_hint: &str,
+) -> ChatRequest {
+    let max_fields = field_settings.max_fields;
     // Compose the user prompt section-by-section. Each section is
     // explicitly XML-tagged so the model can disambiguate instructions
     // from variable inputs (Anthropic prompting guide, Sept 2025).
@@ -3169,6 +3255,9 @@ pub fn prompt_for_metadata(
             "Allowed custom-field names — use ONLY these exact strings as fields[].name. The type in parentheses after each name tells you how to format fields[].value. Document labels that *look like* field names (e.g. \"Rechnungsnummer\", \"Kunde\", \"Datum\", \"Police Nr.\", \"Versicherte(r)\", \"Polizzennummer\") are NOT acceptable substitutes unless they also appear below.",
             allowed_fields,
         ));
+        if let Some(guidance) = custom_field_guidance(allowed_fields, field_settings) {
+            allowlist_blocks.push(guidance);
+        }
     }
 
     let hint_block = if doc_type_hint.trim().is_empty() {
@@ -3215,7 +3304,7 @@ pub fn prompt_for_metadata(
         shape = shape_lines.join(",\n"),
         examples = examples,
         allowlists = allowlists_section,
-        doc = neutralize_fence_delimiters(&bounded_text(content, 16_000)),
+        doc = neutralize_fence_delimiters(&bounded_text(content, METADATA_EXCERPT_CHARS)),
     );
 
     ChatRequest {
@@ -4473,6 +4562,53 @@ mod tests {
         assert!(pos_type < pos_tags);
         assert!(pos_corr < pos_tags);
         assert!(pos_tags < pos_fields);
+    }
+
+    #[test]
+    fn field_guidance_is_scoped_and_preserves_the_canonical_name_and_multiline_text() {
+        let fields = vec![
+            ("Betrag".to_owned(), Some("monetary".to_owned())),
+            ("Other".to_owned(), None),
+            ("Inactive".to_owned(), None),
+        ];
+        let mut settings = FieldSettings::default();
+        assert_eq!(custom_field_guidance(&fields, &settings), None);
+        let instructions = "Prefer the net amount.\nEUR|CHF <total> \"gross\"";
+        let mapping = archivist_core::CustomFieldMapping {
+            field_name: "beTRAG".to_owned(),
+            enabled: true,
+            aliases: vec!["Summe".to_owned(), " ".to_owned(), "Total; A".to_owned()],
+            instructions: Some(instructions.to_owned()),
+        };
+        settings.mappings = vec![
+            archivist_core::CustomFieldMapping {
+                field_name: "Inactive".to_owned(),
+                enabled: false,
+                ..mapping.clone()
+            },
+            archivist_core::CustomFieldMapping {
+                field_name: "Missing".to_owned(),
+                ..mapping.clone()
+            },
+            archivist_core::CustomFieldMapping {
+                field_name: "Other".to_owned(),
+                aliases: vec![],
+                instructions: Some(" ".to_owned()),
+                ..mapping.clone()
+            },
+            mapping,
+        ];
+        let guidance = custom_field_guidance(&fields, &settings).expect("one hint");
+        assert!(!guidance.contains("<total>"));
+        let line = guidance
+            .lines()
+            .find(|line| line.starts_with('['))
+            .expect("JSON data");
+        assert_eq!(
+            serde_json::from_str::<Value>(line).expect("valid JSON"),
+            json!([{ "field_name": "Betrag", "aliases": ["Summe", "Total; A"], "instructions": instructions }])
+        );
+        assert_eq!(custom_field_guidance(&fields[1..], &settings), None);
     }
 
     #[test]

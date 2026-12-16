@@ -1,20 +1,22 @@
-import { statusLabel } from '../lib/format';
-import { useCallback, useRef, useState, type FormEvent } from 'react';
+import { isCalendarDay, statusLabel } from '../lib/format';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { Archive, Check, ChevronDown, FileText, Filter, Shield, X } from 'lucide-react';
-import { api, AuditEvent, AuditIntegrityReport, AuditQueryParams, RetentionResult } from '../api/client';
+import { api, ApiError, AuditEvent, AuditIntegrityReport, AuditQueryParams, RetentionConfirmation, RetentionResult } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import { ActionButton, Button, FormField, PageHeader, Status, localizedErrorMessage, run } from '../lib/ui';
-import { useConfirm } from '../lib/ConfirmDialog';
-import { replaceLocation } from '../lib/router';
+import { RetentionDialog } from './RetentionDialog';
+import { replaceLocation, useLocation } from '../lib/router';
+import { parseDocumentId } from '../lib/documentId';
 import { EmptyState, ErrorState, LoadingState } from '../lib/states';
 import { useResource } from '../lib/useResource';
 import { AuditDiffDrawer } from './AuditDiffDrawer';
+import { useAuditTime } from './useAuditTime';
 
 /** Page size of the audit log (#448); older events load via the keyset cursor. */
 const AUDIT_PAGE_SIZE = 100;
 
 /** Filter fields mirrored into the URL so a filtered view survives reloads (#448). */
-const AUDIT_FILTER_KEYS = ['actor', 'event_type', 'document_id', 'outcome', 'from', 'to'] as const;
+const AUDIT_FILTER_KEYS = ['actor', 'actor_type', 'event_type', 'document_id', 'outcome', 'from', 'to'] as const;
 type AuditFilterKey = (typeof AUDIT_FILTER_KEYS)[number];
 type AuditFilters = Partial<Record<AuditFilterKey, string>>;
 
@@ -52,48 +54,71 @@ function filtersToSearch(filters: AuditFilters): string {
   return qs ? `?${qs}` : '';
 }
 
-export function Audit({ setError }: { setError: (error: string | null) => void }) {
-  const { t, formatDateTime, formatNumber } = useI18n();
+// A native date input silently hides timestamps and malformed calendar days.
+// Keep these visible and editable when opening a bookmarked search.
+function dateFieldType(value?: string) {
+  return !value || isCalendarDay(value) ? 'date' : 'text';
+}
+
+type AuditProps = {
+  setError: (error: string | null) => void;
+  canManageSettings?: boolean;
+};
+
+export function Audit({ setError, canManageSettings = false }: AuditProps) {
+  const { t, formatNumber } = useI18n();
+  const formatTime = useAuditTime();
   const [retentionResult, setRetentionResult] = useState<RetentionResult | null>(null);
   const [busy, setBusy] = useState(false);
-  const { confirm, dialog: confirmDialog } = useConfirm();
+  const [showRetention, setShowRetention] = useState(false);
   const onError = (err: unknown) => setError(localizedErrorMessage(err, t));
   // Applied filters drive the query; the draft is what the form shows (#448).
-  const [filters, setFilters] = useState<AuditFilters>(() => filtersFromSearch(window.location.search));
+  const { search, pathname } = useLocation();
+  const filters = useMemo(() => filtersFromSearch(search), [search]);
   const [draft, setDraft] = useState<AuditFilters>(filters);
   const filterKey = filtersToSearch(filters);
-  const [olderItems, setOlderItems] = useState<AuditEvent[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const draftPending = filtersToSearch(draft) !== filterKey;
+  const invalidId = Boolean(draft.document_id?.trim() && parseDocumentId(draft.document_id) === null);
+  const invalidRange = Boolean(draft.from && draft.to && isCalendarDay(draft.from) &&
+    isCalendarDay(draft.to) && draft.from > draft.to);
   const [loadingMore, setLoadingMore] = useState(false);
   const [diffEventId, setDiffEventId] = useState<string | null>(null);
-  // Identifies the filter context a load-more response belongs to.
-  const contextRef = useRef(filterKey);
-  contextRef.current = filterKey;
+  const paging = useRef<AbortController | null>(null);
+
+  const cancelPaging = useCallback(() => {
+    paging.current?.abort();
+    paging.current = null;
+  }, []);
+  useEffect(() => {
+    setDraft(filters);
+    setDiffEventId(null);
+    setLoadingMore(false);
+    return cancelPaging;
+  }, [filters, cancelPaging]);
 
   const query = (cursor?: string): AuditQueryParams => ({ ...filters, limit: AUDIT_PAGE_SIZE, cursor });
   // Two resources so "Verify chain" re-checks integrity without refetching the log (#444).
-  const events = useResource((signal) => api.auditSearch(query(), { signal }), [filterKey], {
-    onSuccess: (page) => {
-      setOlderItems([]);
-      setNextCursor(page.next_cursor ?? null);
-    }
-  });
+  const events = useResource((signal) => api.auditSearch(query(), { signal }), [filterKey]);
   const integrityResource = useResource((signal) => api.auditIntegrity({ signal }), [], { onError });
-  const items: AuditEvent[] = [...(events.data?.items ?? []), ...olderItems];
-  const integrity: AuditIntegrityReport | null = integrityResource.data ?? null;
+  const items: AuditEvent[] = events.data?.items ?? [];
+  const nextCursor = events.data?.next_cursor;
+  const integrity: AuditIntegrityReport | null = integrityResource.loading || integrityResource.error
+    ? null : integrityResource.data ?? null;
   const refreshIntegrity = integrityResource.reload;
 
   const applyFilters = (next: AuditFilters) => {
-    if (filtersToSearch(next) === filterKey) return;
-    setOlderItems([]);
-    setNextCursor(null);
-    setFilters(next);
-    replaceLocation(`${window.location.pathname}${filtersToSearch(next)}`);
+    const key = filtersToSearch(next);
+    if (key === filterKey) {
+      setDraft(filters);
+      return;
+    }
+    cancelPaging();
+    replaceLocation(`${pathname}${key}`);
   };
 
   const submitFilters = (event: FormEvent) => {
     event.preventDefault();
-    applyFilters(draft);
+    if (!invalidId && !invalidRange) applyFilters(draft);
   };
 
   const clearFilters = () => {
@@ -102,74 +127,90 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
   };
 
   const loadMore = async () => {
-    if (!nextCursor || loadingMore) return;
-    const context = contextRef.current;
+    if (!nextCursor || paging.current || events.loading) return;
+    const request = new AbortController();
+    paging.current = request;
     setLoadingMore(true);
     try {
-      const page = await api.auditSearch(query(nextCursor));
-      // A filter change in the meantime started a new result set.
-      if (context !== contextRef.current) return;
-      setOlderItems((current) => [...current, ...page.items]);
-      setNextCursor(page.next_cursor ?? null);
+      const page = await api.auditSearch(query(nextCursor), { signal: request.signal });
+      if (request.signal.aborted) return;
+      events.setData((previous) => previous?.next_cursor === nextCursor
+        ? { ...page, items: [...previous.items, ...page.items] }
+        : previous);
     } catch (err) {
-      onError(err);
+      if (!request.signal.aborted) onError(err);
     } finally {
-      setLoadingMore(false);
+      if (paging.current === request) {
+        paging.current = null;
+        setLoadingMore(false);
+      }
     }
   };
 
   const closeDiff = useCallback(() => setDiffEventId(null), []);
 
-  // #417: retention permanently deletes audit events, AI artifacts and cached
-  // OCR pages. Confirm with the configured retention windows when the viewer
-  // may read settings; otherwise state the scope without numbers.
-  const applyRetention = async () => {
-    const security = await api.settings().then((settings) => settings.security).catch(() => null);
-    const confirmed = await confirm({
-      title: t('audit.retention_confirm.title'),
-      description: t('audit.retention_confirm.description'),
-      confirmLabel: t('audit.apply_retention'),
-      details: security
-        ? t('audit.retention_confirm.scope', {
-            audit_days: formatNumber(security.audit_retention_days),
-            run_days: formatNumber(security.runs_retention_days),
-            artifact_days: formatNumber(security.ai_artifact_retention_days)
-          })
-        : t('audit.retention_confirm.scope_unknown')
-    });
-    if (!confirmed) return;
-    await run(setBusy, setError, () => api.applyAuditRetention().then((result) => {
-      setRetentionResult(result);
-      return Promise.all([events.reload(), integrityResource.reload()]);
-    }), t);
+  const applyRetention = async (confirmation: RetentionConfirmation) => {
+    setShowRetention(false);
+    await run(setBusy, setError, async () => {
+      try {
+        setRetentionResult(await api.applyAuditRetention(confirmation));
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 409) {
+          setError(t('audit.retention_confirm.changed'));
+          return;
+        }
+        throw error;
+      }
+      cancelPaging();
+      setLoadingMore(false);
+      events.setData(undefined);
+      await Promise.all([events.reload(), integrityResource.reload()]);
+    }, t);
   };
 
   const setDraftValue = (key: AuditFilterKey, value: string) =>
     setDraft((current) => ({ ...current, [key]: value || undefined }));
   const eventTypeOptions = Array.from(new Set(items.map((item) => item.event_type))).sort();
+  const actorTypes = Array.from(new Set(['user', 'api_token', 'worker', 'system', ...items.map((item) => item.actor_type)])).sort();
+  const outcomes = new Set<string>(OUTCOMES);
+  for (const item of items) outcomes.add(item.outcome);
+  if (draft.outcome) outcomes.add(draft.outcome);
   const filtersActive = filterKey !== '';
+  const exportEnabled = !draftPending && !invalidId && !invalidRange && !busy && !events.loading && !events.error;
+  const exportLabel = filtersActive ? t('audit.export_filtered') : t('audit.export_csv');
+  const timeLabel = `${t('audit.col_time')} (UTC)`;
 
   return (
     <section className="page audit-page">
       <PageHeader title={t('audit.title')}>
         <div className="toolbar">
-          <a className="button-link" href="/api/audit/export.csv">
-            <FileText size={16} /> {t('audit.export_csv')}
-          </a>
-          <Button variant="secondary" icon={<Shield size={16} />} onClick={refreshIntegrity}>
-            {t('audit.verify_chain')}
+          <Button variant="secondary" icon={<Shield size={16} />} onClick={refreshIntegrity} disabled={integrityResource.loading}>
+            {integrityResource.loading ? t('generic.loading') : t('audit.verify_chain')}
           </Button>
-          <ActionButton
-            icon={<Archive />}
-            label={t('audit.apply_retention')}
-            busy={busy}
-            onClick={applyRetention}
-          />
+          {canManageSettings && (
+            <ActionButton
+              icon={<Archive />}
+              label={t('audit.preview_retention')}
+              busy={busy}
+              onClick={() => { setRetentionResult(null); setShowRetention(true); }}
+            />
+          )}
         </div>
       </PageHeader>
       <form className="advanced-filter-panel audit-filters" role="search" aria-label={t('audit.filter.label')} onSubmit={submitFilters}>
         <FormField label={t('audit.filter.actor')}>
           <input type="text" value={draft.actor ?? ''} onChange={(event) => setDraftValue('actor', event.target.value)} />
+        </FormField>
+        <FormField label={t('audit.filter.actor_type')}>
+          <input
+            type="text"
+            list="audit-actor-types"
+            value={draft.actor_type ?? ''}
+            onChange={(event) => setDraftValue('actor_type', event.target.value)}
+          />
+          <datalist id="audit-actor-types">
+            {actorTypes.map((type) => <option key={type} value={type} />)}
+          </datalist>
         </FormField>
         <FormField label={t('audit.filter.event_type')}>
           <input
@@ -182,10 +223,11 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
             {eventTypeOptions.map((type) => <option key={type} value={type} />)}
           </datalist>
         </FormField>
-        <FormField label={t('audit.filter.document')}>
+        <FormField label={t('audit.filter.document')} htmlFor="audit-document" error={invalidId ? t('inventory.invalid_id') : undefined}>
           <input
-            type="number"
-            min={1}
+            id="audit-document"
+            type="text"
+            inputMode="numeric"
             value={draft.document_id ?? ''}
             onChange={(event) => setDraftValue('document_id', event.target.value)}
           />
@@ -193,25 +235,40 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
         <FormField label={t('audit.filter.outcome')}>
           <select value={draft.outcome ?? ''} onChange={(event) => setDraftValue('outcome', event.target.value)}>
             <option value="">{t('inventory.filter.any')}</option>
-            {OUTCOMES.map((outcome) => <option key={outcome} value={outcome}>{statusLabel(outcome, t)}</option>)}
+            {Array.from(outcomes, (outcome) => <option key={outcome} value={outcome}>{statusLabel(outcome, t)}</option>)}
           </select>
         </FormField>
-        <FormField label={t('audit.filter.from')}>
-          <input type="date" value={draft.from ?? ''} onChange={(event) => setDraftValue('from', event.target.value)} />
+        <FormField label={`${t('audit.filter.from')} (UTC)`}>
+          <input type={dateFieldType(filters.from)} value={draft.from ?? ''} onChange={(event) => setDraftValue('from', event.target.value)} />
         </FormField>
-        <FormField label={t('audit.filter.to')}>
-          <input type="date" value={draft.to ?? ''} onChange={(event) => setDraftValue('to', event.target.value)} />
+        <FormField label={`${t('audit.filter.to')} (UTC)`} htmlFor="audit-to" error={invalidRange ? t('audit.invalid_range') : undefined}>
+          <input id="audit-to" type={dateFieldType(filters.to)} value={draft.to ?? ''} onChange={(event) => setDraftValue('to', event.target.value)} />
         </FormField>
         <div className="toolbar">
-          <button type="submit" className="primary-button">
+          <button type="submit" className="primary-button" disabled={invalidId || invalidRange}>
             <Filter size={16} aria-hidden="true" /> {t('audit.filter.apply')}
           </button>
+          {draftPending && (
+            <button type="button" className="chip-button" onClick={() => setDraft(filters)}>
+              {t('generic.cancel')}
+            </button>
+          )}
           {filtersActive && (
             <button type="button" className="chip-button" onClick={clearFilters}>
               <X size={14} aria-hidden="true" /> {t('inventory.clear_filters')}
             </button>
           )}
+          {exportEnabled ? (
+            <a className="button-link audit-download" href={`/api/audit/export.csv${filterKey}`}>
+              <FileText size={16} aria-hidden="true" /> {exportLabel}
+            </a>
+          ) : (
+            <Button className="audit-download" variant="secondary" type="button" disabled icon={<FileText size={16} aria-hidden="true" />}>
+              {exportLabel}
+            </Button>
+          )}
         </div>
+        {draftPending && !invalidId && !invalidRange && <p className="field-hint audit-filter-note" role="status">{t('audit.filter.pending')}</p>}
       </form>
       {integrity && (
         <div
@@ -257,7 +314,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
         <table aria-busy={events.loading} aria-label={t('audit.title')}>
           <thead>
             <tr>
-              <th>{t('audit.col_time')}</th>
+              <th>{timeLabel}</th>
               <th>{t('audit.col_event')}</th>
               <th>{t('audit.col_actor')}</th>
               <th>{t('audit.col_document')}</th>
@@ -269,7 +326,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
           <tbody>
             {items.map((item) => (
               <tr key={item.id}>
-                <td data-label={t('audit.col_time')}>{formatDateTime(item.created_at)}</td>
+                <td data-label={timeLabel}><time dateTime={item.created_at} title={item.created_at}>{formatTime(item.created_at)}</time></td>
                 <td data-label={t('audit.col_event')}>{item.event_type}</td>
                 <td data-label={t('audit.col_actor')}>
                   <span>{item.actor_username || item.actor_id || '–'}<small className="actor-type">{item.actor_type}</small></span>
@@ -281,7 +338,7 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
                     <button
                       type="button"
                       className="chip-button"
-                      aria-label={t('audit.show_changes_for', { event: item.event_type, time: formatDateTime(item.created_at) })}
+                      aria-label={t('audit.show_changes_for', { event: item.event_type, time: `${formatTime(item.created_at)} UTC` })}
                       onClick={() => setDiffEventId(item.id)}
                     >
                       {t('audit.show_changes')}
@@ -299,11 +356,13 @@ export function Audit({ setError }: { setError: (error: string | null) => void }
       )}
       {nextCursor && (
         <div className="toolbar">
-          <ActionButton icon={<ChevronDown />} label={t('audit.load_more')} busy={loadingMore} onClick={loadMore} />
+          <ActionButton icon={<ChevronDown />} label={t('audit.load_more')} busy={loadingMore} disabled={draftPending || busy} onClick={loadMore} />
         </div>
       )}
       {diffEventId && <AuditDiffDrawer eventId={diffEventId} onClose={closeDiff} />}
-      {confirmDialog}
+      {canManageSettings && showRetention && (
+        <RetentionDialog onConfirm={applyRetention} onCancel={() => setShowRetention(false)} />
+      )}
     </section>
   );
 }

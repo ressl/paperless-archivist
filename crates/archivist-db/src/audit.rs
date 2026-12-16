@@ -84,7 +84,7 @@ pub struct AuditEventDetail {
 /// Server-side filters for the audit log (#448). Every field is optional and
 /// the filters are AND-ed. `before` is the keyset cursor: only events
 /// strictly older than `(created_at, id)` are returned.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuditEventFilter {
     pub actor_id: Option<String>,
     pub actor_type: Option<String>,
@@ -96,6 +96,8 @@ pub struct AuditEventFilter {
     /// Exclusive upper bound on created_at.
     pub to: Option<Timestamp>,
     pub before: Option<(Timestamp, Uuid)>,
+    /// Upper bound on append order for a multi-page filtered export.
+    pub through_position: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +114,17 @@ pub struct AuditIntegrityReport {
     pub latest_event_hash: Option<String>,
     pub broken_event_id: Option<Uuid>,
     pub broken_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RetentionCounts {
+    pub audit_events: i64,
+    pub ai_artifacts: i64,
+    pub ocr_page_cache: i64,
+    pub jobs: i64,
+    pub provider_calls: i64,
+    pub dashboard_snapshots: i64,
+    pub pipeline_runs: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,9 +407,23 @@ pub fn audit_events_query_builder(
     filter: &AuditEventFilter,
     limit: i64,
 ) -> QueryBuilder<Postgres> {
+    filtered_audit_query(prefix, AUDIT_EVENT_COLUMNS, filter, limit)
+}
+
+fn filtered_audit_query(
+    prefix: &str,
+    columns: &'static str,
+    filter: &AuditEventFilter,
+    limit: i64,
+) -> QueryBuilder<Postgres> {
     let mut builder = QueryBuilder::<Postgres>::new(format!(
-        "{prefix}select {AUDIT_EVENT_COLUMNS} from audit_events a where true"
+        "{prefix}select {columns} from audit_events a where true"
     ));
+    if let Some(position) = filter.through_position {
+        builder
+            .push(" and a.chain_position <= ")
+            .push_bind(position);
+    }
     if let Some(actor_id) = &filter.actor_id {
         builder
             .push(" and a.actor_id = ")
@@ -451,6 +478,21 @@ pub fn audit_events_query_builder(
         .push(" order by a.created_at desc, a.id desc limit ")
         .push_bind(limit);
     builder
+}
+
+/// Keep the CSV projection small and apply exactly the log's predicates.
+pub async fn audit_export_page(
+    pool: &DbPool,
+    filter: &AuditEventFilter,
+    limit: i64,
+) -> Result<Vec<PgRow>> {
+    const COLUMNS: &str = "a.id, a.event_type, a.actor_type, a.actor_id, a.paperless_document_id, \
+        a.outcome, a.error_message, a.created_at, a.metadata, a.prev_event_hash, a.event_hash, \
+        a.hash_version, a.source_ip, a.user_agent";
+    Ok(filtered_audit_query("", COLUMNS, filter, limit)
+        .build()
+        .fetch_all(pool)
+        .await?)
 }
 
 fn audit_event_record_from_row(row: &PgRow) -> Result<AuditEventRecord> {
@@ -750,16 +792,108 @@ pub async fn verify_audit_integrity(pool: &DbPool) -> Result<AuditIntegrityRepor
     }
 }
 
+// Both operations use the same normalised windows, reference time and SQL
+// predicates. A delayed confirmation cannot advance the age cutoffs.
+struct RetentionWindow {
+    security: archivist_core::SecuritySettings,
+    artifact_cutoff: Timestamp,
+    audit_cutoff: Timestamp,
+    runs_cutoff: Timestamp,
+}
+
+impl RetentionWindow {
+    fn at(settings: &RuntimeSettings, as_of: Timestamp) -> Self {
+        let security = settings.security.clone().normalized();
+        let now = as_of.min(Timestamp::now());
+        Self {
+            artifact_cutoff: now - TimeDelta::days(security.ai_artifact_retention_days),
+            audit_cutoff: now - TimeDelta::days(security.audit_retention_days),
+            runs_cutoff: now - TimeDelta::days(security.runs_retention_days),
+            security,
+        }
+    }
+}
+
+macro_rules! expired_run_ids {
+    () => {
+        concat!(
+            "select id from pipeline_runs where status in (",
+            sql_terminal_run_statuses!(),
+            ") and created_at < $1"
+        )
+    };
+}
+
+macro_rules! audit_keep_boundary {
+    ($cutoff:literal) => {
+        concat!(
+            "select coalesce(min(chain_position) filter (where created_at >= ",
+            $cutoff,
+            "), max(chain_position) + 1, 0) from audit_events"
+        )
+    };
+}
+
+/// Count one consistent database snapshot without loading stored content.
+/// The two groups for each child table are disjoint: already expired by age,
+/// or younger but about to be pruned with their terminal parent run.
+pub async fn preview_security_retention(
+    pool: &DbPool,
+    settings: &RuntimeSettings,
+    as_of: Timestamp,
+) -> Result<RetentionCounts> {
+    let window = RetentionWindow::at(settings, as_of);
+    let row = sqlx::query(concat!(
+        "with expired_runs as (", expired_run_ids!(), ")
+         select (select count(*) from expired_runs) as pipeline_runs,
+                (select count(*) from jobs j join expired_runs r on r.id = j.run_id) as jobs,
+                (select count(*) from ai_artifacts where created_at < $2) +
+                (select count(*) from ai_artifacts a join expired_runs r on r.id = a.run_id
+                  where a.created_at >= $2) as ai_artifacts,
+                (select count(*) from ai_provider_calls where created_at < $2) +
+                (select count(*) from ai_provider_calls c join expired_runs r on r.id = c.run_id
+                  where c.created_at >= $2) as provider_calls,
+                (select count(*) from ocr_page_cache where created_at < $2) as ocr_page_cache,
+                (select count(*) from dashboard_snapshots where captured_at < $3) as dashboard_snapshots,
+                (select count(*) from audit_events where chain_position < (",
+                    audit_keep_boundary!("$3"), ")) as audit_events"
+    ))
+    .bind(window.runs_cutoff)
+    .bind(window.artifact_cutoff)
+    .bind(window.audit_cutoff)
+    .fetch_one(pool)
+    .await?;
+    Ok(RetentionCounts {
+        pipeline_runs: row.try_get("pipeline_runs")?,
+        jobs: row.try_get("jobs")?,
+        ai_artifacts: row.try_get("ai_artifacts")?,
+        provider_calls: row.try_get("provider_calls")?,
+        ocr_page_cache: row.try_get("ocr_page_cache")?,
+        dashboard_snapshots: row.try_get("dashboard_snapshots")?,
+        audit_events: row.try_get("audit_events")?,
+    })
+}
+
 pub async fn apply_security_retention(
     pool: &DbPool,
     settings: &RuntimeSettings,
     actor_id: Uuid,
 ) -> Result<RetentionResult> {
-    let security = settings.clone().normalized().security;
-    let now = Timestamp::now();
-    let artifact_cutoff = now - TimeDelta::days(security.ai_artifact_retention_days);
-    let audit_cutoff = now - TimeDelta::days(security.audit_retention_days);
-    let runs_cutoff = now - TimeDelta::days(security.runs_retention_days);
+    apply_security_retention_at(pool, settings, actor_id, Timestamp::now()).await
+}
+
+pub async fn apply_security_retention_at(
+    pool: &DbPool,
+    settings: &RuntimeSettings,
+    actor_id: Uuid,
+    as_of: Timestamp,
+) -> Result<RetentionResult> {
+    let RetentionWindow {
+        security,
+        artifact_cutoff,
+        audit_cutoff,
+        runs_cutoff,
+    } = RetentionWindow::at(settings, as_of);
 
     // ocr_page_cache holds the full OCR text of every processed page and must
     // not outlive the artifact retention. Deleted in bounded batches outside
@@ -858,13 +992,10 @@ pub async fn apply_security_retention(
     // still inside the retention window) and delete everything strictly below
     // it. Even if all visible rows expired, never include an append that
     // commits after this snapshot. Each batch removes an ordered prefix.
-    let keep_boundary: i64 = sqlx::query_scalar(
-        "select coalesce(min(chain_position) filter (where created_at >= $1),
-                         max(chain_position) + 1, 0) from audit_events",
-    )
-    .bind(audit_cutoff)
-    .fetch_one(pool)
-    .await?;
+    let keep_boundary: i64 = sqlx::query_scalar(audit_keep_boundary!("$1"))
+        .bind(audit_cutoff)
+        .fetch_one(pool)
+        .await?;
     let mut audit_events_deleted: i64 = 0;
     loop {
         let deleted = sqlx::query(
@@ -893,9 +1024,8 @@ pub async fn apply_security_retention(
     loop {
         let mut batch = pool.begin().await?;
         let ids: Vec<Uuid> = sqlx::query_scalar(concat!(
-            "select id from pipeline_runs where status in (",
-            sql_terminal_run_statuses!(),
-            ") and created_at < $1 order by id limit 5000 for update"
+            expired_run_ids!(),
+            " order by id limit 5000 for update"
         ))
         .bind(runs_cutoff)
         .fetch_all(&mut *batch)

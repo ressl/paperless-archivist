@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, Notify};
 
 #[derive(Clone)]
 struct MockPaperless {
+    base_url: String,
     document: Value,
     patch_count: usize,
     invalid_first_response: bool,
@@ -70,7 +71,10 @@ async fn patch_document(
 }
 
 async fn mock_client(invalid_first_response: bool) -> (PaperlessClient, Arc<Mutex<MockPaperless>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let address = listener.local_addr().expect("mock address");
     let state = Arc::new(Mutex::new(MockPaperless {
+        base_url: format!("http://{address}/"),
         document: json!({
             "id": 1,
             "title": "old",
@@ -93,8 +97,6 @@ async fn mock_client(invalid_first_response: bool) -> (PaperlessClient, Arc<Mute
             get(get_document).patch(patch_document),
         )
         .with_state(state.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-    let address = listener.local_addr().expect("mock address");
     tokio::spawn(async move {
         axum::serve(listener, app).await.expect("serve mock");
     });
@@ -147,6 +149,171 @@ fn title_patch() -> DocumentPatch {
         document_type: None,
         created: None,
         custom_fields: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn automatic_job_dispatch_rechecks_live_mode_before_writing() {
+    use archivist_core::{ProcessingMode, Stage};
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    let (client, state) = mock_client(false).await;
+    let mut live = archivist_core::RuntimeSettings::default();
+    live.paperless.base_url = state.lock().await.base_url.clone();
+    // Pause governs selection. An explicitly queued job can still run.
+    live.workflow.paused = true;
+    for (mode, dry_run, metadata, write) in [
+        (ProcessingMode::ManualReview, false, true, false),
+        (ProcessingMode::FullAuto, true, true, false),
+        (ProcessingMode::FullAuto, false, false, false),
+        (ProcessingMode::FullAuto, false, true, true),
+    ] {
+        pool.execute("truncate paperless_apply_intents, document_inventory, pipeline_runs cascade")
+            .await
+            .unwrap();
+        let run = archivist_db::create_run_with_jobs(
+            &pool,
+            1,
+            &[Stage::Metadata],
+            ProcessingMode::FullAuto,
+            "manual",
+            "test",
+        )
+        .await
+        .unwrap();
+        let mut planned = request(title_patch(), &client);
+        let job = archivist_db::claim_jobs(&pool, 1, &planned.owner_id, 300)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        planned.run_id = Some(run);
+        planned.job_id = Some(job.id);
+        planned.source_key = format!("job:{}", job.id);
+        // The setting changes while the worker is preparing the proposal.
+        live.workflow.mode = mode;
+        live.workflow.dry_run = dry_run;
+        live.workflow.enabled_stages = if metadata {
+            Stage::all_business_stages()
+        } else {
+            vec![Stage::Ocr]
+        };
+        sqlx::query(
+            "insert into settings (key, value) values ('runtime', $1)
+                     on conflict (key) do update set value = excluded.value",
+        )
+        .bind(json!(live))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let result = apply_document(&pool, &client, planned).await;
+        assert_eq!(
+            state.lock().await.patch_count,
+            usize::from(write),
+            "{mode:?} dry_run={dry_run}"
+        );
+        if write {
+            result.unwrap();
+        } else {
+            let error = result.expect_err("a manual decision is required");
+            assert_eq!(
+                error
+                    .downcast_ref::<archivist_db::AutomaticWriteDisabled>()
+                    .unwrap()
+                    .dry_run,
+                dry_run
+            );
+            let deferred: (i64, i64) = sqlx::query_as(
+                "select count(*) filter (where event_type = 'document.patch_deferred' and outcome = 'skipped'),
+                        count(*) filter (where event_type = 'document.patch_failed')
+                 from audit_events where run_id = $1"
+            ).bind(run).fetch_one(&pool).await.unwrap();
+            assert_eq!(deferred, (1, 0));
+            let pending: i64 = sqlx::query_scalar(
+                "select count(*) from paperless_apply_intents where state in ('prepared', 'in_flight')"
+            ).fetch_one(&pool).await.unwrap();
+            assert_eq!(pending, 0);
+        }
+    }
+    pool.execute("delete from settings where key = 'runtime'")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn confirmed_and_reconciled_changes_reach_inventory_without_waiting_for_sync() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    for ambiguous in [false, true] {
+        let (client, state) = mock_client(ambiguous).await;
+        let mut runtime = archivist_core::RuntimeSettings::default();
+        runtime.paperless.base_url = state.lock().await.base_url.clone();
+        runtime.workflow.tags.completion_processed = "Demo Done".into();
+        sqlx::query(
+            "insert into settings (key, value) values ('runtime', $1)
+                     on conflict (key) do update set value = excluded.value",
+        )
+        .bind(json!(runtime))
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.execute(
+            "truncate paperless_apply_intents, document_inventory, paperless_tags cascade;
+             insert into paperless_tags (id, name, is_workflow)
+                 values (1, 'Office', false), (3, 'Demo Done', true);
+             insert into document_inventory (paperless_document_id, title, current_tags,
+                 ocr_status, metadata_status, paperless_modified_at)
+                 values (1, 'old', '{}', 'rejected', 'waiting_review', '2026-07-15T06:00:00Z')",
+        )
+        .await
+        .unwrap();
+        let patch = DocumentPatch {
+            tags: Some(vec![3, 1]),
+            created: Some("2026-06-01".into()),
+            correspondent: Some(Some(15)),
+            document_type: Some(Some(7)),
+            ..title_patch()
+        };
+        let execution = apply_document(&pool, &client, request(patch, &client))
+            .await
+            .unwrap();
+        assert_eq!(
+            matches!(execution, ApplyExecution::Reconciled { .. }),
+            ambiguous
+        );
+        let row: Value = sqlx::query_scalar(
+            "select to_jsonb(d) from document_inventory d where paperless_document_id = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row["title"], "new");
+        assert_eq!(row["original_file_name"], "doc.pdf");
+        assert_eq!(row["document_date"], "2026-06-01");
+        assert_eq!(row["correspondent_id"], 15);
+        assert_eq!(row["document_type_id"], 7);
+        assert_eq!(row["current_tag_ids"], json!([3, 1]));
+        assert_eq!(row["current_tags"], json!(["Demo Done", "Office"]));
+        assert_eq!(row["has_full_completion_tag"], true);
+        assert_eq!(row["complete"], true);
+        // A confirmed write is not the transaction settling a job or a review.
+        assert_eq!(row["ocr_status"], "rejected");
+        assert_eq!(row["metadata_status"], "waiting_review");
+        assert_eq!(state.lock().await.patch_count, 1);
+        archivist_apply::update_document_tags(&pool, &client, 1, &[], &[3])
+            .await
+            .unwrap();
+        let row: (bool, Vec<i32>) = sqlx::query_as(
+            "select complete, current_tag_ids from document_inventory where paperless_document_id = 1"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(row, (false, vec![1]));
+        pool.execute("delete from settings where key = 'runtime'; truncate paperless_tags cascade")
+            .await
+            .unwrap();
     }
 }
 

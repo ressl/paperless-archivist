@@ -1,8 +1,9 @@
-import { useMemo } from 'react';
+import { useMemo, useRef } from 'react';
 import { History } from 'lucide-react';
 import { DashboardLiveStatus } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import { stageLabel } from '../lib/format';
+import { useScrollTabIndex } from '../lib/ui';
 
 type TimelineEntry = {
   id: string;
@@ -34,6 +35,8 @@ export function ActivityTimeline({ live }: { live: DashboardLiveStatus | null })
     }));
     return [...llm, ...failures].sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime()).slice(0, 30);
   }, [live, t, formatMs]);
+  const listRef = useRef<HTMLOListElement>(null);
+  const tabIndex = useScrollTabIndex(listRef, entries);
   return (
     <section className="activity-timeline">
       <header>
@@ -43,10 +46,10 @@ export function ActivityTimeline({ live }: { live: DashboardLiveStatus | null })
       {entries.length === 0 ? (
         <p className="empty-state compact">{t('dashboard.timeline.empty')}</p>
       ) : (
-        <ol>
+        <ol ref={listRef} aria-label={t('dashboard.timeline.title')} tabIndex={tabIndex}>
           {entries.map((entry) => (
             <li key={entry.id} className={`timeline-entry kind-${entry.kind}`}>
-              <time>{formatRelativeTime(entry.at)}</time>
+              <time dateTime={entry.at}>{formatRelativeTime(entry.at)}</time>
               <div>
                 <strong>{entry.primary}</strong>
                 {entry.secondary && <span>{entry.secondary}</span>}

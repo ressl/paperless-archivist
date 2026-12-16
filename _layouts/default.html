@@ -6,11 +6,46 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
 
 {% seo %}
+    <link rel="icon" href="{{ '/frontend/public/assets/brand/archivist-mark.svg' | relative_url }}" type="image/svg+xml">
+    <link rel="describedby" href="{{ '/llms.txt' | relative_url }}" type="text/plain">
+    {% if page.url == "/" %}
+    <link rel="alternate" href="https://raw.githubusercontent.com/ressl/paperless-archivist/main/README.md" type="text/markdown">
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareSourceCode",
+        "name": {{ site.title | jsonify }},
+        "description": {{ site.description | jsonify }},
+        "url": {{ '/' | absolute_url | jsonify }},
+        "codeRepository": {{ site.github.repository_url | jsonify }},
+        "license": {{ site.github.repository_url | append: '/blob/main/LICENSE' | jsonify }},
+        "programmingLanguage": ["Rust", "TypeScript"]
+      }
+    </script>
+    {% endif %}
+    {% if page.url == "/" or page.url == "/docs/" or page.path == "docs/COMPARISON.md" %}
+      {% assign overview = true %}
+    {% endif %}
     <link rel="stylesheet" href="{{ "/assets/css/style.css?v=" | append: site.github.build_revision | relative_url }}">
+    {% if overview %}
+    <link rel="stylesheet" href="{{ "/assets/css/readme.css?v=" | append: site.github.build_revision | relative_url }}">
+    {% endif %}
     {% include head-custom.html %}
   </head>
   <body>
+    {% if overview %}
+    <nav aria-label="Project">
+      <a class="home" href="{{ '/' | relative_url }}"><img src="{{ '/frontend/public/assets/brand/archivist-mark.svg' | relative_url }}" alt="Paperless Archivist home" width="30" height="30"></a>
+      <a href="{{ '/docs/' | relative_url }}">Docs</a>
+      <a class="repo" href="{{ site.github.repository_url }}">GitHub</a>
+      <span style="display:flex;gap:6px">
+        <a href="https://github.com/sponsors/ressl" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:5px;padding:7px 11px;border-radius:6px;background:#bf3989;color:#fff;text-decoration:none">&#10084; Sponsor</a>
+        <a href="https://buymeacoffee.com/ressl" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:5px;padding:7px 11px;border-radius:6px;background:#ffdd00;color:#000;text-decoration:none">Buy Me a Coffee</a>
+      </span>
+    </nav>
+    {% endif %}
     <div class="wrapper">
+      {% unless overview %}
       <header>
         <h1><a href="{{ "/" | absolute_url }}">{{ site.title | default: site.github.repository_name }}</a></h1>
 
@@ -36,11 +71,12 @@
         </ul>
         {% endif %}
       </header>
-      <section>
-
-      {{ content }}
-
-      </section>
+      {% endunless %}
+      <main>
+        <section>
+          {{ content }}
+        </section>
+      </main>
       <footer>
         {% if site.github.is_project_page %}
         <p>This project is maintained by <a href="{{ site.github.owner_url }}">{{ site.github.owner_name }}</a></p>
@@ -48,6 +84,8 @@
         <p><small>Hosted on GitHub Pages &mdash; Theme by <a href="https://github.com/orderedlist">orderedlist</a></small></p>
       </footer>
     </div>
+    {% unless overview %}
     <script src="{{ "/assets/js/scale.fix.js" | relative_url }}"></script>
+    {% endunless %}
   </body>
 </html>

@@ -100,6 +100,24 @@ pub(crate) async fn audit_events(
     // Clamp so a caller that only needs a handful of rows (the debug console)
     // doesn't pull the full 200, and a large value can't be requested. (#277)
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let filter = audit_filter_from_query(&state.pool, query).await?;
+    // One extra row tells whether another page exists without a count query.
+    let mut items = list_audit_events(&state.pool, &filter, limit + 1).await?;
+    let next_cursor = if items.len() as i64 > limit {
+        items.truncate(limit as usize);
+        items
+            .last()
+            .map(|last| encode_audit_cursor(last.created_at, last.id))
+    } else {
+        None
+    };
+    Ok(Json(json!({ "items": items, "next_cursor": next_cursor })))
+}
+
+async fn audit_filter_from_query(
+    pool: &DbPool,
+    query: AuditQuery,
+) -> ApiResult<archivist_db::AuditEventFilter> {
     let actor_id = match audit_filter_text("actor", query.actor)? {
         None => None,
         // User events store the user's UUID as actor_id; accept a username
@@ -107,7 +125,7 @@ pub(crate) async fn audit_events(
         // (API tokens, the worker) are matched by their raw actor id.
         Some(actor) if Uuid::parse_str(&actor).is_ok() => Some(actor.to_lowercase()),
         Some(actor) => Some(
-            match archivist_db::find_user_id_by_username(&state.pool, &actor).await? {
+            match archivist_db::find_user_id_by_username(pool, &actor).await? {
                 Some(user_id) => user_id.to_string(),
                 None => actor,
             },
@@ -123,7 +141,7 @@ pub(crate) async fn audit_events(
             "'event_type' accepts at most {AUDIT_EVENT_TYPE_FILTER_MAX} event types"
         )));
     }
-    let filter = archivist_db::AuditEventFilter {
+    Ok(archivist_db::AuditEventFilter {
         actor_id,
         actor_type: audit_filter_text("actor_type", query.actor_type)?,
         paperless_document_id: query.document_id,
@@ -137,18 +155,8 @@ pub(crate) async fn audit_events(
             .filter(|cursor| !cursor.trim().is_empty())
             .map(decode_audit_cursor)
             .transpose()?,
-    };
-    // One extra row tells whether another page exists without a count query.
-    let mut items = list_audit_events(&state.pool, &filter, limit + 1).await?;
-    let next_cursor = if items.len() as i64 > limit {
-        items.truncate(limit as usize);
-        items
-            .last()
-            .map(|last| encode_audit_cursor(last.created_at, last.id))
-    } else {
-        None
-    };
-    Ok(Json(json!({ "items": items, "next_cursor": next_cursor })))
+        through_position: None,
+    })
 }
 
 // `GET /api/audit/{id}` (#448): one event with its before/after snapshots
@@ -223,10 +231,20 @@ pub(crate) type AuditExportSender = tokio::sync::mpsc::Sender<Result<bytes::Byte
 pub(crate) async fn audit_export(
     State(state): State<AppState>,
     auth: Authenticated,
+    Query(query): Query<AuditQuery>,
 ) -> ApiResult<Response> {
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::ReceiverStream;
 
+    // Export the complete filtered result regardless of the visible page.
+    let mut filter = audit_filter_from_query(
+        &state.pool,
+        AuditQuery {
+            cursor: None,
+            ..query
+        },
+    )
+    .await?;
     let actor = format!(
         "{}:{}",
         auth.0.actor_type,
@@ -235,7 +253,18 @@ pub(crate) async fn audit_export(
     let slot = AuditExportSlot::acquire(actor).ok_or_else(|| {
         ApiError::too_many_requests("an audit export is already running; retry when it finishes")
     })?;
-    // Exporting the whole audit trail is itself an auditable action. #394
+    let filtered = filter != archivist_db::AuditEventFilter::default();
+    if filtered {
+        // Exclude this export's audit entry and later appends, including
+        // backdated events. Unfiltered downloads retain their original scope.
+        filter.through_position = Some(
+            sqlx::query_scalar::<_, i64>(
+                "select coalesce(max(chain_position), 0) from audit_events",
+            )
+            .fetch_one(&state.pool)
+            .await?,
+        );
+    }
     append_audit(
         &state.pool,
         AuditEventInput {
@@ -247,7 +276,7 @@ pub(crate) async fn audit_export(
             paperless_document_id: None,
             before: None,
             after: None,
-            metadata: Some(json!({ "format": "csv" })),
+            metadata: Some(json!({ "format": "csv", "filtered": filtered })),
             outcome: "success".to_owned(),
             error_message: None,
             source_ip: None,
@@ -263,7 +292,7 @@ pub(crate) async fn audit_export(
     let pool = state.pool.clone();
     tokio::spawn(async move {
         let _slot = slot;
-        run_audit_export(&pool, tx, AUDIT_EXPORT_DEADLINE).await;
+        run_audit_export(&pool, filter, tx, AUDIT_EXPORT_DEADLINE).await;
     });
 
     let body = Body::from_stream(ReceiverStream::new(rx));
@@ -283,6 +312,7 @@ pub(crate) async fn audit_export(
 /// so the client sees a truncated download rather than a silent cut. #394
 pub(crate) async fn run_audit_export(
     pool: &DbPool,
+    filter: archivist_db::AuditEventFilter,
     tx: AuditExportSender,
     deadline: std::time::Duration,
 ) {
@@ -291,7 +321,7 @@ pub(crate) async fn run_audit_export(
     let Ok(error_slot) = tx.clone().reserve_owned().await else {
         return;
     };
-    if tokio::time::timeout(deadline, write_audit_export(pool, tx))
+    if tokio::time::timeout(deadline, write_audit_export(pool, filter, tx))
         .await
         .is_err()
     {
@@ -305,7 +335,11 @@ pub(crate) async fn run_audit_export(
     }
 }
 
-pub(crate) async fn write_audit_export(pool: &DbPool, tx: AuditExportSender) {
+pub(crate) async fn write_audit_export(
+    pool: &DbPool,
+    mut filter: archivist_db::AuditEventFilter,
+    tx: AuditExportSender,
+) {
     use bytes::Bytes;
 
     const HEADER: &str = "id,created_at,event_type,actor_type,actor_id,paperless_document_id,outcome,error_message,metadata,prev_event_hash,event_hash,hash_version,source_ip,user_agent\n";
@@ -319,35 +353,19 @@ pub(crate) async fn write_audit_export(pool: &DbPool, tx: AuditExportSender) {
     // Keyset pagination on the (created_at, id) sort key instead of one
     // long-lived cursor: every page releases its pool connection before the
     // rows are pushed to the (possibly stalled) client. #394
-    let mut cursor: Option<(Timestamp, Uuid)> = None;
     loop {
-        let rows = match sqlx::query(
-            r#"
-            select id, event_type, actor_type, actor_id, paperless_document_id,
-                   outcome, error_message, created_at, metadata,
-                   prev_event_hash, event_hash, hash_version, source_ip, user_agent
-              from audit_events
-             where $1::timestamptz is null or (created_at, id) < ($1, $2)
-             order by created_at desc, id desc
-             limit $3
-            "#,
-        )
-        .bind(cursor.map(|(created_at, _)| created_at))
-        .bind(cursor.map(|(_, id)| id))
-        .bind(AUDIT_EXPORT_PAGE_SIZE)
-        .fetch_all(pool)
-        .await
-        {
-            Ok(rows) => rows,
-            Err(error) => {
-                let _ = tx
-                    .send(Err(std::io::Error::other(format!(
-                        "stream audit events: {error}"
-                    ))))
-                    .await;
-                return;
-            }
-        };
+        let rows =
+            match archivist_db::audit_export_page(pool, &filter, AUDIT_EXPORT_PAGE_SIZE).await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!(
+                            "stream audit events: {error}"
+                        ))))
+                        .await;
+                    return;
+                }
+            };
         let page_len = rows.len();
         for row in &rows {
             let line = match audit_csv_row(row) {
@@ -372,7 +390,7 @@ pub(crate) async fn write_audit_export(pool: &DbPool, tx: AuditExportSender) {
             last.try_get::<Timestamp, _>("created_at"),
             last.try_get::<Uuid, _>("id"),
         ) {
-            (Ok(created_at), Ok(id)) => cursor = Some((created_at, id)),
+            (Ok(created_at), Ok(id)) => filter.before = Some((created_at, id)),
             _ => {
                 let _ = tx
                     .send(Err(std::io::Error::other("audit export cursor")))
@@ -439,14 +457,46 @@ pub(crate) async fn audit_integrity(
     Ok(Json(json!(verify_audit_integrity(&state.pool).await?)))
 }
 
+pub(crate) async fn audit_retention_preview(
+    State(state): State<AppState>,
+    _auth: Authenticated,
+) -> ApiResult<Json<Value>> {
+    let settings = get_runtime_settings(&state.pool).await?;
+    let as_of = Timestamp::now().truncate_micros();
+    let counts = archivist_db::preview_security_retention(&state.pool, &settings, as_of).await?;
+    Ok(Json(json!({
+        "revision": settings.revision,
+        "as_of": as_of,
+        "audit_retention_days": settings.security.audit_retention_days,
+        "ai_artifact_retention_days": settings.security.ai_artifact_retention_days,
+        "runs_retention_days": settings.security.runs_retention_days,
+        "counts": counts
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RetentionConfirmation {
+    expected_revision: Option<Uuid>,
+    as_of: Option<Timestamp>,
+}
+
 pub(crate) async fn apply_audit_retention(
     State(state): State<AppState>,
     auth: Authenticated,
+    Query(confirmation): Query<RetentionConfirmation>,
 ) -> ApiResult<Json<Value>> {
     let actor_id = auth.session_user_id()?;
     let settings = get_runtime_settings(&state.pool).await?;
+    check_settings_revision(&settings, confirmation.expected_revision)?;
+    let now = Timestamp::now();
+    let as_of = confirmation.as_of.unwrap_or(now);
+    if as_of > now {
+        return Err(ApiError::bad_request(
+            "retention as_of cannot be in the future",
+        ));
+    }
     Ok(Json(json!(
-        apply_security_retention(&state.pool, &settings, actor_id).await?
+        archivist_db::apply_security_retention_at(&state.pool, &settings, actor_id, as_of).await?
     )))
 }
 

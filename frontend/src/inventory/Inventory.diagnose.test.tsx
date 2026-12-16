@@ -45,6 +45,36 @@ describe('<Inventory> diagnose error handling (#432)', () => {
     traceMock.mockReset();
   });
 
+  it('shows real validation warnings, reviewed field ids and falsy values without exposing JSON as labels', async () => {
+    traceMock.mockResolvedValueOnce({
+      paperless_document_id: 7,
+      current_state: { title: 'Invoice', tags: [] },
+      latest_run: {
+        run_id: 'run-7', stage: 'metadata', status: 'waiting_review',
+        created_at: '2026-10-01T00:00:00Z', per_field_outcomes: [
+          { field: 'title', outcome: 'review', confidence: 0.62, value: 'New title',
+            reason: 'below_threshold', warnings: [{ LowConfidence: { actual: 0.62, threshold: 0.9 } }] },
+          { field: 'fields', outcome: 'review', value: [{ field: 45, value: 0 }, { name: 'Paid', value: false }],
+            warnings: ['Amount requires confirmation', { DataQuality: 'Check the date' }] },
+          { field: 'tags', outcome: 'review', value: ['Pending'], warnings: [{ UnknownTag: 'Pending' }] },
+          { field: 'correspondent', outcome: 'review', confidence: 0.899,
+            warnings: [{ kind: 'LowConfidence', got: 0.899, threshold: 0.9 }] }
+        ]
+      }
+    });
+    await openDiagnose(vi.fn());
+    expect(await screen.findByText('New title')).toBeInTheDocument();
+    expect(screen.getByText(/62%.*90%/)).toBeInTheDocument();
+    expect(screen.getAllByText(/62%/)).toHaveLength(1);
+    expect(screen.queryByText('Confidence below threshold')).not.toBeInTheDocument();
+    expect(screen.getByText(/89.9%.*90/)).toBeInTheDocument();
+    expect(screen.getByText('#45: 0, Paid: false')).toBeInTheDocument();
+    expect(screen.getByText('Amount requires confirmation')).toBeInTheDocument();
+    expect(screen.getByText('Check the date')).toBeInTheDocument();
+    expect(screen.getByText('Unknown tag · Pending')).toBeInTheDocument();
+    expect(screen.queryByText(/LowConfidence|UnknownTag|DataQuality/)).not.toBeInTheDocument();
+  });
+
   it('shows the "no run yet" state for a 404 ApiError, whatever its message', async () => {
     traceMock.mockRejectedValue(new ApiError('not found', 404));
     const setError = vi.fn();

@@ -1,10 +1,9 @@
 /**
  * Before/after diff for audit events (#448).
  *
- * Both snapshots are flattened to dotted paths (`title`, `tags`, `custom_fields.0.value`
- * for nested objects); arrays and scalars are leaves compared by their JSON
- * form, so a reordered tag list shows as one changed row instead of noise per
- * index. Only differing paths are returned, in stable (sorted) order.
+ * Dotted paths identify nested fields. Bracket notation preserves literal
+ * dots and empty keys. Each array occupies a single row. Array order matters,
+ * object key order does not. Rows are sorted by field path.
  */
 export type AuditDiffKind = 'added' | 'removed' | 'changed';
 
@@ -19,12 +18,17 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function fieldPath(prefix: string, key: string) {
+  if (!/^[\p{L}\p{N}_-]+$/u.test(key) || key === '-') return `${prefix}[${JSON.stringify(key)}]`;
+  return prefix ? `${prefix}.${key}` : key;
+}
+
 function flatten(value: unknown, prefix: string, out: Map<string, unknown>) {
   if (isPlainObject(value)) {
     const keys = Object.keys(value);
     if (keys.length === 0 && prefix) out.set(prefix, value);
     for (const key of keys) {
-      flatten(value[key], prefix ? `${prefix}.${key}` : key, out);
+      flatten(value[key], fieldPath(prefix, key), out);
     }
     return;
   }
@@ -33,7 +37,15 @@ function flatten(value: unknown, prefix: string, out: Map<string, unknown>) {
 }
 
 function same(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
+  if (a === b) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => same(item, b[index]));
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every(key => Object.hasOwn(b, key) && same(a[key], b[key]));
+  }
+  return false;
 }
 
 export function diffAuditSnapshots(before: unknown, after: unknown): AuditDiffRow[] {
@@ -62,6 +74,11 @@ export function diffAuditSnapshots(before: unknown, after: unknown): AuditDiffRo
 /** Compact display form of a diff value. */
 export function formatAuditValue(value: unknown): string {
   if (value === undefined) return '';
-  if (typeof value === 'string') return value;
+  if (typeof value === 'string') {
+    // Quote values that would otherwise look blank, absent or like another type.
+    const ambiguous = !value || value !== value.trim() || value === '-' ||
+      /^(?:true|false|null)$/.test(value) || /^["[{]/.test(value) || Number.isFinite(Number(value));
+    return ambiguous ? JSON.stringify(value) : value;
+  }
   return JSON.stringify(value);
 }

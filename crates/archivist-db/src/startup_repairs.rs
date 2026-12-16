@@ -45,6 +45,14 @@ impl StartupRepair {
         name: "stuck_running_runs_reset",
         version: 1,
     };
+    pub const REVIEW_OCR_INDEX: StartupRepair = StartupRepair {
+        name: "review_ocr_index",
+        version: 1,
+    };
+    pub const DISABLED_METADATA_STATUS: StartupRepair = StartupRepair {
+        name: "disabled_metadata_status",
+        version: 1,
+    };
 
     pub const ALL: &'static [StartupRepair] = &[
         StartupRepair::VISION_NUM_CTX_FLOOR,
@@ -53,7 +61,118 @@ impl StartupRepair {
         StartupRepair::METADATA_STAGE_BACKFILL,
         StartupRepair::METADATA_PRIORITY_REBALANCE,
         StartupRepair::STUCK_RUNNING_RUNS_RESET,
+        StartupRepair::REVIEW_OCR_INDEX,
+        StartupRepair::DISABLED_METADATA_STATUS,
     ];
+}
+
+/// Previously a disabled stage could set the metadata badge to succeeded.
+/// Only reopen a first, unambiguous no-op from the active archive. An earlier
+/// job or review may represent a real completion or an operator decision.
+pub async fn repair_disabled_metadata_status(pool: &DbPool, archive: &str) -> Result<u64> {
+    let mut tx = pool.begin().await?;
+    let settings = read_runtime_settings_tx(&mut tx).await?;
+    if settings.paperless.archive_identity().as_deref() != Some(archive) {
+        return Err(anyhow!(
+            "active archive changed during metadata status repair"
+        ));
+    }
+    let count = sqlx::query(
+        r#"
+        update document_inventory d
+           set metadata_status = 'unknown', updated_at = now()
+          from jobs j
+         where j.run_id = d.last_run_id and j.paperless_document_id = d.paperless_document_id
+           and j.stage = 'metadata' and j.status = 'succeeded' and j.tag_archive_identity = $1
+           and j.result = '{"skipped":"no metadata fields are enabled in workflow settings"}'::jsonb
+           and d.metadata_status = 'succeeded' and d.current_run_status = 'succeeded'
+           and not d.has_tagging_completion_tag and not d.has_full_completion_tag
+           and not d.complete and not d.needs_review and d.last_error is null
+           and (d.completion_claim_until is null or d.completion_claim_until <= now())
+           and not exists (select 1 from jobs other
+                            where other.paperless_document_id = d.paperless_document_id
+                              and other.stage = 'metadata' and other.id <> j.id)
+           and not exists (select 1 from review_items r
+                            where r.paperless_document_id = d.paperless_document_id
+                              and r.stage = 'metadata')
+        "#,
+    )
+    .bind(archive)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(count)
+}
+
+#[derive(Default, Serialize)]
+pub struct ReviewOcrIndexRepair {
+    pub corrected: usize,
+    pub removed: usize,
+}
+
+/// Older workers indexed the OCR proposal before review. Only touch an exact
+/// copy of that proposal from the current archive and the last run. Never
+/// guess the contents of an earlier non-empty document from a fingerprint.
+pub async fn repair_review_ocr_index(pool: &DbPool, archive: &str) -> Result<ReviewOcrIndexRepair> {
+    let mut summary = ReviewOcrIndexRepair::default();
+    // Review baselines hash the JSON representation of Option<String>.
+    let blank = ["null", "\"\""].map(|s| format!("sha256:{}", hex::encode(Sha256::digest(s))));
+    let mut after = 0;
+    loop {
+        let mut tx = pool.begin().await?;
+        let settings = get_runtime_settings_from(&mut *tx).await?;
+        if settings.paperless.archive_identity().as_deref() != Some(archive) {
+            return Err(anyhow!("active archive changed during OCR index repair"));
+        }
+        let rows: Vec<(i32, Option<String>)> = sqlx::query_as(
+            r#"
+            select d.paperless_document_id, accepted.body
+              from document_inventory d
+              join review_items r on r.paperless_document_id = d.paperless_document_id
+                                  and r.run_id = d.last_run_id and r.stage = 'ocr'
+              left join lateral (
+                  select coalesce(a.response_state->>'content', a.patch->>'content') as body
+                    from paperless_apply_intents a
+                   where a.review_id = r.id and a.run_id = r.run_id
+                     and a.paperless_document_id = d.paperless_document_id
+                     and a.metadata->>'archive_identity' = $1
+                     and a.state in ('confirmed', 'reconciled', 'finalized')
+                     and a.confirmed_at is not null
+                   order by a.confirmed_at desc, a.attempt_id desc limit 1
+              ) accepted on true
+             where d.paperless_document_id > $2
+               and r.baseline->>'archive_identity' = $1
+               and d.ocr_body = r.suggested_patch->>'content'
+               and d.ocr_content_hash = encode(sha256(convert_to(d.ocr_body, 'UTF8')), 'hex')
+               and (
+                   (r.status = 'applied' and r.edited_patch ? 'content' and accepted.body <> d.ocr_body)
+                   or (r.status in ('pending','rejected') and r.baseline->>'content' = any($3)
+                       and accepted.body is null)
+               )
+             order by d.paperless_document_id
+             limit 16 for update of d, r
+            "#,
+        )
+        .bind(archive)
+        .bind(after)
+        .bind(&blank[..])
+        .fetch_all(&mut *tx).await?;
+        if rows.is_empty() {
+            tx.commit().await?;
+            return Ok(summary);
+        }
+        for (id, text) in rows {
+            index_accepted_ocr_tx(&mut tx, id, text.as_deref().unwrap_or_default()).await?;
+            if text.is_some() {
+                summary.corrected += 1;
+            } else {
+                summary.removed += 1;
+            }
+            after = id;
+        }
+        tx.commit().await?;
+    }
 }
 
 /// Whether `repair` already ran at its current version. #443

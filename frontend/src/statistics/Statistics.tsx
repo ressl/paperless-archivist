@@ -194,7 +194,7 @@ export function Statistics() {
       <div className="statistics-kpis">
         <KpiCard label={t('stats.kpi.requests')} value={summary ? formatNumber(summary.request_count) : '—'} />
         <KpiCard label={t('stats.kpi.output_tokens')} value={summary ? formatNumber(summary.output_tokens) : '—'} />
-        <KpiCard label={t('stats.kpi.avg_latency')} value={summary ? formatMs(summary.avg_duration_ms) : '—'} />
+        <KpiCard label={t('stats.kpi.avg_latency')} value={summary?.avg_duration_ms != null ? formatMs(summary.avg_duration_ms) : '—'} />
         <KpiCard
           label={t('stats.kpi.cost')}
           value={summary && summary.estimated_cost_usd != null ? formatCost(summary.estimated_cost_usd) : '—'}
@@ -211,6 +211,9 @@ export function Statistics() {
         />
       </div>
 
+      {summary?.unpriced_request_count ? (
+        <p className="usage-cost-note">{t('usage.unpriced', { count: formatNumber(summary.unpriced_request_count) })}</p>
+      ) : null}
       {loading ? (
         <LoadingState label={t('stats.loading')} />
       ) : error != null ? (
@@ -235,6 +238,16 @@ export function Statistics() {
                   name={t('stats.series.requests')}
                   fill="var(--info)"
                   radius={[3, 3, 0, 0]}
+                />
+                <Line
+                  yAxisId="tokens"
+                  type="monotone"
+                  dataKey="input_tokens"
+                  name={t('stats.input_tokens')}
+                  stroke="var(--warning)"
+                  strokeDasharray="5 3"
+                  strokeWidth={2}
+                  dot={usageSeries.length === 1}
                 />
                 <Line
                   yAxisId="tokens"
@@ -334,6 +347,7 @@ function BreakdownTable({
               <tr>
                 <th>{nameHeader}</th>
                 <th>{t('stats.col.requests')}</th>
+                <th>{t('stats.input_tokens')}</th>
                 <th>{t('stats.col.output_tokens')}</th>
                 <th>{t('stats.col.avg_latency')}</th>
                 <th>{t('stats.col.cost')}</th>
@@ -344,9 +358,19 @@ function BreakdownTable({
                 <tr key={`${nameOf(row)}-${idx}`}>
                   <td data-label={nameHeader}>{nameOf(row)}</td>
                   <td data-label={t('stats.col.requests')}>{formatNumber(row.request_count)}</td>
+                  <td data-label={t('stats.input_tokens')}>{formatNumber(row.input_tokens)}</td>
                   <td data-label={t('stats.col.output_tokens')}>{formatNumber(row.output_tokens)}</td>
-                  <td data-label={t('stats.col.avg_latency')}>{formatMs(row.avg_duration_ms)}</td>
-                  <td data-label={t('stats.col.cost')}>{row.estimated_cost_usd != null ? formatCost(row.estimated_cost_usd) : '—'}</td>
+                  <td data-label={t('stats.col.avg_latency')}>{row.avg_duration_ms != null ? formatMs(row.avg_duration_ms) : '—'}</td>
+                  <td data-label={t('stats.col.cost')}>
+                    <span>
+                      {row.estimated_cost_usd != null ? formatCost(row.estimated_cost_usd) : '—'}
+                      {row.unpriced_request_count ? (
+                        <small className="usage-cost-caption">
+                          {t('usage.excluded', { count: formatNumber(row.unpriced_request_count) })}
+                        </small>
+                      ) : null}
+                    </span>
+                  </td>
                 </tr>
               ))}
             </tbody>

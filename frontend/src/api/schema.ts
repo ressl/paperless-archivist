@@ -830,7 +830,8 @@ export interface paths {
             requestBody: {
                 content: {
                     "application/json": {
-                        stage: components["schemas"]["Stage"];
+                        /** @enum {string} */
+                        stage: "ocr" | "metadata";
                         name: string;
                         content: string;
                         output_schema?: unknown;
@@ -841,12 +842,14 @@ export interface paths {
                 };
             };
             responses: {
-                /** @description Created prompt */
+                /** @description Created immutable prompt version, including any requested activation in the same transaction. */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": components["schemas"]["CreatePromptResponse"];
+                    };
                 };
                 400: components["responses"]["BadRequest"];
             };
@@ -1003,7 +1006,15 @@ export interface paths {
                         "application/json": components["schemas"]["TestPromptResponse"];
                     };
                 };
-                409: components["responses"]["NotConfigured"];
+                /** @description A required service is unavailable or the comparison input has changed. A mismatched comparison key stops the test before a model call. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -1039,7 +1050,15 @@ export interface paths {
                         "application/json": components["schemas"]["PaperlessSyncResponse"];
                     };
                 };
-                409: components["responses"]["NotConfigured"];
+                /** @description Paperless is not configured, settings changed or a newer catalog sync already committed. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -1116,6 +1135,26 @@ export interface paths {
          * @description Lists `{id, name}` from the local metadata mirror (no Paperless round-trip), ordered by name. Requires inventory:read.
          */
         get: operations["listPaperlessDocumentTypes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/paperless/custom-fields": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Synced Paperless custom field names
+         * @description Lists up to 5000 custom field names and IDs from the local metadata mirror in name order. Document field values are excluded.
+         */
+        get: operations["listPaperlessCustomFields"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1287,6 +1326,45 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/workflow/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: {
+            parameters: {
+                query?: {
+                    /** @description Comma-separated processing steps (ocr,metadata) to preview an unsaved selection. Omit for saved steps or pass an empty string to preview none. */
+                    stages?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Snapshot of current controls and pending suggestions eligible for full autopilot. No work is claimed. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["WorkflowPreview"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/workflow/mode": {
         parameters: {
             query?: never;
@@ -1316,6 +1394,13 @@ export interface paths {
                     content: {
                         "application/json": components["schemas"]["RuntimeSettings"];
                     };
+                };
+                /** @description Settings have changed since the supplied expected_revision */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
                 };
             };
         };
@@ -1361,6 +1446,13 @@ export interface paths {
                         "application/json": components["schemas"]["RuntimeSettings"];
                     };
                 };
+                /** @description Settings have changed since the supplied expected_revision */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
             };
         };
         trace?: never;
@@ -1381,6 +1473,8 @@ export interface paths {
                 query?: {
                     limit?: number;
                     offset?: number;
+                    /** @description Return IDs strictly below this document in descending order. Omit offset or set it to zero. */
+                    before_id?: number;
                     /** @description Exact Paperless document id. */
                     id?: components["parameters"]["InventoryId"];
                     /** @description Case-insensitive substring of the title or original file name. */
@@ -2122,7 +2216,10 @@ export interface paths {
         put?: never;
         post: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs. */
+                    expected_revision?: components["parameters"]["QueueRevision"];
+                };
                 header?: never;
                 path: {
                     paperless_document_id: number;
@@ -2152,8 +2249,51 @@ export interface paths {
                     };
                 };
                 400: components["responses"]["BadRequest"];
+                409: components["responses"]["Conflict"];
             };
         };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/batches/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview matching documents for manual batches
+         * @description Uses the local inventory and current settings. Counts are a snapshot and no work is reserved. Pass revision as expected_revision when queueing.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Current workflow and number of candidates per action */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["BatchPreview"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                500: components["responses"]["InternalServerError"];
+            };
+        };
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2171,7 +2311,10 @@ export interface paths {
         put?: never;
         post: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs. */
+                    expected_revision?: components["parameters"]["QueueRevision"];
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2185,6 +2328,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                409: components["responses"]["Conflict"];
             };
         };
         delete?: never;
@@ -2204,7 +2348,10 @@ export interface paths {
         put?: never;
         post: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs. */
+                    expected_revision?: components["parameters"]["QueueRevision"];
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -2218,6 +2365,7 @@ export interface paths {
                     };
                     content?: never;
                 };
+                409: components["responses"]["Conflict"];
             };
         };
         delete?: never;
@@ -2241,7 +2389,10 @@ export interface paths {
          */
         post: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs. */
+                    expected_revision?: components["parameters"]["QueueRevision"];
+                };
                 header?: {
                     /** @description Required for cookieSession authentication; omit when bearerToken is used. */
                     "X-CSRF-Token"?: components["parameters"]["ConditionalCsrfToken"];
@@ -2267,6 +2418,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
+                409: components["responses"]["Conflict"];
                 413: components["responses"]["PayloadTooLarge"];
                 415: components["responses"]["UnsupportedMediaType"];
                 422: components["responses"]["UnprocessableEntity"];
@@ -2289,12 +2441,15 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Queue every currently failed document again
-         * @description Requires the batches:write permission; active reruns are skipped.
+         * Retry documents with failures in enabled stages
+         * @description Requires the batches:write permission. Active runs are skipped.
          */
         post: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs. */
+                    expected_revision?: components["parameters"]["QueueRevision"];
+                };
                 header?: {
                     /** @description Required for cookieSession authentication; omit when bearerToken is used. */
                     "X-CSRF-Token"?: components["parameters"]["ConditionalCsrfToken"];
@@ -2315,6 +2470,7 @@ export interface paths {
                 };
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
+                409: components["responses"]["Conflict"];
                 500: components["responses"]["InternalServerError"];
             };
         };
@@ -2331,11 +2487,19 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * Browse reviews, newest first
+         * @description Orders by creation time and ID, both descending. The count and rows are read from one snapshot. If the requested page emptied, the response returns the last available page. Use the returned offset for navigation.
+         */
         get: {
             parameters: {
                 query?: {
                     status?: string;
+                    /** @description Page size, clamped to 1 through 500. */
                     limit?: number;
+                    offset?: number;
+                    /** @description Open the page containing this review if it matches the status filter. Otherwise use offset. */
+                    focus_id?: string;
                 };
                 header?: never;
                 path?: never;
@@ -2348,8 +2512,14 @@ export interface paths {
                     headers: {
                         [name: string]: unknown;
                     };
-                    content?: never;
+                    content: {
+                        "application/json": components["schemas"]["ReviewPage"];
+                    };
                 };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                500: components["responses"]["InternalServerError"];
             };
         };
         put?: never;
@@ -2401,6 +2571,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
+                409: components["responses"]["Conflict"];
                 413: components["responses"]["PayloadTooLarge"];
                 415: components["responses"]["UnsupportedMediaType"];
                 422: components["responses"]["UnprocessableEntity"];
@@ -2454,7 +2625,7 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
-                /** @description Missing or stale preview token */
+                /** @description Missing or stale preview token or a review that is no longer pending */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -2800,7 +2971,7 @@ export interface paths {
         put?: never;
         /**
          * Reject a metadata review and re-run it with another provider/model/prompt
-         * @description Requires the reviews:write permission and an interactive user session. Rejects the review and its still-pending siblings, then queues a new metadata-only run in manual-review mode whose job uses the chosen configuration once. Only metadata reviews can be retried (400). An already decided review returns 409, as does a sibling that is being applied or another active run for the document; an unknown review 404.
+         * @description Requires the reviews:write permission and an interactive user session. Rejects the review and its still-pending siblings, then queues a new metadata-only run in manual-review mode whose job uses the chosen configuration once. Only metadata reviews can be retried (400). An already decided review, a sibling being applied, another active run or disabled metadata processing returns 409. A conflict leaves the pending reviews unchanged. An unknown review returns 404.
          */
         post: operations["retryReview"];
         delete?: never;
@@ -3173,18 +3344,18 @@ export interface paths {
                 query?: {
                     limit?: number;
                     /** @description Username (case-insensitive), user UUID, or raw actor id such as an API token name. */
-                    actor?: string;
+                    actor?: components["parameters"]["AuditActorFilter"];
                     /** @description Exact actor type, e.g. user, api_token, worker, system. */
-                    actor_type?: string;
+                    actor_type?: components["parameters"]["AuditActorTypeFilter"];
                     /** @description Paperless document id. */
-                    document_id?: number;
+                    document_id?: components["parameters"]["AuditDocumentIdFilter"];
                     /** @description Comma-separated exact event types (at most 20). */
-                    event_type?: string;
-                    outcome?: string;
+                    event_type?: components["parameters"]["AuditEventTypeFilter"];
+                    outcome?: components["parameters"]["AuditOutcomeFilter"];
                     /** @description Inclusive lower bound; RFC 3339 timestamp or YYYY-MM-DD (midnight UTC). */
-                    from?: string;
+                    from?: components["parameters"]["AuditFromFilter"];
                     /** @description Exclusive upper bound; RFC 3339 timestamp, or YYYY-MM-DD which includes that whole day (UTC). */
-                    to?: string;
+                    to?: components["parameters"]["AuditToFilter"];
                     /** @description Opaque keyset cursor from a previous response's next_cursor. */
                     cursor?: string;
                 };
@@ -3223,10 +3394,24 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Requires the audit:read permission. Each export is itself audited, is limited to one concurrent export per actor (and a small global cap), and is aborted after a fixed deadline. */
+        /** @description Streams all events matching the same filters as GET /api/audit. Filtered exports exclude the current export event and later appends. Pagination parameters do not restrict the download. Requires the audit:read permission. Each export is itself audited, is limited to one concurrent export per actor (and a small global cap), and is aborted after a fixed deadline. */
         get: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Username (case-insensitive), user UUID, or raw actor id such as an API token name. */
+                    actor?: components["parameters"]["AuditActorFilter"];
+                    /** @description Exact actor type, e.g. user, api_token, worker, system. */
+                    actor_type?: components["parameters"]["AuditActorTypeFilter"];
+                    /** @description Paperless document id. */
+                    document_id?: components["parameters"]["AuditDocumentIdFilter"];
+                    /** @description Comma-separated exact event types (at most 20). */
+                    event_type?: components["parameters"]["AuditEventTypeFilter"];
+                    outcome?: components["parameters"]["AuditOutcomeFilter"];
+                    /** @description Inclusive lower bound; RFC 3339 timestamp or YYYY-MM-DD (midnight UTC). */
+                    from?: components["parameters"]["AuditFromFilter"];
+                    /** @description Exclusive upper bound; RFC 3339 timestamp, or YYYY-MM-DD which includes that whole day (UTC). */
+                    to?: components["parameters"]["AuditToFilter"];
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -3242,6 +3427,7 @@ export interface paths {
                         "text/csv": string;
                     };
                 };
+                400: components["responses"]["BadRequest"];
                 401: components["responses"]["Unauthorized"];
                 403: components["responses"]["Forbidden"];
                 429: components["responses"]["TooManyRequests"];
@@ -3335,6 +3521,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/audit/retention/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description Estimate global retention counts in one read-only snapshot. No rows are reserved. Pass revision and as_of with the confirmation. */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Configured windows, reference time and estimated row counts */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["RetentionPreview"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/audit/retention/apply": {
         parameters: {
             query?: never;
@@ -3346,7 +3570,12 @@ export interface paths {
         put?: never;
         post: {
             parameters: {
-                query?: never;
+                query?: {
+                    /** @description Settings revision from the preview. A mismatch stops the operation before deletion. */
+                    expected_revision?: string;
+                    /** @description Reference time for all age cutoffs. Defaults to now and cannot be in the future. */
+                    as_of?: string;
+                };
                 header?: never;
                 path?: never;
                 cookie?: never;
@@ -3362,6 +3591,10 @@ export interface paths {
                         "application/json": components["schemas"]["RetentionResult"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                409: components["responses"]["Conflict"];
             };
         };
         delete?: never;
@@ -3761,6 +3994,8 @@ export interface components {
         Role: "viewer" | "reviewer" | "operator" | "admin" | "auditor";
         /** @enum {string} */
         Stage: "ocr" | "metadata" | "apply";
+        /** @description Enabled processing steps in execution order. An empty array suspends automatic processing. */
+        WorkflowStages: ("ocr" | "metadata")[];
         /** @enum {string} */
         ProcessingMode: "manual_review" | "auto_select_review" | "full_auto";
         /**
@@ -4195,6 +4430,7 @@ export interface components {
             /** @description Redacted failure detail. Never contains provider credentials. */
             error?: string;
         };
+        /** @description Model IDs are trimmed and case-sensitive. Each provider kind and capability pair has its own set of unique IDs. */
         ModelCatalogEntryInput: {
             provider_kind: components["schemas"]["AiProviderKind"];
             capability: components["schemas"]["ModelCapability"];
@@ -4365,7 +4601,10 @@ export interface components {
         };
         UiSettingsInput: {
             debug_console_enabled?: boolean;
-            /** Format: double */
+            /**
+             * Format: double
+             * @description Monthly alert threshold in USD. Zero and null disable alerts.
+             */
             monthly_cost_budget_usd?: number | null;
             cost_budget_warning_percent?: number;
         };
@@ -4417,7 +4656,15 @@ export interface components {
             mode?: "full" | "full_initial" | "delta" | "full_after_delta_error";
             /** Format: date-time */
             delta_cursor?: string | null;
-            synced_documents?: number;
+            /** @description Document summaries returned by this full or incremental scan. */
+            documents?: number;
+            tags?: number;
+            correspondents?: number;
+            document_types?: number;
+            /** @description Custom fields returned by the scan */
+            custom_fields?: number;
+            /** @description False when Paperless did not return a complete list and the previous custom field catalog was retained. */
+            custom_fields_synced?: boolean;
         } & {
             [key: string]: unknown;
         };
@@ -4725,11 +4972,29 @@ export interface components {
             action_key?: string | null;
             /** Format: int64 */
             count?: number | null;
+            /** @description Optional values for localizing blocked job, provider cooldown and quota alerts. */
+            details?: {
+                /** Format: int64 */
+                blocked_by_failed: number;
+                /** Format: int64 */
+                blocked_by_review: number;
+            } | {
+                providers: string[];
+            } | {
+                /** @enum {string} */
+                window: "hourly" | "daily";
+            };
         };
         DashboardLiveStatus: {
             /** Format: date-time */
             generated_at: string;
+            /**
+             * Format: uuid
+             * @description Settings revision used to render the workflow controls. Send as expected_revision when changing them.
+             */
+            workflow_revision?: string;
             workflow_mode: components["schemas"]["ProcessingMode"];
+            enabled_stages?: components["schemas"]["WorkflowStages"];
             autopilot_enabled: boolean;
             workflow_safety: components["schemas"]["WorkflowSafetyStatus"];
             selector: components["schemas"]["ServiceProcessingStatus"];
@@ -4743,8 +5008,35 @@ export interface components {
             recent_failures: components["schemas"]["DashboardLiveFailure"][];
             needs_attention: components["schemas"]["NeedsAttentionItem"][];
         };
+        BatchPreview: {
+            /** Format: uuid */
+            revision: string;
+            mode: components["schemas"]["ProcessingMode"];
+            paused: boolean;
+            dry_run: boolean;
+            enabled_stages: components["schemas"]["WorkflowStages"];
+            counts: {
+                missing_ocr: number;
+                full: number;
+                failed: number;
+            };
+        };
+        WorkflowPreview: {
+            /** Format: uuid */
+            revision: string;
+            mode: components["schemas"]["ProcessingMode"];
+            paused: boolean;
+            dry_run: boolean;
+            enabled_stages?: components["schemas"]["WorkflowStages"];
+            /** @description Currently eligible pending suggestions in the active archive. */
+            eligible_reviews: number;
+            /** @description Distinct documents among those suggestions. */
+            eligible_documents: number;
+        };
         UpdateWorkflowModeRequest: {
             mode: components["schemas"]["ProcessingMode"];
+            /** Format: uuid */
+            expected_revision?: string;
         };
         WorkflowSafetyStatus: {
             paused: boolean;
@@ -4755,6 +5047,8 @@ export interface components {
             daily_remaining?: number | null;
         };
         UpdateWorkflowControlsRequest: {
+            /** Format: uuid */
+            expected_revision?: string;
             paused?: boolean;
             dry_run?: boolean;
             hourly_document_limit?: number | null;
@@ -4792,9 +5086,11 @@ export interface components {
             month_start: string;
             /**
              * Format: double
-             * @description Null when no provider has token prices configured.
+             * @description Sum of priced requests this month. Null when no request can be priced.
              */
             month_to_date_cost_usd: number | null;
+            /** @description Monthly requests omitted from the price estimate. */
+            unpriced_request_count?: number;
             /** Format: double */
             percent_used: number | null;
             /** @enum {string} */
@@ -4809,8 +5105,13 @@ export interface components {
             output_tokens: number;
             /** Format: double */
             avg_duration_ms?: number | null;
-            /** Format: double */
+            /**
+             * Format: double
+             * @description Sum of priced calls or null if no call can be priced.
+             */
             estimated_cost_usd?: number | null;
+            /** @description Requests omitted from the cost estimate. */
+            unpriced_request_count?: number;
             /** Format: int64 */
             jobs_succeeded: number;
             /** Format: int64 */
@@ -4829,6 +5130,9 @@ export interface components {
             output_tokens: number;
             /** Format: double */
             avg_duration_ms?: number | null;
+            /** Format: double */
+            estimated_cost_usd?: number | null;
+            unpriced_request_count?: number;
         };
         StatisticsThroughputPoint: {
             /** Format: date-time */
@@ -4852,8 +5156,12 @@ export interface components {
             output_tokens: number;
             /** Format: double */
             avg_duration_ms?: number | null;
-            /** Format: double */
+            /**
+             * Format: double
+             * @description Sum of priced calls in this row across providers.
+             */
             estimated_cost_usd?: number | null;
+            unpriced_request_count?: number;
         };
         StatisticsResponse: {
             /** Format: date-time */
@@ -4871,6 +5179,8 @@ export interface components {
         };
         DocumentInventoryItem: {
             paperless_document_id?: number;
+            /** @description First unresolved enabled step from the current inventory status and completion tags, independent of selection rules. */
+            next_required_stage?: string | null;
             correspondent_id?: number | null;
             /** @description Name from the synced Paperless correspondents; null when unset or not synced. */
             correspondent_name?: string | null;
@@ -4933,8 +5243,38 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        ReviewPage: {
+            items: components["schemas"]["ReviewItem"][];
+            /** @description Cached names keyed by Paperless IDs referenced in the displayed patches. Missing IDs are omitted. */
+            catalog: {
+                tags: {
+                    [key: string]: string;
+                };
+                custom_fields: {
+                    [key: string]: string;
+                };
+            };
+            /** Format: int64 */
+            total: number;
+            /**
+             * Format: int64
+             * @description Actual zero-based start of this page
+             */
+            offset: number;
+            has_more: boolean;
+        };
         InventoryPage: {
+            enabled_stages?: components["schemas"]["WorkflowStages"];
+            /** Format: uuid */
+            workflow_revision?: string;
+            workflow_mode?: components["schemas"]["ProcessingMode"];
+            workflow_dry_run?: boolean;
             items: components["schemas"]["DocumentInventoryItem"][];
+            /**
+             * Format: int32
+             * @description Pass this value as before_id with the same filters. Null marks the last page.
+             */
+            next_before_id: number | null;
             /** Format: int64 */
             total: number;
             /** Format: int64 */
@@ -5017,6 +5357,32 @@ export interface components {
             broken_event_id?: string | null;
             broken_reason?: string | null;
         };
+        RetentionPreview: {
+            /** Format: uuid */
+            revision: string;
+            /** Format: date-time */
+            as_of: string;
+            audit_retention_days: number;
+            ai_artifact_retention_days: number;
+            runs_retention_days: number;
+            /** @description Estimated deletions for the whole installation. Each record counts once, including younger artifacts and usage records of expired runs. */
+            counts: {
+                /** Format: int64 */
+                audit_events: number;
+                /** Format: int64 */
+                ai_artifacts: number;
+                /** Format: int64 */
+                ocr_page_cache: number;
+                /** Format: int64 */
+                pipeline_runs: number;
+                /** Format: int64 */
+                provider_calls: number;
+                /** Format: int64 */
+                jobs: number;
+                /** Format: int64 */
+                dashboard_snapshots: number;
+            };
+        };
         RetentionResult: {
             /** Format: int64 */
             audit_events_deleted: number;
@@ -5061,6 +5427,14 @@ export interface components {
         };
         RecoveryStatusResponse: {
             older_than_seconds: number;
+            /** @description All candidates matching the recovery window, including those beyond the sample. */
+            counts?: {
+                /** Format: int64 */
+                stale_leases: number;
+                /** Format: int64 */
+                stuck_runs: number;
+            };
+            /** @description The oldest matching jobs and runs in a single sample. */
             items: components["schemas"]["RecoveryCandidate"][];
         };
         RecoveryActionResponse: {
@@ -5070,7 +5444,8 @@ export interface components {
         Prompt: {
             /** Format: uuid */
             id: string;
-            stage: components["schemas"]["Stage"];
+            /** @enum {string} */
+            stage: "ocr" | "metadata";
             name: string;
             version: number;
             content: string;
@@ -5080,6 +5455,11 @@ export interface components {
             experiment_group?: "A" | "B" | null;
             /** Format: date-time */
             created_at: string;
+        };
+        CreatePromptResponse: {
+            /** Format: uuid */
+            id: string;
+            prompt?: components["schemas"]["Prompt"];
         };
         PromptUsage: {
             /** Format: uuid */
@@ -5152,16 +5532,20 @@ export interface components {
             /** Format: int64 */
             candidates: number;
         };
+        /** @description Exact pending review IDs for this page. Send the same IDs to preview and confirm. Their count must be within the requested limit (default 500). Omit this field to select the newest pending reviews. */
+        ReviewAutoFixIds: string[];
         ReviewAutoFixRequest: {
             /**
              * Format: int64
              * @description Requested batch size; the runtime clamps values to the range 1 through 2000.
              */
             limit?: number | null;
+            ids?: components["schemas"]["ReviewAutoFixIds"];
         };
         ReviewAutoFixBulkRequest: {
             /** Format: int64 */
             limit?: number | null;
+            ids?: components["schemas"]["ReviewAutoFixIds"];
             /** @description Snapshot returned by auto-fix-preview */
             preview_token: string;
         };
@@ -5260,10 +5644,14 @@ export interface components {
         TestPromptRequest: {
             stage: components["schemas"]["Stage"];
             content: string;
+            /** @description Nonblank pasted text takes precedence over the document ID. Up to 20000 trimmed characters are prepared, of which at most 12000 (OCR) or 16000 (metadata) form the model excerpt. */
             sample_text?: string | null;
+            /** Format: int32 */
             paperless_document_id?: number | null;
             provider_name?: string | null;
             model?: string | null;
+            /** @description Supply the previous result's key to compare prompt versions on unchanged input. */
+            comparison_key?: string | null;
         };
         PaperlessNamedOption: {
             /** Format: int32 */
@@ -5290,6 +5678,8 @@ export interface components {
             created_at: string;
         };
         ReviewRetryOptions: {
+            /** @description Whether metadata processing is enabled for a replacement run. */
+            metadata_enabled: boolean;
             providers: components["schemas"]["RetryProviderOption"][];
             /** @description Provider the metadata stage uses today. */
             default_provider: string;
@@ -5375,6 +5765,12 @@ export interface components {
             unknown_field_count: number;
         };
         TestPromptResponse: {
+            /** @description Opaque identifier of the prepared sample, schema, provider, model and inference settings, excluding the prompt under test. */
+            comparison_key?: string;
+            /** @description Number of source characters used for the model excerpt. */
+            excerpt_chars?: number;
+            /** @description True when the sample is longer than the excerpt shown to the model. */
+            excerpt_truncated?: boolean;
             provider: string;
             model: string;
             stage: components["schemas"]["Stage"];
@@ -5446,9 +5842,8 @@ export interface components {
             /** Format: float */
             confidence?: number | null;
             reason?: string | null;
-            warnings: {
-                [key: string]: unknown;
-            }[];
+            /** @description Validation details preserved from the review. Entries can be messages, plain validation codes or tagged objects such as {"LowConfidence":{"actual":0.62,"threshold":0.9}}. */
+            warnings: unknown[];
         };
         DocumentChatSession: {
             /** Format: uuid */
@@ -5650,6 +6045,21 @@ export interface components {
         InventoryCorrespondent: string;
         /** @description Comma-separated Paperless document type ids and/or `none` (documents without a document type); any of them matches. At most 100 ids; any other value is rejected with 400. */
         InventoryDocumentType: string;
+        /** @description Username (case-insensitive), user UUID, or raw actor id such as an API token name. */
+        AuditActorFilter: string;
+        /** @description Exact actor type, e.g. user, api_token, worker, system. */
+        AuditActorTypeFilter: string;
+        /** @description Paperless document id. */
+        AuditDocumentIdFilter: number;
+        /** @description Comma-separated exact event types (at most 20). */
+        AuditEventTypeFilter: string;
+        AuditOutcomeFilter: string;
+        /** @description Inclusive lower bound; RFC 3339 timestamp or YYYY-MM-DD (midnight UTC). */
+        AuditFromFilter: string;
+        /** @description Exclusive upper bound; RFC 3339 timestamp, or YYYY-MM-DD which includes that whole day (UTC). */
+        AuditToFilter: string;
+        /** @description Settings revision from the batch preview or inventory. A stale value returns 409 before creating any runs. */
+        QueueRevision: string;
         /** @description Required for cookieSession authentication; omit when bearerToken is used. */
         ConditionalCsrfToken: string;
         /** @description CSRF token paired with the interactive pa_session cookie. */
@@ -5694,6 +6104,29 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Document type options */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PaperlessNamedOptionList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    listPaperlessCustomFields: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Custom field options */
             200: {
                 headers: {
                     [name: string]: unknown;

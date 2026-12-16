@@ -21,16 +21,17 @@ export function sanitizeConnectionDetail(detail: string) {
     .replace(/api[_-]?key["'\s:=]+[A-Za-z0-9._~+/=-]+/gi, 'api_key=[redacted]');
 }
 
-export function optionalNumber(value: string) {
-  if (value.trim() === '') return null;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-export function optionalPositiveInteger(value: string) {
-  if (value.trim() === '') return null;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+// Keep incomplete drafts distinct from clearing a price. Browser number
+// inputs can drop the comma in "0,05" or expose an incomplete "1e" as "".
+export function parseCost(value: string, budget = false): number | null | undefined {
+  const raw = value.trim().replace(',', '.');
+  if (!raw) return null;
+  if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw)) return undefined;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return undefined;
+  if (parsed === 0 && /[1-9]/.test(raw.split(/e/i)[0])) return undefined;
+  if (budget && (parsed === 0 || parsed > 1_000_000_000)) return undefined;
+  return parsed;
 }
 
 
@@ -41,59 +42,74 @@ export function splitTags(value: string) {
     .filter(Boolean);
 }
 
-export function serializeFieldMappings(mappings: RuntimeSettings['fields']['mappings']) {
-  return mappings
-    .map((mapping) =>
-      [
-        mapping.field_name,
-        mapping.enabled ? 'enabled' : 'disabled',
-        mapping.aliases.join('; '),
-        mapping.instructions ?? ''
-      ].join(' | ')
-    )
-    .join('\n');
-}
+type Mappings = RuntimeSettings['fields']['mappings'];
 
-export function parseFieldMappings(value: string): RuntimeSettings['fields']['mappings'] {
-  return value
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [fieldName, enabled = 'enabled', aliases = '', ...rest] = line.split('|');
-      const instructions = rest.join('|').trim();
-      return {
-        field_name: fieldName.trim(),
-        enabled: enabled.trim().toLowerCase() !== 'disabled',
-        aliases: aliases.split(';').map((alias) => alias.trim()).filter(Boolean),
-        instructions: instructions || null
-      };
-    })
-    .filter((mapping) => mapping.field_name);
+// Only pasted, new mappings use the legacy line format. Existing values stay
+// structured so pipes, semicolons and newlines survive a round trip.
+export function validateFieldMappings(mappings: Mappings, raw: string, t: TFunction) {
+  const names = new Set<string>();
+  const errors = mappings.map(({ field_name }) => {
+    const name = field_name.toLowerCase();
+    if (!name.trim()) return t('settings.mappings.required');
+    if (names.has(name)) return t('settings.mappings.duplicate', { name: field_name });
+    names.add(name);
+    return undefined;
+  });
+  const additions: Mappings = [];
+  let importError: string | undefined;
+  for (const [index, row] of raw.split('\n').entries()) {
+    if (!row.trim()) continue;
+    const [field, state, aliases = '', ...rest] = row.split('|');
+    const name = field.trim();
+    const flag = state?.trim().toLowerCase();
+    if (!name || (flag !== 'enabled' && flag !== 'disabled')) {
+      importError = t('settings.mappings.invalid_line', { line: index + 1 });
+      break;
+    }
+    if (names.has(name.toLowerCase())) {
+      importError = t('settings.mappings.duplicate', { name });
+      break;
+    }
+    names.add(name.toLowerCase());
+    additions.push({
+      field_name: name,
+      enabled: flag === 'enabled',
+      aliases: aliases.split(';').map((alias) => alias.trim()).filter(Boolean),
+      instructions: rest.join('|').trim() || null
+    });
+  }
+  return { errors, importError, additions: importError ? [] : additions };
 }
-
 export function formatModelSize(sizeBytes: number | null | undefined, t?: TFunction) {
   if (!sizeBytes || sizeBytes <= 0) return t ? t('settings.ollama.unknown_size') : 'unknown size';
   return `${(sizeBytes / 1024 ** 3).toFixed(sizeBytes >= 10 * 1024 ** 3 ? 1 : 2)} GB`;
 }
 
-export function usageTierLabel(tier: ModelUsageTier): string {
-  switch (tier) {
-    case 'low':
-      return 'Low';
-    case 'medium':
-      return 'Medium';
-    case 'high':
-      return 'High';
-    case 'extra_high':
-      return 'Extra High';
-  }
+export function usageTierLabel(tier: ModelUsageTier, t: TFunction): string {
+  return tier === 'extra_high' ? t('settings.catalog.extra_high') : t(`settings.tuning.reasoning.${tier}`);
 }
 
-export function catalogEntryLabel(entry: ModelCatalogEntry): string {
-  const parts = [entry.label || entry.model_id];
+export function validateCatalog(entries: ModelCatalogEntry[], t: TFunction) {
+  const first = new Map<string, number>();
+  const errors = new Map<number, string>();
+  entries.forEach(({ provider_kind, capability, model_id }, index) => {
+    const id = model_id.trim();
+    if (!id) {
+      errors.set(index, t('settings.catalog.required'));
+      return;
+    }
+    const key = `${provider_kind}:${capability}:${id}`;
+    const row = first.get(key);
+    if (row == null) first.set(key, index + 1);
+    else errors.set(index, t('settings.catalog.duplicate', { row }));
+  });
+  return errors;
+}
+
+function catalogEntryLabel(entry: ModelCatalogEntry, t: TFunction): string {
+  const parts = [entry.label || entry.model_id.trim()];
   if (entry.recommended) parts.push('★');
-  if (entry.usage_tier) parts.push(usageTierLabel(entry.usage_tier));
+  if (entry.usage_tier) parts.push(usageTierLabel(entry.usage_tier, t));
   if (entry.context) parts.push(entry.context);
   return parts.join(' · ');
 }
@@ -113,12 +129,15 @@ export function catalogModelOptions(
   // The editable settings catalog is the source of truth. Fall back to the
   // static modelCatalog.ts only when the settings catalog has no entry for
   // this provider kind + capability (so the dropdown is never empty).
-  const entries = catalogEntries.filter(
-    (entry) => entry.provider_kind === provider.kind && entry.capability === capability
-  );
+  const entries = new Map<string, ModelCatalogEntry>();
+  for (const entry of catalogEntries) {
+    if (entry.provider_kind !== provider.kind || entry.capability !== capability) continue;
+    const id = entry.model_id.trim();
+    if (id && !entries.has(id)) entries.set(id, entry);
+  }
   const base =
-    entries.length > 0
-      ? entries.map((entry) => ({ value: entry.model_id, label: catalogEntryLabel(entry) }))
+    entries.size > 0
+      ? Array.from(entries, ([value, entry]) => ({ value, label: catalogEntryLabel(entry, t) }))
       : modelOptions(provider, capability, value).map((option) => ({
           value: option.value,
           label: modelOptionLabel(option)
@@ -129,7 +148,7 @@ export function catalogModelOptions(
     }
     return base;
   }
-  const liveNames = new Set(syncedModels.map((model) => model.name));
+  const liveNames = new Set(syncedModels.map((model) => model.name.trim()).filter(Boolean));
   const baseValues = new Set(base.map((option) => option.value));
   const merged = base.map((option) => ({
     value: option.value,
@@ -137,9 +156,9 @@ export function catalogModelOptions(
       ? option.label
       : `${option.label} · ⚠ ${t('settings.ollama.not_listed')}`
   }));
-  for (const model of syncedModels) {
-    if (!baseValues.has(model.name)) {
-      merged.push({ value: model.name, label: model.name });
+  for (const name of liveNames) {
+    if (!baseValues.has(name)) {
+      merged.push({ value: name, label: name });
     }
   }
   if (value && !baseValues.has(value) && !liveNames.has(value)) {
