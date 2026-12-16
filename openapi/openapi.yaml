@@ -3368,6 +3368,8 @@ paths:
   /api/workflow/preview:
     get:
       x-archivist-permission: write_settings
+      operationId: previewWorkflow
+      summary: Preview pending reviews eligible for full autopilot
       security:
         - cookieSession: []
       parameters:
@@ -3900,6 +3902,7 @@ paths:
   /api/batches/preview:
     get:
       x-archivist-permission: write_batches
+      operationId: previewBatches
       summary: Preview matching documents for manual batches
       description: >-
         Uses the local inventory and current settings. Counts are a snapshot
@@ -4569,6 +4572,8 @@ paths:
   /api/audit/retention/preview:
     get:
       x-archivist-permission: write_settings
+      operationId: previewRetention
+      summary: Preview global retention counts by category before deletion
       security:
         - cookieSession: []
       description: >-

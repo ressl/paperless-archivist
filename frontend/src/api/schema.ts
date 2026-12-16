@@ -1333,30 +1333,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get: {
-            parameters: {
-                query?: {
-                    /** @description Comma-separated processing steps (ocr,metadata) to preview an unsaved selection. Omit for saved steps or pass an empty string to preview none. */
-                    stages?: string;
-                };
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Snapshot of current controls and pending suggestions eligible for full autopilot. No work is claimed. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["WorkflowPreview"];
-                    };
-                };
-                400: components["responses"]["BadRequest"];
-            };
-        };
+        /** Preview pending reviews eligible for full autopilot */
+        get: operations["previewWorkflow"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2269,29 +2247,7 @@ export interface paths {
          * Preview matching documents for manual batches
          * @description Uses the local inventory and current settings. Counts are a snapshot and no work is reserved. Pass revision as expected_revision when queueing.
          */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Current workflow and number of candidates per action */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["BatchPreview"];
-                    };
-                };
-                401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-                500: components["responses"]["InternalServerError"];
-            };
-        };
+        get: operations["previewBatches"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3528,29 +3484,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** @description Estimate global retention counts in one read-only snapshot. No rows are reserved. Pass revision and as_of with the confirmation. */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Configured windows, reference time and estimated row counts */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["RetentionPreview"];
-                    };
-                };
-                401: components["responses"]["Unauthorized"];
-                403: components["responses"]["Forbidden"];
-            };
-        };
+        /**
+         * Preview global retention counts by category before deletion
+         * @description Estimate global retention counts in one read-only snapshot. No rows are reserved. Pass revision and as_of with the confirmation.
+         */
+        get: operations["previewRetention"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6140,6 +6078,53 @@ export interface operations {
             500: components["responses"]["InternalServerError"];
         };
     };
+    previewWorkflow: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated processing steps (ocr,metadata) to preview an unsaved selection. Omit for saved steps or pass an empty string to preview none. */
+                stages?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot of current controls and pending suggestions eligible for full autopilot. No work is claimed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkflowPreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+        };
+    };
+    previewBatches: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current workflow and number of candidates per action */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BatchPreview"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
     getReviewRetryOptions: {
         parameters: {
             query?: never;
@@ -6259,6 +6244,28 @@ export interface operations {
             409: components["responses"]["NotConfigured"];
             500: components["responses"]["InternalServerError"];
             502: components["responses"]["BadGateway"];
+        };
+    };
+    previewRetention: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configured windows, reference time and estimated row counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetentionPreview"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
         };
     };
 }
