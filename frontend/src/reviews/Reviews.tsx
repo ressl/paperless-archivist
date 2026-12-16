@@ -1,6 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Check, ChevronDown, ListChecks, RefreshCw, Save, Wrench, X } from 'lucide-react';
-import { api, isApiError, ReviewItem, Stage, type PaperlessNamedOption } from '../api/client';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, Check, ChevronDown, ChevronLeft, ChevronRight, ListChecks, RefreshCw, Save, Wrench, X } from 'lucide-react';
+import { api, isApiError, ReviewItem, Stage, type PaperlessNamedOption, type ReviewPage } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
 import { localizedErrorMessage, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
@@ -8,7 +8,11 @@ import { EmptyState, ErrorState, LoadingState } from '../lib/states';
 import { stageLabel } from '../lib/format';
 import { DebugContextDetails } from '../lib/DebugContextDetails';
 import { SearchableSelect } from '../lib/SearchableSelect';
+import { replaceLocation, routePath } from '../lib/router';
+import { useUnsavedChangesGuard } from '../lib/unsavedChanges';
 import { useResource } from '../lib/useResource';
+import { confidenceLabel, validationWarnings } from '../lib/validationWarnings';
+import { ReviewDetails } from './ReviewDetails';
 import {
   RetryReviewDialog,
   ReviewPreview,
@@ -35,10 +39,10 @@ export type ReviewEditState = {
   created?: string;
 };
 
-// One Load-More step. The backend clamps `limit` to 500, so beyond that we cannot
-// reach further pending items without a paginated (offset) endpoint.
+// Grow a selection in steps of 100, but keep at most 500 cards mounted.
 const REVIEW_PAGE_SIZE = 100;
 const REVIEW_MAX_LIMIT = 500;
+const EMPTY_REVIEWS: ReviewItem[] = [];
 // Keep each decision request within the backend's batch safety limit (#455).
 const REVIEW_BATCH_SIZE = 100;
 
@@ -47,14 +51,32 @@ function reviewAnchorId(id: string): string {
   return `review-${id}`;
 }
 
-async function submitReview<T>(action: () => Promise<T>, refresh: () => Promise<void>): Promise<T> {
-  let result: T;
+// Keep form values on their original keyed cards, including drafts displaced
+// by new arrivals during a refresh. Typing doesn't re-render the whole page.
+function useTrackedReviews() {
+  const [items, setItems] = useState<ReadonlyMap<string, ReviewItem>>(() => new Map());
+  const track = useCallback((item: ReviewItem) => {
+    setItems((current) => new Map(current).set(item.id, item));
+    return () => setItems((current) => {
+      const next = new Map(current);
+      next.delete(item.id);
+      return next;
+    });
+  }, []);
+  return [items, track] as const;
+}
+
+async function refreshOnConflict<T>(action: () => Promise<T>, refresh: () => Promise<void>): Promise<T> {
   try {
-    result = await action();
+    return await action();
   } catch (err) {
     if (isApiError(err) && err.status === 409) await refresh();
     throw err;
   }
+}
+
+async function submitReview<T>(action: () => Promise<T>, refresh: () => Promise<void>): Promise<T> {
+  const result = await refreshOnConflict(action, refresh);
   await refresh();
   return result;
 }
@@ -62,7 +84,7 @@ async function submitReview<T>(action: () => Promise<T>, refresh: () => Promise<
 export function Reviews({
   setError,
   setSuccess,
-  focusReviewId
+  focusReviewId: linkedId
 }: {
   setError: (error: string | null) => void;
   setSuccess: (message: string | null) => void;
@@ -70,21 +92,18 @@ export function Reviews({
   focusReviewId?: string;
 }) {
   const { t } = useI18n();
-  const [items, setItems] = useState<ReviewItem[]>([]);
-  const [total, setTotal] = useState(0);
-  const [serverHasMore, setServerHasMore] = useState(false);
+  const focusReviewId = linkedId?.toLowerCase();
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [limit, setLimit] = useState(REVIEW_PAGE_SIZE);
-  const [loaded, setLoaded] = useState(false);
-  // #429: distinguish "loading", "empty queue" and "could not load".
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [moving, setMoving] = useState(false);
+  const [stale, setStale] = useState(false);
+  const requested = useRef({ limit: REVIEW_PAGE_SIZE, offset: 0 });
+  const findDraft = useRef<string | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const { confirm, dialog: confirmDialog } = useConfirm();
-  // #419: monotonic request id. Card actions, "Load more" and batch actions
-  // all reload; only the newest response may replace the list, so a slower,
-  // older response can never resurrect an item that was just decided.
-  const requestIdRef = useRef(0);
+  const [draftIds, trackDraft] = useTrackedReviews();
+  const [savingIds, trackSaving] = useTrackedReviews();
+  useUnsavedChangesGuard(draftIds.size > 0);
   // #420: names for the id-based edit fields. Optional: without them (e.g.
   // no permission / not synced yet) the fields fall back to numeric input.
   const metadataResource = useResource<ReviewMetadataOptions | null>(
@@ -107,41 +126,47 @@ export function Reviews({
   const [helpOpen, setHelpOpen] = useState(false);
   const [retryId, setRetryId] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    const requestId = ++requestIdRef.current;
-    setLoading(true);
-    try {
-      const data = await api.reviews(limit);
-      if (requestId !== requestIdRef.current) return;
-      setItems(data.items);
-      setTotal(data.total);
-      setServerHasMore(data.has_more);
-      setLoadError(null);
-      setLoaded(true);
-      // #418: a selection may only reference items that are still pending in
-      // the freshly loaded list; decided/removed ids are dropped here.
+  // A reload supersedes the previous request, including a slow "Load more".
+  // Keep the requested window separate from the last successful response so a
+  // failed page change never relabels the cards currently on screen.
+  const queue = useResource(async (signal) => {
+    const { limit, offset } = requested.current;
+    const located = findDraft.current;
+    const focusId = located ?? (focusReviewId && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(focusReviewId)
+      ? focusReviewId : undefined);
+    const result = await api.reviews(limit, { offset, focusId, signal });
+    return { ...result, limit, located };
+  }, [focusReviewId], {
+    onSuccess(data) {
+      findDraft.current = null;
+      requested.current = { limit: data.limit, offset: data.offset ?? 0 };
+      setStale(false);
+      setMoving(false);
       const loadedIds = new Set(data.items.map((item) => item.id));
       setSelected((current) => {
         const next = current.filter((id) => loadedIds.has(id));
         return next.length === current.length ? current : next;
       });
-    } catch (err) {
-      if (requestId !== requestIdRef.current) return;
-      setLoadError(localizedErrorMessage(err, t));
-    } finally {
-      if (requestId === requestIdRef.current) setLoading(false);
-    }
-  }, [limit, t]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+    },
+    onError: () => setStale(true)
+  });
+  const { loading, reload: load, data } = queue;
+  const loaded = data !== undefined;
+  const items = data?.items ?? EMPTY_REVIEWS;
+  const total = data?.total ?? 0;
+  const limit = data?.limit ?? REVIEW_PAGE_SIZE;
+  const offset = data?.offset ?? 0;
+  const loadError = queue.error == null ? null : localizedErrorMessage(queue.error, t);
 
   // Deep link: once the queue has loaded, bring the linked review into view
   // and move focus to it (once per id, so reloads don't steal focus).
   const focusedOnce = useRef<string | null>(null);
   useEffect(() => {
-    if (!loaded || !focusReviewId || focusedOnce.current === focusReviewId) return;
+    if (!focusReviewId) {
+      focusedOnce.current = null;
+      return;
+    }
+    if (!loaded || focusedOnce.current === focusReviewId) return;
     const card = document.getElementById(reviewAnchorId(focusReviewId));
     if (!card) return;
     focusedOnce.current = focusReviewId;
@@ -150,19 +175,57 @@ export function Reviews({
   }, [loaded, focusReviewId, items]);
   const focusMissing = loaded && Boolean(focusReviewId) && !items.some((item) => item.id === focusReviewId);
 
-  // The server reports whether more pending items exist beyond this page; we can
-  // only keep loading until we hit the backend's hard cap on `limit`.
-  const hasMore = serverHasMore && limit < REVIEW_MAX_LIMIT;
-  const loadMore = useCallback(() => {
-    setLimit((current) => Math.min(current + REVIEW_PAGE_SIZE, REVIEW_MAX_LIMIT));
-  }, []);
+  const paginated = data?.offset !== undefined && (offset > 0 || data.has_more);
+  const canGrow = offset === 0 && data?.has_more && limit < REVIEW_MAX_LIMIT;
+  const autoFixLabel = t(paginated ? 'review.auto_fix_page' : 'review.auto_fix_all');
 
   // Selection as rendered: only ids that are visible right now (#418).
-  const visibleSelected = useMemo(() => {
-    const visibleIds = new Set(items.map((item) => item.id));
-    return selected.filter((id) => visibleIds.has(id));
-  }, [items, selected]);
+  const visibleIds = useMemo(() => new Set(items.map((item) => item.id)), [items]);
+  const visibleSelected = selected.filter((id) => visibleIds.has(id));
+  const cards = useMemo(() => {
+    const displaced = Array.from(draftIds.values()).filter((item) => !visibleIds.has(item.id));
+    return displaced.length ? [...displaced, ...items] : items;
+  }, [items, draftIds, visibleIds]);
   const allSelected = items.length > 0 && visibleSelected.length === items.length;
+  const firstDraft = cards.find((item) => draftIds.has(item.id));
+  const protectedDocuments = new Set(
+    cards.filter((item) => draftIds.has(item.id) || savingIds.has(item.id)).map((item) => item.paperless_document_id)
+  );
+  // A decision can succeed even when reloading the queue fails. Wait for a
+  // fresh list before offering another decision on those stale cards.
+  const queueLocked = busy || stale || moving;
+  const bulkLocked = queueLocked || savingIds.size > 0;
+  const batchDisabled = bulkLocked || visibleSelected.length === 0 || visibleSelected.some((id) => draftIds.has(id));
+  const pagingDisabled = bulkLocked || loading || Boolean(firstDraft);
+
+  const locateDraft = useCallback((id: string) => {
+    findDraft.current = id;
+    setMoving(true);
+    setSelected([]);
+    void load();
+  }, [load]);
+
+  function movePage(nextOffset: number) {
+    if (pagingDisabled) return;
+    setMoving(true);
+    setSelected([]);
+    setActiveId(null);
+    heading.current?.scrollIntoView?.({ block: 'start' });
+    heading.current?.focus({ preventScroll: true });
+    requested.current = { limit, offset: Math.max(0, nextOffset) };
+    if (focusReviewId) {
+      // Dropping the detail segment triggers the resource's own reload.
+      replaceLocation(routePath('reviews'));
+    } else {
+      void load();
+    }
+  }
+
+  function loadMore() {
+    if (pagingDisabled || !canGrow) return;
+    requested.current = { limit: Math.min(limit + REVIEW_PAGE_SIZE, REVIEW_MAX_LIMIT), offset: 0 };
+    void load();
+  }
 
   const toggleSelected = useCallback((id: string) => {
     setSelected((current) => current.includes(id) ? current.filter((item) => item !== id) : [...current, id]);
@@ -180,7 +243,7 @@ export function Reviews({
 
   const batch = async (decision: 'approve' | 'reject') => {
     const ids = visibleSelected;
-    if (ids.length === 0) return;
+    if (batchDisabled) return;
     // #417: batch decisions write to Paperless (approve) or discard AI work
     // (reject) for every selected item, so confirm with the exact count.
     const approve = decision === 'approve';
@@ -215,12 +278,13 @@ export function Reviews({
   };
 
   const autoFixAll = async () => {
-    if (items.length === 0) return;
+    if (bulkLocked || firstDraft || items.length === 0) return;
     // Run the preview INSIDE the error wrapper. Previously it was awaited
     // before run(), so a failed preview escaped as an unhandled rejection —
     // no banner, no busy reset, the button just did nothing. (#266)
     await run(setBusy, setError, async () => {
-      const preview = await api.autoFixReviewPreview(items.length);
+      const ids = items.map((item) => item.id);
+      const preview = await refreshOnConflict(() => api.autoFixReviewPreview(ids.length, ids), load);
       const count = preview.would_apply + preview.would_reject;
       const skipped = preview.skipped ? t('review.auto_fix_skipped', { count: preview.skipped }) : '';
       if (count === 0) {
@@ -230,7 +294,7 @@ export function Reviews({
       const confirmed = await confirm({
         title: t('review.auto_fix_confirm_title', { count }),
         description: t('review.auto_fix_confirm', { count }),
-        confirmLabel: t('review.auto_fix_all'),
+        confirmLabel: autoFixLabel,
         details: [
           t('review.auto_fix_confirm_breakdown', { apply: preview.would_apply, reject: preview.would_reject }),
           skipped
@@ -238,7 +302,7 @@ export function Reviews({
       });
       if (!confirmed) return;
       const result = await submitReview(
-        () => api.autoFixReviewBulk(preview.total_pending, preview.preview_token),
+        () => api.autoFixReviewBulk(preview.total_pending, preview.preview_token, ids),
         load
       );
       setSelected([]);
@@ -259,6 +323,10 @@ export function Reviews({
     card?.scrollIntoView?.({ block: 'nearest' });
     card?.focus();
   }, []);
+
+  useEffect(() => {
+    if (data?.located) focusCard(data.located);
+  }, [data, focusCard]);
 
   // #445: j/k move between cards, a/r/e act on the current card (through the
   // card's own buttons, so busy guards and error handling stay identical), ?
@@ -320,32 +388,52 @@ export function Reviews({
     [onItemDecided, setError, setSuccess, t]
   );
 
+  const pager = paginated && (
+    <div className="review-pager">
+      <button type="button" disabled={pagingDisabled || offset === 0} onClick={() => movePage(offset - limit)}>
+        <ChevronLeft size={16} /> {t('review.newer')}
+      </button>
+      <span className="field-hint">
+        {t('reviews.range', { first: offset + 1, last: offset + items.length, total })}
+      </span>
+      <button type="button" disabled={pagingDisabled || !data.has_more} onClick={() => movePage(offset + items.length)}>
+        {t('review.older')} <ChevronRight size={16} />
+      </button>
+    </div>
+  );
+
   return (
     <section className="page reviews-page">
       <header className="page-header">
-        <h2 id="review-heading">{t('review.title')}</h2>
+        <h2 id="review-heading" tabIndex={-1} ref={heading}>{t('review.title')}</h2>
         <ShortcutHelpButton onClick={() => setHelpOpen(true)} t={t} />
       </header>
       {items.length > 0 && (
         <div className="toolbar review-toolbar" role="group" aria-labelledby="review-heading">
-          <button disabled={items.length === 0} onClick={() => setSelected(allSelected ? [] : items.map((item) => item.id))}>
+          <button disabled={queueLocked} onClick={() => setSelected(allSelected ? [] : items.map((item) => item.id))}>
             <ListChecks size={16} /> {allSelected ? t('review.clear_selection') : t('review.select_all')}
           </button>
-          <button className="review-batch" disabled={busy || visibleSelected.length === 0} onClick={() => void batch('approve')}>
+          <button className="review-batch" disabled={batchDisabled} onClick={() => void batch('approve')}>
             <Check size={16} /> {t('review.approve_selected')}
           </button>
-          <button className="review-batch" disabled={busy || visibleSelected.length === 0} onClick={() => void batch('reject')}>
+          <button className="review-batch" disabled={batchDisabled} onClick={() => void batch('reject')}>
             <X size={16} /> {t('review.reject_selected')}
           </button>
-          <button disabled={busy || items.length === 0} onClick={() => void autoFixAll()} title={t('review.auto_fix_all')}>
-            <Wrench size={16} /> {t('review.auto_fix_all')}
+          <button disabled={bulkLocked || Boolean(firstDraft)} onClick={() => void autoFixAll()} title={autoFixLabel}>
+            <Wrench size={16} /> {autoFixLabel}
           </button>
-          <small className="field-hint">{t('reviews.count', { shown: items.length, total })}</small>
+          {!paginated && <small className="field-hint">{t('reviews.count', { shown: items.length, total })}</small>}
           {visibleSelected.length > 0 && (
             <small className="field-hint">{t('review.selected_count', { count: visibleSelected.length })}</small>
           )}
+          {firstDraft && (
+            <button className="link-button" onClick={() => focusCard(firstDraft.id)}>
+              {t('review.go_to_draft', { count: draftIds.size })}
+            </button>
+          )}
         </div>
       )}
+      {pager}
       {focusMissing && (
         <p className="field-hint" role="status">
           {t('review.deep_link_missing')}
@@ -355,16 +443,23 @@ export function Reviews({
         <ErrorState title={t('review.load_error')} detail={loadError} onRetry={() => void load()} />
       )}
       {items.length === 0 && loading && <LoadingState label={t('review.loading')} />}
-      {items.length === 0 && !loading && !loadError && <EmptyState message={t('review.empty')} />}
-      {items.length > 0 && (
+      {cards.length === 0 && !loading && !loadError && <EmptyState message={t('review.empty')} />}
+      {cards.length > 0 && (
         <div className="review-list" aria-busy={loading}>
-          {items.map((item) => (
+          {cards.map((item) => (
             <ReviewCardMemo
               key={item.id}
               item={item}
+              catalog={data?.catalog}
+              displaced={!visibleIds.has(item.id) ? data?.located === item.id ? 'missing' : 'moved' : null}
+              onLocate={locateDraft}
               selected={selected.includes(item.id)}
               focused={item.id === focusReviewId}
               active={item.id === activeId}
+              queueLocked={queueLocked}
+              retryLocked={protectedDocuments.has(item.paperless_document_id)}
+              trackDraft={trackDraft}
+              trackSaving={trackSaving}
               metadataOptions={metadataOptions}
               onSelect={toggleSelected}
               onDecided={onItemDecided}
@@ -377,13 +472,14 @@ export function Reviews({
           ))}
         </div>
       )}
-      {hasMore && (
+      {canGrow && (
         <div className="toolbar">
-          <button disabled={busy} onClick={loadMore}>
+          <button disabled={pagingDisabled} onClick={loadMore}>
             <ChevronDown size={16} /> {t('inventory.load_more')}
           </button>
         </div>
       )}
+      {items.length > 10 && pager}
       {confirmDialog}
       {helpOpen && <ShortcutHelpDialog onClose={closeHelp} t={t} />}
       {retryId && <RetryReviewDialog reviewId={retryId} onClose={closeRetry} onRetried={onRetried} t={t} />}
@@ -393,10 +489,17 @@ export function Reviews({
 
 type ReviewCardProps = {
   item: ReviewItem;
+  catalog?: ReviewPage['catalog'];
+  displaced: 'moved' | 'missing' | null;
+  onLocate: (id: string) => void;
   selected: boolean;
   focused: boolean;
   /** Current card of the keyboard triage (#445). */
   active: boolean;
+  queueLocked: boolean;
+  retryLocked: boolean;
+  trackDraft: (item: ReviewItem) => () => void;
+  trackSaving: (item: ReviewItem) => () => void;
   metadataOptions: ReviewMetadataOptions | null;
   onSelect: (id: string) => void;
   onDecided: (id: string) => Promise<void>;
@@ -409,9 +512,16 @@ type ReviewCardProps = {
 
 function ReviewCard({
   item,
+  catalog,
+  displaced,
+  onLocate,
   selected,
   focused,
   active,
+  queueLocked,
+  retryLocked,
+  trackDraft,
+  trackSaving,
   metadataOptions,
   onSelect,
   onDecided,
@@ -428,7 +538,8 @@ function ReviewCard({
     ? { ...originalMetadata, suggested_name: undefined, suggested_date: undefined }
     : originalMetadata;
   const [edit, setEdit] = useState<ReviewEditState>(() => reviewEditStateFromPatch(patch));
-  const [busy, setBusy] = useState(false);
+  const [saving, setBusy] = useState(false);
+  const busy = saving || queueLocked || Boolean(displaced);
   const [resolution, setResolution] = useState<{ current_fields: Record<string, unknown>; resolution_token: string } | null>(null);
   useEffect(() => { setResolution(null); }, [item.id, item.conflicted_at]);
 
@@ -462,9 +573,12 @@ function ReviewCard({
     }
     await run(setBusy, setError, async () => {
       await submitReview(
-        () => resolution
-          ? api.editReview(item.id, editedPatch, resolution.resolution_token)
-          : api.editReview(item.id, editedPatch),
+        async () => {
+          if (resolution) await api.editReview(item.id, editedPatch, resolution.resolution_token);
+          else await api.editReview(item.id, editedPatch);
+          // A successful edit leaves the pending queue by design.
+          setEdit(reviewEditStateFromPatch(patch));
+        },
         () => onDecided(item.id)
       );
     }, t);
@@ -494,13 +608,15 @@ function ReviewCard({
 
   const handleSelect = useCallback(() => onSelect(item.id), [onSelect, item.id]);
 
-  const warnings = reviewWarnings(item.validation_warnings);
+  const { messages: warnings } = validationWarnings(item.validation_warnings, t, formatPercent);
   const conflictFields = Array.isArray(item.conflict_fields)
     ? item.conflict_fields.filter((field): field is string => typeof field === 'string' && field.length > 0)
     : [];
-  const rows = standardMetadataRows(item.stage, patch, metadata, t);
+  const rows = standardMetadataRows(item.stage, patch, metadata, t, metadataOptions);
   const original = reviewEditStateFromPatch(patch);
   const hasEdits = (Object.keys(edit) as (keyof ReviewEditState)[]).some((field) => edit[field] !== original[field]);
+  useLayoutEffect(() => hasEdits ? trackDraft(item) : undefined, [hasEdits, item, trackDraft]);
+  useLayoutEffect(() => saving ? trackSaving(item) : undefined, [saving, item, trackSaving]);
 
   return (
     <article
@@ -512,7 +628,7 @@ function ReviewCard({
     >
       <header>
         <label className="inline">
-          <input type="checkbox" checked={selected} onChange={handleSelect} />
+          <input type="checkbox" checked={selected} disabled={busy} onChange={handleSelect} />
           <span>
             <strong>{item.paperless_title || t('review.document', { id: item.paperless_document_id })}</strong>
             <span className="review-document-meta">
@@ -526,6 +642,17 @@ function ReviewCard({
       <ReviewPreview reviewId={item.id} documentId={item.paperless_document_id} t={t} />
 
       <div className="review-content">
+        {displaced && (
+          <div className="review-conflict">
+            <AlertTriangle size={18} />
+            <div>
+              <p role="status">{t(displaced === 'missing' ? 'review.draft_missing' : 'review.draft_moved')}</p>
+              <button disabled={saving || queueLocked} onClick={() => onLocate(item.id)}>
+                {t('review.find_draft')}
+              </button>
+            </div>
+          </div>
+        )}
         {conflictFields.length > 0 && (
           <div className="review-conflict" role="alert">
             <AlertTriangle size={18} />
@@ -548,17 +675,20 @@ function ReviewCard({
               <div className={`metadata-review-row ${row.lowConfidence ? 'low-confidence' : ''}`} key={row.field}>
                 <div>
                   <strong>{row.label}</strong>
-                  <small>{t('review.current', { value: row.current ?? t('generic.empty') })}</small>
+                  {row.current !== undefined && <small>{t('review.current', { value: row.current })}</small>}
                 </div>
                 <div>
                   <span>{t('review.suggestion', { value: row.suggested ?? t('generic.empty') })}</span>
-                  {row.confidence !== null && <small>{t('review.confidence', { value: formatPercent(row.confidence) })}</small>}
+                  {row.confidence !== null && (
+                    <small>{t('review.confidence', { value: confidenceLabel(row.confidence, formatPercent) })}</small>
+                  )}
                   {row.evidence && <small>{t('review.evidence', { value: row.evidence })}</small>}
                 </div>
                 {row.editableKey && (row.editableKey === 'correspondent' || row.editableKey === 'document_type') && metadataOptions ? (
                   // #420: pick by name, send the Paperless id.
                   <div data-review-edit>
                     <SearchableSelect
+                      disabled={busy}
                       label={t('review.edit_field', { field: row.label })}
                       options={metadataOptions[row.editableKey]}
                       value={parseReviewId(edit[row.editableKey])}
@@ -573,6 +703,8 @@ function ReviewCard({
                   <label data-review-edit>
                     {t('review.edit')}
                     <input
+                      disabled={busy && !displaced}
+                      readOnly={Boolean(displaced)}
                       aria-label={t('review.edit_field', { field: row.label })}
                       type={row.editableKey === 'created' ? 'date' : 'text'}
                       value={edit[row.editableKey] ?? ''}
@@ -589,10 +721,12 @@ function ReviewCard({
           </div>
         )}
 
+        <ReviewDetails patch={patch} catalog={catalog} />
+
         {warnings.length > 0 && (
           <div className="review-warnings">
             {warnings.map((warning) => (
-              <span key={warning}><AlertTriangle size={14} /> {warning}</span>
+              <span key={warning}><AlertTriangle size={14} aria-hidden="true" /> {warning}</span>
             ))}
           </div>
         )}
@@ -603,11 +737,21 @@ function ReviewCard({
           <summary>{t('review.raw_patch')}</summary>
           <pre>{JSON.stringify(item.edited_patch ?? item.suggested_patch, null, 2)}</pre>
         </details>
-        {hasEdits && <p className="review-unsaved" role="status">{t('review.unsaved', { action: t('review.apply_edited') })}</p>}
+        {hasEdits && (
+          <div className="review-unsaved">
+            {!displaced && <span role="status">{t('review.unsaved', { action: t('review.apply_edited') })}</span>}
+            <button type="button" className="secondary-button" disabled={saving || queueLocked} onClick={() => {
+              setEdit(original);
+              document.getElementById(reviewAnchorId(item.id))?.querySelector<HTMLInputElement>('[data-review-edit] input')?.focus();
+            }}>
+              {t('review.reset_edits')}
+            </button>
+          </div>
+        )}
       </div>
 
       <footer>
-        <button className={hasEdits ? undefined : 'primary-button'} title={t('review.approve')} disabled={busy || (conflictFields.length > 0 && !resolution)} onClick={approve} data-review-action="approve" aria-keyshortcuts="a">
+        <button className={hasEdits ? undefined : 'primary-button'} title={t('review.approve')} disabled={busy || hasEdits || (conflictFields.length > 0 && !resolution)} onClick={approve} data-review-action="approve" aria-keyshortcuts="a">
           <Check size={16} /> {t('review.approve')}
         </button>
         {patch && Object.keys(edit).length > 0 && (
@@ -617,7 +761,7 @@ function ReviewCard({
         )}
         <button
           title={t('review.auto_fix_one')}
-          disabled={busy || item.edited_patch != null || item.conflicted_at != null ||
+          disabled={busy || hasEdits || item.edited_patch != null || item.conflicted_at != null ||
             patch?.archivist_new_objects != null || patch?.standard_metadata?.consensus_disagreed === true ||
             typeof patch?.correspondent === 'string' ||
             typeof patch?.document_type === 'string'}
@@ -626,11 +770,11 @@ function ReviewCard({
           <Wrench size={16} /> {t('review.auto_fix_one')}
         </button>
         {item.stage === 'metadata' && (
-          <button title={t('review.retry.button')} disabled={busy} onClick={() => onRetry(item.id)}>
+          <button title={t('review.retry.button')} disabled={busy || hasEdits || retryLocked} onClick={() => onRetry(item.id)}>
             <RefreshCw size={16} /> {t('review.retry.button')}
           </button>
         )}
-        <button title={t('review.reject')} disabled={busy} onClick={reject} data-review-action="reject" aria-keyshortcuts="r">
+        <button title={t('review.reject')} disabled={busy || hasEdits} onClick={reject} data-review-action="reject" aria-keyshortcuts="r">
           <X size={16} /> {t('review.reject')}
         </button>
       </footer>
@@ -645,7 +789,11 @@ const ReviewCardMemo = memo(
     if (prev.selected !== next.selected) return false;
     if (prev.focused !== next.focused) return false;
     if (prev.active !== next.active) return false;
+    if (prev.queueLocked !== next.queueLocked || prev.retryLocked !== next.retryLocked) return false;
+    if (prev.trackDraft !== next.trackDraft || prev.trackSaving !== next.trackSaving) return false;
     if (prev.metadataOptions !== next.metadataOptions) return false;
+    if (prev.catalog !== next.catalog) return false;
+    if (prev.displaced !== next.displaced || prev.onLocate !== next.onLocate) return false;
     if (prev.onActivate !== next.onActivate) return false;
     if (prev.onRetry !== next.onRetry) return false;
     if (prev.onSelect !== next.onSelect) return false;
@@ -716,12 +864,13 @@ function parseReviewId(value: string | undefined): number | null {
   return Number.isInteger(numeric) && numeric > 0 ? numeric : null;
 }
 
-function reviewWarnings(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.map((warning) => typeof warning === 'string' ? warning : JSON.stringify(warning)).slice(0, 10);
-}
-
-function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, metadata: ReviewPatchRecord | null, t: TFunction) {
+function standardMetadataRows(
+  stage: string,
+  patch: ReviewPatchRecord | null,
+  metadata: ReviewPatchRecord | null,
+  t: TFunction,
+  options: ReviewMetadataOptions | null
+) {
   if (!patch) return [];
   const rows: Array<{
     field: string;
@@ -735,6 +884,14 @@ function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, me
     placeholder?: string;
   }> = [];
   const confidence = numericMetadata(metadata?.confidence);
+  function label(value: unknown, key?: keyof ReviewMetadataOptions) {
+    if (key && typeof value === 'number') {
+      return options?.[key].find((entry) => entry.id === value)?.name ?? `#${value}`;
+    }
+    // Absence means the worker didn't include a comparison value. Only an
+    // explicit null/empty string is evidence that the field is empty.
+    return value === undefined ? undefined : metadataValue(value) ?? t('generic.empty');
+  }
   // Composite metadata patches have no single-field discriminator.
   const metadataField = stage === 'metadata' ? metadataValue(metadata?.field) : undefined;
   const matches = (field: string) => stage === 'metadata' && (!metadataField || metadataField === field);
@@ -745,7 +902,7 @@ function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, me
     rows.push({
       field: 'title',
       label: t('stage.title'),
-      current: metadataValue(metadata?.current_title),
+      current: label(metadata?.current_title),
       suggested: metadataValue(patch.title),
       confidence,
       evidence: metadataValue(metadata?.evidence),
@@ -757,8 +914,8 @@ function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, me
     rows.push({
       field: 'correspondent',
       label: t('stage.correspondent'),
-      current: metadataValue(metadata?.current_correspondent),
-      suggested: metadataValue(metadata?.suggested_name) ?? metadataValue(patch.correspondent),
+      current: label(metadata?.current_correspondent, 'correspondent'),
+      suggested: metadataValue(metadata?.suggested_name) ?? label(patch.correspondent, 'correspondent'),
       confidence,
       evidence: metadataValue(metadata?.evidence),
       lowConfidence: confidence !== null && confidence < 0.7,
@@ -770,8 +927,8 @@ function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, me
     rows.push({
       field: 'document_type',
       label: t('stage.document_type'),
-      current: metadataValue(metadata?.current_document_type),
-      suggested: metadataValue(metadata?.suggested_name) ?? metadataValue(patch.document_type),
+      current: label(metadata?.current_document_type, 'document_type'),
+      suggested: metadataValue(metadata?.suggested_name) ?? label(patch.document_type, 'document_type'),
       confidence,
       evidence: metadataValue(metadata?.evidence),
       lowConfidence: confidence !== null && confidence < 0.7,
@@ -783,7 +940,7 @@ function standardMetadataRows(stage: string, patch: ReviewPatchRecord | null, me
     rows.push({
       field: 'document_date',
       label: t('stage.document_date'),
-      current: metadataValue(metadata?.current_date),
+      current: label(metadata?.current_date),
       suggested: metadataValue(metadata?.suggested_date) ?? metadataValue(patch.created),
       confidence,
       evidence: metadataValue(metadata?.evidence),

@@ -82,50 +82,45 @@ pub async fn upsert_ocr_page_cache(
     Ok(())
 }
 
-/// Record the OCR-content-hash on `document_inventory`. Used as the
-/// key for the content-hash dedup helper below. Idempotent.
-pub async fn set_document_inventory_ocr_content_hash(
-    pool: &DbPool,
-    paperless_document_id: i32,
-    ocr_content_hash: &str,
+/// Publish the accepted text and the duplicate key in the same transaction.
+/// Postgres generates ocr_body_tsv for chat search when ocr_body changes.
+pub(crate) async fn index_accepted_ocr_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    document_id: i32,
+    text: &str,
 ) -> Result<()> {
-    sqlx::query(
-        r#"
-        update document_inventory
-           set ocr_content_hash = $2,
-               updated_at = now()
-         where paperless_document_id = $1
-        "#,
+    let hash = (!text.trim().is_empty()).then(|| hex::encode(Sha256::digest(text.as_bytes())));
+    let mut savepoint: Transaction<'_, Postgres> = Transaction::begin(&mut **tx, None).await?;
+    let result = sqlx::query(
+        "update document_inventory
+            set ocr_body = $2, ocr_content_hash = $3, updated_at = now()
+          where paperless_document_id = $1",
     )
-    .bind(paperless_document_id)
-    .bind(ocr_content_hash)
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-/// Persist the (sanitized) OCR body on `document_inventory` so it can be
-/// indexed for full-text retrieval in chat search (#217). The companion
-/// generated `ocr_body_tsv` column is recomputed by Postgres on write.
-/// Idempotent; best-effort from the worker's point of view (a failure
-/// here does not fail the OCR stage).
-pub async fn set_document_inventory_ocr_body(
-    pool: &DbPool,
-    paperless_document_id: i32,
-    ocr_body: &str,
-) -> Result<()> {
-    sqlx::query(
-        r#"
-        update document_inventory
-           set ocr_body = $2,
-               updated_at = now()
-         where paperless_document_id = $1
-        "#,
-    )
-    .bind(paperless_document_id)
-    .bind(ocr_body)
-    .execute(pool)
-    .await?;
+    .bind(document_id)
+    .bind(hash.as_ref().map(|_| text))
+    .bind(&hash)
+    .execute(&mut *savepoint)
+    .await;
+    match result {
+        Ok(_) => savepoint.commit().await?,
+        // A tsvector can exceed PostgreSQL's size limit even for a valid
+        // document. Keep the hash but never leave an older body searchable
+        // or strand a write that Paperless has already accepted.
+        Err(sqlx::Error::Database(db)) if db.code().as_deref() == Some("54000") => {
+            savepoint.rollback().await?;
+            sqlx::query(
+                "update document_inventory
+                    set ocr_body = null, ocr_content_hash = $2, updated_at = now()
+                  where paperless_document_id = $1",
+            )
+            .bind(document_id)
+            .bind(hash)
+            .execute(&mut **tx)
+            .await?;
+            tracing::warn!(document_id, "OCR text exceeds the full-text index limit");
+        }
+        Err(error) => return Err(error.into()),
+    }
     Ok(())
 }
 
@@ -168,62 +163,52 @@ pub async fn find_metadata_dedup_source(
     .transpose()
 }
 
-/// Extract the typed token counters persisted on `ai_artifacts.input_tokens`
-/// / `output_tokens` (migration 0040) from a raw provider response.
-///
-/// Mirrors the SQL extraction the usage queries performed before 0040 (and
-/// that the 0040 backfill still uses): OpenAI/Anthropic-style
-/// `usage.prompt_tokens`/`input_tokens` + `usage.completion_tokens`/
-/// `output_tokens`, Ollama top-level `prompt_eval_count`/`eval_count`, and
-/// the per-page `pages[]` fallback for OCR responses without a flattened
-/// top-level `usage` block. Only plain non-negative integers count — redacted
-/// strings and summary objects contribute 0, like the SQL regexp guard.
-///
-/// Runs on the response BEFORE storage-mode preparation, so the counters stay
-/// correct even when `metadata_only` storage strips the Ollama top-level
-/// counters from the persisted jsonb.
-pub(crate) fn ai_response_token_usage(response: Option<&Value>) -> (i64, i64) {
-    fn counter(value: &Value, path: &[&str]) -> i64 {
-        let mut current = value;
-        for key in path {
-            match current.get(key) {
-                Some(next) => current = next,
-                None => return 0,
-            }
+/// Read provider counts before applying the artifact storage policy. Some
+/// compatible endpoints mirror one counter under multiple protocol names.
+/// Prefer the chat-completions fields, then messages, then native Ollama.
+/// Digit strings are valid too, as in the migration 0040 backfill.
+pub fn ai_response_token_usage(response: Option<&Value>) -> (i64, i64) {
+    fn counter(value: &Value) -> Option<i64> {
+        match value {
+            Value::String(s) if s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+            value => value.as_i64().filter(|count| *count >= 0),
         }
-        current.as_i64().filter(|count| *count >= 0).unwrap_or(0)
     }
-    fn tokens(value: &Value) -> (i64, i64) {
+    fn reported(value: &Value) -> (Option<i64>, Option<i64>) {
+        let usage = value.get("usage");
+        let count = |primary: &str, alternate: &str, native: &str| {
+            usage
+                .and_then(|u| u.get(primary))
+                .and_then(counter)
+                .or_else(|| usage?.get(alternate).and_then(counter))
+                .or_else(|| value.get(native).and_then(counter))
+        };
         (
-            counter(value, &["usage", "prompt_tokens"])
-                + counter(value, &["usage", "input_tokens"])
-                + counter(value, &["prompt_eval_count"]),
-            counter(value, &["usage", "completion_tokens"])
-                + counter(value, &["usage", "output_tokens"])
-                + counter(value, &["eval_count"]),
+            count("prompt_tokens", "input_tokens", "prompt_eval_count"),
+            count("completion_tokens", "output_tokens", "eval_count"),
         )
     }
 
     let Some(response) = response else {
         return (0, 0);
     };
-    let (mut input, mut output) = tokens(response);
-    // Pages fallback exactly when no top-level `usage` KEY exists (a JSON
-    // null `usage` suppresses it, matching the SQL `-> 'usage' is null`
-    // semantics of the 0040 backfill), so flattened post-#259 OCR responses
-    // are never double counted.
-    if response.get("usage").is_none()
-        && let Some(pages) = response.get("pages").and_then(Value::as_array)
-    {
+    let (input, output) = reported(response);
+    if let (Some(input), Some(output)) = (input, output) {
+        return (input, output);
+    }
+    // An OCR response can contain per-page counts as well as a summary.
+    // Only fill missing counters from the pages. A reported zero is valid.
+    let mut pages_input = 0_i64;
+    let mut pages_output = 0_i64;
+    if let Some(pages) = response.get("pages").and_then(Value::as_array) {
         for page in pages {
-            let (page_input, page_output) = tokens(page);
-            input += page_input;
-            output += page_output;
+            let (page_input, page_output) = reported(page);
+            pages_input = pages_input.saturating_add(page_input.unwrap_or_default());
+            pages_output = pages_output.saturating_add(page_output.unwrap_or_default());
         }
     }
-    (input, output)
+    (input.unwrap_or(pages_input), output.unwrap_or(pages_output))
 }
-
 /// Record each successful, non-cached pipeline call as it returns, even
 /// when a later page or validation step prevents artifact creation.
 pub async fn record_provider_call(

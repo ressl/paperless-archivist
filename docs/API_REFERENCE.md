@@ -89,7 +89,8 @@ token returns `401`, and a valid token returns the Prometheus exposition with
 | `POST` | `/api/settings/test-paperless` | Test the configured Paperless REST connection. |
 | `POST` | `/api/notifications/test` | Send a safe webhook test payload using the saved notification settings. |
 | `POST` | `/api/model-providers/test` | Test the selected default model provider. |
-| `POST` | `/api/model-providers/{name}/models` | List installed models for a configured Ollama provider. |
+| `POST` | `/api/model-providers/{name}/models` | Discover installed or available models for a saved provider. |
+| `GET` | `/api/workflow/preview` | Count suggestions eligible for automatic application in the active archive. |
 | `PUT` | `/api/workflow/mode` | Change between manual review, auto-select with review, and full auto. |
 | `PATCH` | `/api/workflow/controls` | Update automation pause, dry-run, and hourly/daily limit controls. |
 | `GET` | `/api/secret-references` | List secret references without returning secret values. |
@@ -118,9 +119,65 @@ Default provider records are created for:
 - `openai`
 - `anthropic`
 - `openai-compatible`
+- `sglang-minimax-m3`
+- `mineru`
 
 Commercial providers require only their API key unless an operator intentionally
 changes the model or base URL.
+
+### Stage model assignments
+
+The [Models by stage](USER_GUIDE.md#models-by-stage) controls edit
+`settings.ai.stage_models`. The following array assigns OCR to MinerU and
+metadata to the configured Ollama provider. Insert it into the complete
+settings document, preserving unrelated assignments.
+
+```json
+[
+  { "stage": "ocr", "provider": "mineru", "model": "mineru" },
+  { "stage": "metadata", "provider": "ollama", "model": "" }
+]
+```
+
+Each stage can have one assignment and must reference an enabled provider.
+Use a text-capable provider for metadata. An empty `model` keeps the provider
+assignment and inherits the effective model. Removing the entry follows
+`ai.default_provider` again. The default provider prefers the global model
+over its own, while other providers prefer their own model over the global
+one. When both are empty, the worker falls back to `qwen2.5vl:7b` for OCR
+or `qwen3:8b` for metadata. MinerU always uses its fixed OCR model. If MinerU
+is the global default and metadata processing is enabled, give `metadata` an
+explicit text provider. Disabling a configured provider also disables its
+use through the legacy connection settings. Assignments leave
+`workflow.enabled_stages` intact.
+
+### Previewing workflow changes
+
+An administrator with an interactive session can call
+`GET /api/workflow/preview` before enabling or resuming full autopilot. The
+response includes `mode`, `paused`, `dry_run`, `revision`, `enabled_stages`,
+`eligible_reviews` and `eligible_documents`. The last field counts distinct
+Paperless documents. Omit `stages` to use the saved selection. To preview an
+unsaved selection, pass `?stages=metadata`, `?stages=ocr`, `?stages=ocr,metadata`
+or `?stages=` for neither. The response reports the stages used for the count.
+The preview uses the worker's pending review filter even when paused or in
+dry-run mode. It neither contacts Paperless nor reserves the suggestions.
+Counts can change as reviews arrive or are resolved.
+
+Pass the returned settings `revision` as the optional `expected_revision` in
+`PUT /api/workflow/mode` or `PATCH /api/workflow/controls`. For example, if
+the preview returned this revision, the following mode update applies only
+while those settings are still current.
+
+```json
+{
+  "mode": "full_auto",
+  "expected_revision": "a4257673-ad30-4236-9691-72f703297730"
+}
+```
+
+On `409 Conflict` fetch a new preview and review the updated mode and counts
+before retrying. A successful change creates a new settings revision.
 
 `PATCH /api/workflow/controls` accepts any subset of:
 
@@ -137,12 +194,24 @@ The route requires settings write permission and an interactive user session.
 It writes both the normal settings audit event and a workflow-specific audit
 event for pause, resume, dry-run, or limit changes.
 
+Omitting a limit preserves it. Sending `null` clears the global limit.
+The server also clears nonpositive global limits and caps them at 100,000.
+Limits in the default provider's `tuning` take precedence for automatic
+selection, including a provider limit of zero.
+
 `POST /api/model-providers/{name}/models` is read-only but intentionally uses
 POST so browser-session CSRF protection applies before the backend makes an
 outbound provider request. It requires the same settings read permission as the
 Settings page plus a browser user session, resolves the saved provider
-configuration server-side, and calls Ollama `/api/tags` with a short timeout.
-The browser never contacts Ollama directly.
+configuration server-side, and queries the provider with a short timeout.
+Local Ollama uses `/api/tags`. Ollama Cloud, OpenAI, OpenAI-compatible
+providers and Anthropic use their model listing APIs. MinerU has a fixed
+OCR model. The browser never contacts these providers directly.
+
+In `ai.model_catalog`, each `(provider_kind, capability, model_id)` tuple
+selects one set of display metadata. On save, surrounding whitespace is
+removed from model IDs and case is preserved. Blank IDs and duplicate tuples
+return HTTP 400 with the affected row numbers (counting from 1).
 
 ## Prompts
 
@@ -159,14 +228,31 @@ The pipeline uses prompts for `ocr` and `metadata`. When creating a metadata
 version, pass `experiment_group` as `"A"` or `"B"` to keep it in that group.
 An omitted or null group selects the default. Activating a version replaces
 the active version for the same stage and group across all prompt names.
-Creation and activation both write audit events.
+Provide a nonblank name and content. The result includes `id` and the saved
+`prompt` record. With `activate: true`, version creation, activation and both
+audit events commit together. If activation fails, the old version remains
+active and no draft is created.
 
 `POST /api/prompts/test` calls the configured text provider, parses the output
 for the selected stage, runs Rust-side validation, returns raw and parsed
 output, and writes a `prompt.tested` audit event. It never patches Paperless.
-The optional `provider_name` and `model` select any configured provider/model
-for the test; the Prompts page exposes both and uses them for its side-by-side
-version comparison (two sequential test calls with the same input).
+Choose an enabled text provider with `provider_name` and optionally override
+its `model`. Without a provider override, `metadata` uses its stage settings
+and requires the metadata stage to be enabled. An `ocr` test uses the default
+text provider and an existing transcript. It does not invoke the vision model.
+
+Send `sample_text` or a positive `paperless_document_id`. Nonblank text takes
+precedence and leaves the document ID out of the audit event. The service
+prepares up to 20,000 characters of trimmed text for the test. The model
+excerpt contains up to 12,000 characters for OCR or 16,000 for metadata.
+The response reports `excerpt_chars` and `excerpt_truncated`.
+
+To compare two versions, copy the first response's `comparison_key` into the
+second request and change only `content`. The service prepares the input
+again, including a fresh document lookup when using an ID. If the resulting
+model input, schema, provider, model or generation parameters differ, the
+second request returns HTTP 409 before model inference. Restart the pair to
+compare both versions with the new input.
 
 ## Paperless Inventory And Jobs
 
@@ -174,14 +260,24 @@ version comparison (two sequential test calls with the same input).
 `selector`, `llm`, `paperless`, active runs/jobs, recent retries/failures,
 workflow safety state, and the next selector scan estimate. It is intentionally
 status-only and does not expose document content or provider secrets.
+Both `GET /api/dashboard/live` and `GET /api/inventory` return `enabled_stages`.
+An empty array disables automatic selection and pickup of pending reviews.
+Inventory pages include `workflow_revision`, `workflow_mode` and `workflow_dry_run`
+from the same snapshot as the rows. Start a new selection if the revision
+changes between pages.
+The optional `workflow_revision` identifies the settings behind the displayed
+controls. Use that value as `expected_revision` when resuming a paused workflow
+to avoid starting a different mode after another administrator changes it.
 Active runs and jobs include `trace_id`, which is the pipeline run UUID used in
 worker JSON logs and audit correlation.
 
-Inventory and Review responses include an optional `debug_context` object with
-selector reason, workflow mode, pause/dry-run state, detected prompt language,
-tag output language, run status, next required stage, and last error. The field
-is for UI/debugging support and remains safe to display to authenticated users
-with the existing inventory/review permissions.
+Inventory and Review responses include optional `debug_context` with workflow
+mode, pause and dry-run state, detected prompt language, tag output language,
+run status, next required stage and last error. Inventory also includes a
+`selector_reason`. The first unresolved enabled stage, `next_required_stage`,
+uses the current statuses and completion tags. It can still be blocked by
+tag filters or an active run. A review without an inventory record has no
+computed next step. JSON exports use one stage selection across all pages.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -189,6 +285,7 @@ with the existing inventory/review permissions.
 | `GET` | `/api/paperless/consistency` | Compare the Paperless document list with Archivist inventory and report missing local rows, stale local rows, and metadata mismatches. |
 | `GET` | `/api/paperless/correspondents` | `{items: [{id, name}], truncated}` from the local metadata mirror (no Paperless call), ordered by name, at most 5000 entries. `inventory:read`. |
 | `GET` | `/api/paperless/document-types` | Same for document types. `inventory:read`. |
+| `GET` | `/api/paperless/custom-fields` | Same for custom field names and IDs. Contains no document field values. `inventory:read`. |
 | `POST` | `/api/paperless/completion-tags/reconcile` | Dry-run or apply completion-tag reconciliation for documents that miss the full completion tag and either have all enabled stage tags or terminal local status (`succeeded`, `skipped`, `not_needed`, `rejected`) for every enabled stage. Status-based writes are rechecked under the per-document run lock; active or review-waiting runs are excluded. An optional `document_ids` list pins apply to a prior dry-run plan. |
 | `GET` | `/api/inventory?limit=100&offset=0` | List the local document inventory and per-stage status. Filters: `id`, `q`, `ocr_status`, `metadata_status`, `run_status`, `tag`, `not_tag`, `lang`, `date_from`, `date_to`, `has_error`, `needs_review`, `correspondent`, `document_type` (all AND-ed). |
 | `GET` | `/api/inventory/export?format=csv\|json&<filters>` | Stream every row matching the inventory filters as CSV or a JSON array. `inventory:read`; audited as `inventory.exported`; one running export per actor (`429`), 10-minute deadline. |
@@ -196,18 +293,45 @@ with the existing inventory/review permissions.
 | `POST` | `/api/inventory/views` | Save `{name, query}`. Session only; `409` for a duplicate name (case-insensitive) or more than 50 views. |
 | `PUT` | `/api/inventory/views/{id}` | Rename / re-point one of the caller's views. Session only. |
 | `DELETE` | `/api/inventory/views/{id}` | Delete one of the caller's views. Session only; another user's view answers `404`. |
-| `POST` | `/api/documents/{paperless_document_id}/trigger` | Queue selected stages for one Paperless document. |
+| `POST` | `/api/documents/{paperless_document_id}/trigger` | Queue selected stages for one Paperless document. Applying the last job of a partial run adds the global completion tag only when all other enabled stages are already resolved. |
+| `GET` | `/api/batches/preview` | Count candidates for the three manual batch actions. Requires `batches:write`. |
 | `POST` | `/api/batches/ocr` | Queue OCR for documents missing OCR. |
 | `POST` | `/api/batches/full` | Queue the configured full pipeline for open documents. |
 | `POST` | `/api/batches/rerun` | Send `{document_ids, stages}` with 1–500 positive document IDs. |
-| `POST` | `/api/batches/rerun-failed` | Request both stages for failed documents. |
+| `POST` | `/api/batches/rerun-failed` | Queue enabled stages for documents with a failure in an enabled stage and no active run. |
+
+`GET /api/batches/preview` returns `revision`, `mode`, `dry_run`, `paused`,
+`enabled_stages` and `counts` with `missing_ocr`, `full` and `failed`. Each count
+is a number of documents. The first two apply workflow tag rules. A failed
+rerun uses the enabled failed stages and excludes active runs. The preview
+reads the local inventory without reserving work or contacting Paperless.
+
+Pass the preview's `revision` or the inventory's `workflow_revision` as the
+optional `expected_revision` query parameter on any of the four batch POST
+routes or the single-document trigger. If the settings have changed, the
+request returns `409` before queueing work. Refresh and confirm the new scope
+before retrying. This condition checks settings at request time. The set of
+matching documents can still change between preview and submission.
 
 The document trigger accepts optional `stages` and `mode`, defaulting to the
 current workflow settings. It returns `{run_id, created}`. Stage lists are
 deduplicated and run in dependency order (`ocr` before `metadata`). Supplying
-an empty list or the internal `apply` stage returns `400`. Both rerun endpoints
-report `created`, `reused` and their sum `queued`. Reusing an active run leaves
-its original stages unchanged.
+an empty list or the internal `apply` stage returns `400`. Document triggers and
+selected reruns reject a disabled `metadata` stage with `400` before queuing any
+jobs. Explicit manual `ocr` requests remain available. With no enabled stages,
+`/api/batches/full` and `/api/batches/rerun-failed` queue zero documents and
+`POST /api/webhooks/paperless/document-consumed` returns `400` for an otherwise
+valid request. Both rerun endpoints report `created`, `reused` and their sum
+`queued`. Reusing an active run leaves its original stages unchanged.
+
+Inventory pages are sorted by descending Paperless document ID. Start with
+`GET /api/inventory?limit=100`. When `next_before_id` is a number, repeat the
+request with the same filters and `before_id` set to that number. The next page
+starts strictly below that ID, so newer arrivals cannot shift its first row.
+Stop at `next_before_id: null`. Each request reports the current filtered
+`total` across all pages. Reload from the start to see newer documents.
+`offset` remains available for positional reads. Combining a positive offset
+with `before_id` returns `400`.
 
 `correspondent` and `document_type` take comma-separated Paperless ids and/or
 `none` (object not set), e.g. `correspondent=12,none`; anything else (or more
@@ -215,7 +339,7 @@ than 100 ids) is a `400`. Inventory items carry `correspondent_id`,
 `correspondent_name`, `document_type_id` and `document_type_name`, names
 resolved from the synced mirror. A saved view's `query` is validated with the
 same rules and stored canonicalised (known filter keys only, each once, fixed
-order, no `limit`/`offset`); unknown or duplicate keys are a `400`.
+order, no `limit`, `offset` or `before_id`). Unknown or duplicate keys return `400`.
 
 ## Operations Recovery
 
@@ -232,8 +356,16 @@ user session for mutable actions. Request body:
 { "older_than_seconds": 600 }
 ```
 
-The value is clamped to 60 seconds through 24 hours. Manual recovery
-requeues expired leases with attempts remaining. An exhausted job with
+The value is clamped to 60 seconds through 24 hours. The status response
+includes `counts.stale_leases` and `counts.stuck_runs` for the entire window.
+Its `items` array is a sample of the oldest 100 matching entries. The actions
+recheck all matching entries at execution time. Use the returned `summary`
+for the number actually changed.
+
+The default window matches the Dashboard alerts. A lease must have been
+expired for more than ten minutes and the job must have attempts remaining.
+A queued, running or applying run must have gone ten minutes without an
+update and have no active jobs to qualify for run recovery. An exhausted job with
 a confirmed or reconciled Paperless write can finish without another attempt.
 
 A single-document trigger can request both stages.
@@ -264,11 +396,22 @@ Runtime settings include `tagging.tag_output_language`, a BCP-47 language tag
 used for newly generated business tags. Existing Paperless tags are still
 returned exactly as configured.
 
-Paperless sync returns a summary that includes `archive`, `mode`,
-`delta_cursor`, and synced object counts. `mode` is one of `full`,
-`full_initial`, `delta`, or `full_after_delta_error`. The delta cursor is based
-on the sync start time and the configured overlap window, so interrupted or slow
-syncs can be retried without skipping recently changed documents.
+Paperless sync returns `archive`, `mode`, `delta_cursor` and the counts
+`documents`, `tags`, `correspondents`, `document_types` and `custom_fields`.
+Counts refer to rows returned by Paperless in this run. Unchanged rows
+are included. In `delta` mode only the document count is incremental.
+The other modes are `full`, `full_initial` and `full_after_delta_error`.
+Even with delta enabled, `full_initial` is expected when the previous
+cursor cannot be reused, for example after renaming an existing tag.
+The next delta starts from the successful scan's start time minus the
+configured overlap window.
+
+Check `custom_fields_synced` before interpreting `custom_fields: 0`.
+When `true`, Paperless returned an empty catalog. When `false`, Archivist
+could not obtain a complete list and kept the previous fields. A failed
+required catalog fetch aborts the sync. HTTP `409` means a newer sync or
+a settings change superseded the request. Refresh the dashboard and
+retry if needed.
 
 Completion-tag reconciliation defaults to dry run:
 
@@ -358,12 +501,40 @@ usage/token/cost/latency/feedback tables. The quality object summarizes review
 acceptance, edits, rejections, and uncertainty routing for the selected range.
 Cost estimates use optional per-provider pricing fields in runtime settings.
 
-`GET /api/dashboard` also returns `budget` (#450): `null` unless
-`ui.monthly_cost_budget_usd` is set, otherwise the calendar-month (UTC)
-estimate `{monthly_budget_usd, warning_percent, month_start,
-month_to_date_cost_usd, percent_used, level}` with `level` one of `ok`,
-`warning` (>= `ui.cost_budget_warning_percent`, default 80), `exceeded`
-(>= 100 %) or `unknown` (no provider has token prices).
+`GET /api/dashboard` returns `budget: null` unless `ui.monthly_cost_budget_usd`
+is set. The calendar-month (UTC) estimate includes `monthly_budget_usd`,
+`warning_percent`, `month_start`, `month_to_date_cost_usd`, `percent_used`,
+`unpriced_request_count` and `level`. Levels are `ok`, `warning` (at or above
+`ui.cost_budget_warning_percent`, default 80), `exceeded` (at least 100 %)
+or `unknown` (no priced calls this month).
+Settings updates accept budgets up to USD 1 billion and whole warning
+percentages from 1 to 100. Zero or `null` disables the budget. A negative
+budget or an out-of-range threshold returns HTTP 400.
+
+### Statistics
+
+`GET /api/statistics?from=2026-06-01&to=2026-06-30&bucket=day` covers all
+of June in UTC. A bare date includes the whole day. RFC3339 timestamps
+select an inclusive start and exclusive end. Omitting `to` uses the current
+instant. Omitting `from` uses 30 days before the end. Choose `hour`, `day`
+(default), `week` (Monday start) or `month` for the UTC buckets.
+
+The `summary`, `time_series`, `by_provider`, `by_model` and `by_stage`
+entries report requests, input and output tokens, average latency and cost.
+`avg_duration_ms` counts only measured durations and is `null` without
+measurements. Each call uses its provider's current rates before aggregation,
+including when several providers serve the same model. `estimated_cost_usd`
+sums priced calls and is `null` if none have prices. Both input and output
+rates are required. Zero is a valid rate. `unpriced_request_count` counts
+calls excluded from the estimate. `throughput_series` separately tracks
+succeeded, failed and cancelled jobs.
+
+For new calls, a provider that mirrors the same token count in multiple
+formats contributes one count per direction. The first valid input count
+wins in the order `usage.prompt_tokens`, `usage.input_tokens`,
+`prompt_eval_count`. Output uses `usage.completion_tokens`,
+`usage.output_tokens`, `eval_count`. Integers and digit strings are accepted.
+Existing usage rows retain their recorded counts.
 
 ## Document Chat
 
@@ -444,7 +615,7 @@ events (`chat.session_created`, `chat.session_renamed`, `chat.session_deleted`,
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/reviews?status=pending&limit=100` | List review items. |
+| `GET` | `/api/reviews?status=pending&limit=100&offset=0` | List a page of reviews, optionally focused on `focus_id`. |
 | `POST` | `/api/reviews/{id}/approve` | Apply the worker suggestion. |
 | `POST` | `/api/reviews/{id}/reject` | Reject the suggestion. |
 | `POST` | `/api/reviews/{id}/edit` | Apply a reviewer-edited `patch`; optional `resolution_token` acknowledges a conflict snapshot. |
@@ -455,11 +626,26 @@ events (`chat.session_created`, `chat.session_renamed`, `chat.session_deleted`,
 | `POST` | `/api/reviews/{id}/auto-fix` | Clean up one eligible pending review. |
 | `GET` | `/api/reviews/{id}/thumbnail` | Proxied Paperless thumbnail of the review's document (WebP/PNG/JPEG, max 4 MiB). `reviews:read`. |
 | `GET` | `/api/reviews/{id}/preview` | Proxied Paperless preview (archive PDF or image, max 32 MiB), `Cache-Control: private, no-store`. `reviews:read`. |
-| `GET` | `/api/reviews/retry-options` | Enabled text providers with their metadata default model, the current metadata provider, and metadata prompt versions (without content). `reviews:write`. |
+| `GET` | `/api/reviews/retry-options` | `metadata_enabled`, enabled text providers with their metadata default model, the current metadata provider, and metadata prompt versions (without content). `reviews:write`. |
 | `POST` | `/api/reviews/{id}/retry` | Reject a pending metadata review and its pending siblings, then queue a manual-review metadata run using the given `provider_name`, `model` and `prompt_id` once. Session only. |
 
-For bulk cleanup, send `{limit}` to the preview endpoint (default 500, range
-1–2000), then `{limit, preview_token}` to the confirmation endpoint. The token
+Review pages return `items`, `offset`, `total`, `has_more` and `catalog` for the selected
+status, ordered by creation time and then ID, both descending. The page
+size defaults to 100 and is clamped to 1–500. For the next page, add the
+length of `items` to the returned zero-based `offset`. An offset past the
+end returns the last page. A matching `focus_id` (review UUID) overrides the
+requested offset to put that item on the page. Each response uses a single
+database snapshot. New or completed reviews can shift later pages.
+
+`catalog.tags` and `catalog.custom_fields` map Paperless IDs to cached
+names. They cover the effective patches on this page (the saved edit when
+present, otherwise the suggestion). Fall back to the ID for missing names.
+
+For cleanup of a specific page, send `{limit, ids}` to the preview endpoint
+and `{limit, ids, preview_token}` to the confirmation endpoint. Use the same
+non-empty list of unique review UUIDs both times, at most `limit` entries.
+Missing or already decided items return `409`. Omitting `ids` selects the
+newest pending reviews by count (default 500, range 1–2000). The token
 covers the complete pending selection, including rows outside the 20-item
 sample. A missing or stale token returns `409` before any decisions. Preview
 again and inspect the new counts. Check the response's `errors` for individual
@@ -481,12 +667,20 @@ configuration):
 { "provider_name": "ollama", "model": "qwen3:14b", "prompt_id": "0199…" }
 ```
 
-Unknown or disabled providers, OCR-only providers, non-metadata prompt versions
-and non-metadata reviews return 400. An already decided review, a sibling that
-is being applied, or another active run for the document returns 409; nothing
-changes in that case. The response carries the new `run_id` and the rejected
-review ids; audit events `review.rejected` (reason `retry`), `run.created` and
-`review.retried` are written in the same transaction.
+When `metadata_enabled` is false, keep the pending suggestions. Check that
+`default_provider` appears in `providers` before relying on it. Otherwise pass
+an explicit text provider. Send `provider_name` with a provider-specific `model`
+to keep the two together if the default changes.
+
+Unknown, disabled or OCR-only providers return `400`, even when selected
+implicitly. Non-metadata prompt versions and non-metadata reviews also return
+`400`. A disabled metadata stage, a provider that becomes unavailable during
+the transaction, an already decided review, a sibling being applied or another
+active run for the document returns `409`. Neither response rejects suggestions
+or queues work. Refresh the options before submitting again.
+
+Success returns the new `run_id` and `rejected_review_ids`. The transaction also
+records `review.rejected` (reason `retry`), `run.created` and `review.retried`.
 
 Edit body:
 
@@ -516,8 +710,9 @@ Batch review returns per-item failures for partial failures and writes a
 | --- | --- | --- |
 | `GET` | `/api/audit` | List audit events, newest first. Filters: `actor`, `actor_type`, `document_id`, `event_type` (comma-separated), `outcome`, `from`, `to`; paging: `limit` (1–500, default 200) and `cursor`. Returns `{items, next_cursor}`. |
 | `GET` | `/api/audit/{id}` | One event with `before`/`after` snapshots (credential keys redacted) for the diff view. |
-| `GET` | `/api/audit/export.csv` | Export recent audit events as CSV. |
+| `GET` | `/api/audit/export.csv` | Stream all matching audit events as CSV. Accepts the list filters. |
 | `GET` | `/api/audit/integrity` | Verify the audit hash chain. |
+| `GET` | `/api/audit/retention/preview` | Read the current retention windows and estimated global row counts for each category. |
 | `POST` | `/api/audit/retention/apply` | Prune audit events, dashboard snapshots, OCR cache, AI artifacts, provider calls, terminal runs and their jobs. Return deleted counts by category. |
 | `GET` | `/api/users` | List local users. |
 | `POST` | `/api/users` | Create a user. Username and non-empty email share a trimmed, case-insensitive identity namespace; conflicts return `409`. |
@@ -541,6 +736,15 @@ Token creation accepts `expires_in_days`. When omitted, the configured default
 TTL is used. Rotation accepts the same field and preserves the original scopes.
 Retention and token policy are part of runtime settings under `security`.
 
+Both retention endpoints require an interactive session with `write_settings`.
+Show the preview before confirming. Send its `revision` as `expected_revision`
+and its `as_of` timestamp unchanged as a URL-encoded query parameter on the
+POST. A stale revision returns `409` before deletion. A future timestamp
+returns `400`. Omitting the parameters uses current settings and request time
+for compatibility. The preview holds no locks between requests. A run can
+finish or another cleanup can complete before confirmation, so use the
+POST result for actual counts.
+
 A token never grants more than its creator currently may: on every request its
 scopes are intersected with the permissions of the creator's current roles, so
 demoting or disabling the creator immediately narrows or disables the token.
@@ -554,6 +758,12 @@ bodies return the usual `{"error": "..."}` body with `400`, `413`, `415` or
 `422`. A review that is already decided returns `409`, an unknown one `404`.
 `GET /api/audit/export.csv` is audited (`audit.exported`), limited to one
 concurrent export per actor (`429` otherwise) and aborted after 10 minutes.
+It accepts the same `actor`, `actor_type`, `event_type`, `document_id`,
+`outcome`, `from` and `to` filters as the log. It streams every matching page
+in log order. `limit` and `cursor` do not select a slice of the export.
+Filtered downloads stop at the chain position before the export event,
+excluding that event and subsequent appends. Retention can still remove
+rows during the stream. An unfiltered download includes its export event.
 
 `GET /api/audit` pages by an opaque keyset cursor over `(created_at, id)`: pass
 a page's `next_cursor` as `cursor` for the next, older page (`null` on the last

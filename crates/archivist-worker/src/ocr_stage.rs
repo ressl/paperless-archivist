@@ -18,8 +18,7 @@ use crate::hash_bytes;
 use crate::job_supervisor::with_lease_keepalive;
 use crate::lease::{job_lease_seconds, lease_keepalive_interval};
 use crate::providers::{
-    StageProvider, build_vision_client, ollama_vision_num_ctx_for_provider, provider_for_stage,
-    run_vision_with_fallback,
+    StageProvider, build_vision_client, provider_for_stage, run_vision_with_fallback,
 };
 
 /// Cache identity covers the actual rendered input and effective request.
@@ -45,37 +44,17 @@ fn page_cache_key(
     hash_bytes(key.to_string().as_bytes())
 }
 
-/// Sum per-page vision token usage across raw provider responses into
-/// `(input_tokens, output_tokens)`. Handles both wire shapes: OpenAI/Anthropic
-/// (`usage.prompt_tokens`/`input_tokens`, `usage.completion_tokens`/
-/// `output_tokens`) and Ollama (top-level `prompt_eval_count`/`eval_count`).
-/// Returns `None` when no page reported any tokens. #259.
-fn sum_vision_usage(raw_responses: &[serde_json::Value]) -> Option<(i64, i64)> {
-    fn field(value: &serde_json::Value, path: &[&str]) -> i64 {
-        let mut node = value;
-        for key in path {
-            match node.get(key) {
-                Some(next) => node = next,
-                None => return 0,
-            }
-        }
-        node.as_i64()
-            .or_else(|| node.as_str().and_then(|s| s.parse::<i64>().ok()))
-            .unwrap_or(0)
+/// Store a summary even when the selected policy drops the raw pages. Use
+/// the same counters as the entries recorded for individual requests.
+fn vision_response(pages: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut response = json!({});
+    response["pages"] = serde_json::Value::Array(pages);
+    let (input, output) = archivist_db::ai_response_token_usage(Some(&response));
+    if input > 0 || output > 0 {
+        response["usage"] = json!({ "prompt_tokens": input, "completion_tokens": output });
     }
-    let mut input = 0_i64;
-    let mut output = 0_i64;
-    for page in raw_responses {
-        input += field(page, &["usage", "prompt_tokens"])
-            + field(page, &["usage", "input_tokens"])
-            + field(page, &["prompt_eval_count"]);
-        output += field(page, &["usage", "completion_tokens"])
-            + field(page, &["usage", "output_tokens"])
-            + field(page, &["eval_count"]);
-    }
-    (input > 0 || output > 0).then_some((input, output))
+    response
 }
-
 pub(crate) async fn process_ocr(
     pool: &DbPool,
     config: &AppConfig,
@@ -183,12 +162,7 @@ pub(crate) async fn process_ocr(
         let request = VisionRequest {
             model: provider.model.clone(),
             temperature: 0.0,
-            num_ctx: ollama_vision_num_ctx_for_provider(
-                &provider,
-                settings
-                    .effective_tuning_for_stage(Stage::Ocr)
-                    .vision_num_ctx,
-            ),
+            num_ctx: provider.vision_context(),
             reasoning_effort: Some(provider.reasoning_effort),
             max_output_tokens: provider.max_output_tokens,
             prompt: page_prompt,
@@ -330,23 +304,7 @@ pub(crate) async fn process_ocr(
             prompt_id: prompt.as_ref().map(|prompt| prompt.id),
             input_hash: &input_hash,
             request: None,
-            response: Some({
-                let mut response = json!({ "pages": raw_responses });
-                // Flatten per-page token usage to a top-level `usage` block so
-                // the OCR/vision stage — usually the most token-heavy — is
-                // counted by provider_usage / statistics / cost queries, which
-                // only read top-level token fields. Top-level also survives
-                // metadata-only storage (which keeps `usage`). #259.
-                if let Some((input, output)) = sum_vision_usage(&raw_responses)
-                    && let Some(object) = response.as_object_mut()
-                {
-                    object.insert(
-                        "usage".to_owned(),
-                        json!({ "prompt_tokens": input, "completion_tokens": output }),
-                    );
-                }
-                response
-            }),
+            response: Some(vision_response(raw_responses)),
             normalized_output: Some(json!({
                 "content_chars": text.chars().count(),
                 "language": language_detection.language,
@@ -362,41 +320,8 @@ pub(crate) async fn process_ocr(
     )
     .await?;
 
-    // v1.5.14 (#117): record sha256(ocr_text) on the inventory row so the
-    // metadata stage can dedup against earlier documents with identical
-    // content. Best-effort write — a failure here doesn't fail OCR.
-    let content_hash = hash_bytes(text.as_bytes());
-    if let Err(error) = archivist_db::set_document_inventory_ocr_content_hash(
-        pool,
-        job.paperless_document_id,
-        &content_hash,
-    )
-    .await
-    {
-        warn!(
-            document_id = job.paperless_document_id,
-            error = %error,
-            "set_document_inventory_ocr_content_hash failed; dedup will not apply"
-        );
-    }
-
-    // #217: persist the OCR body locally so chat search can full-text
-    // rank against it. NUL bytes are stripped because Postgres `text`
-    // cannot store them; the body is otherwise the same text sent to
-    // Paperless. Best-effort write — a failure here doesn't fail OCR, it
-    // only means this document won't surface via body FTS until re-OCR'd.
-    let ocr_body = text.replace('\0', "");
-    if let Err(error) =
-        archivist_db::set_document_inventory_ocr_body(pool, job.paperless_document_id, &ocr_body)
-            .await
-    {
-        warn!(
-            document_id = job.paperless_document_id,
-            error = %error,
-            "set_document_inventory_ocr_body failed; body full-text search will not apply"
-        );
-    }
-
+    // Only a successful Paperless write publishes searchable text and the
+    // duplicate hash. A reviewer may edit or discard this proposal.
     let patch = DocumentPatch {
         content: Some(text),
         title: None,
@@ -453,19 +378,28 @@ mod tests {
     }
 
     #[test]
-    fn sum_vision_usage_handles_both_wire_shapes() {
+    fn vision_response_counts_each_page_once_across_wire_shapes() {
         // OpenAI/Anthropic usage + Ollama top-level counters across pages.
         let pages = vec![
-            json!({ "usage": { "prompt_tokens": 100, "completion_tokens": 40 } }),
-            json!({ "prompt_eval_count": 7, "eval_count": 3 }),
+            json!({ "usage": { "prompt_tokens": 100, "input_tokens": 100, "completion_tokens": 40 } }),
+            json!({ "prompt_eval_count": "7", "eval_count": "3" }),
             json!({ "usage": { "input_tokens": 5, "output_tokens": 2 } }),
+            json!({ "cached": true }),
         ];
-        assert_eq!(sum_vision_usage(&pages), Some((112, 45)));
+        let response = vision_response(pages);
+        assert_eq!(
+            response["usage"],
+            json!({ "prompt_tokens": 112, "completion_tokens": 45 })
+        );
+        assert_eq!(
+            archivist_db::ai_response_token_usage(Some(&response)),
+            (112, 45)
+        );
     }
 
     #[test]
-    fn sum_vision_usage_returns_none_without_tokens() {
+    fn vision_response_omits_usage_without_tokens() {
         let pages = vec![json!({ "response": "text only" }), json!({})];
-        assert_eq!(sum_vision_usage(&pages), None);
+        assert!(vision_response(pages).get("usage").is_none());
     }
 }

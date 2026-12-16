@@ -3,6 +3,177 @@
 use crate::test_support::*;
 use crate::*;
 
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn retention_confirmation_uses_preview_time_and_rejects_changed_settings_before_deletion() {
+    let state = security_db_state().await.unwrap();
+    let pool = state.pool.clone();
+    let (user, admin) = harness_user(&pool, "retention", &[Role::Admin]).await;
+    let (_, viewer) = harness_user(&pool, "retention-reader", &[Role::Auditor]).await;
+    let mut settings = RuntimeSettings::default();
+    settings.security.ai_artifact_retention_days = 30;
+    archivist_db::update_runtime_settings(&pool, &settings, user)
+        .await
+        .unwrap();
+    sqlx::query("truncate ocr_page_cache")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into ocr_page_cache (paperless_document_id, page_index, page_hash, ocr_text, created_at)
+         values (91, 0, 'old', 'test', now() - interval '40 days')"
+    ).execute(&pool).await.unwrap();
+
+    let api = TestApi::new(state);
+    let preview = "/api/audit/retention/preview";
+    let apply = "/api/audit/retention/apply";
+    let path = |data: &Value| {
+        format!(
+            "{apply}?expected_revision={}&as_of={}",
+            data["revision"].as_str().unwrap(),
+            data["as_of"].as_str().unwrap()
+        )
+    };
+    assert_eq!(
+        api.send(Method::GET, preview, &viewer, None).await.status,
+        StatusCode::FORBIDDEN
+    );
+    let first = api.send(Method::GET, preview, &admin, None).await;
+    assert_eq!(first.status, StatusCode::OK);
+    assert_eq!(first.body["ai_artifact_retention_days"], 30);
+    assert_eq!(first.body["counts"]["ocr_page_cache"], 1);
+    settings.security.ai_artifact_retention_days = 10;
+    archivist_db::update_runtime_settings(&pool, &settings, user)
+        .await
+        .unwrap();
+    let stale = api
+        .send(Method::POST, &path(&first.body), &admin, None)
+        .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    for date in ["9999-01-01T00:00:00Z", "bad"] {
+        assert_eq!(
+            api.send(Method::POST, &format!("{apply}?as_of={date}"), &admin, None)
+                .await
+                .status,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let second = api.send(Method::GET, preview, &admin, None).await;
+    assert_eq!(second.body["ai_artifact_retention_days"], 10);
+    assert_eq!(second.body["counts"]["ocr_page_cache"], 1);
+    // The row reaches the exact age boundary at the time of the preview.
+    // A later POST using the request clock would also delete this row.
+    sqlx::query(
+        "insert into ocr_page_cache (paperless_document_id, page_index, page_hash, ocr_text, created_at)
+         values (92, 0, 'edge', 'test', $1::timestamptz - interval '240 hours')"
+    ).bind(second.body["as_of"].as_str().unwrap().parse::<Timestamp>().unwrap())
+        .execute(&pool).await.unwrap();
+    let result = api
+        .send(Method::POST, &path(&second.body), &admin, None)
+        .await;
+    assert_eq!(result.status, StatusCode::OK);
+    assert_eq!(result.body["ocr_page_cache_deleted"], 1);
+    let legacy = api.send(Method::POST, apply, &admin, None).await;
+    assert_eq!(legacy.status, StatusCode::OK);
+    assert_eq!(legacy.body["ocr_page_cache_deleted"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL"]
+async fn filtered_audit_csv_matches_the_log_across_pages_and_tied_timestamps() {
+    let state = security_db_state().await.expect("disposable database");
+    let pool = state.pool.clone();
+    let (user, session) = harness_user(&pool, "audit-download", &[Role::Auditor]).await;
+    let name = sqlx::query_scalar::<_, String>("select username from users where id=$1")
+        .bind(user)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"insert into audit_events (event_type, actor_type, actor_id, paperless_document_id, outcome, created_at, hash_version)
+             select case when n = 502 then 'other' when n % 2 = 0 then 'alpha' else 'beta' end,
+                    case when n = 503 then 'worker' else 'user' end,
+                    case when n = 504 then 'other' else $1 end,
+                    case when n = 505 then 48 else 47 end,
+                    case when n = 506 then 'failed' else 'success' end,
+                    case when n = 507 then timestamptz '2026-04-19 00:00:00+00'
+                         when n = 508 then timestamptz '2026-04-17 23:59:59+00'
+                         else timestamptz '2026-04-18 23:59:59.123456+00' end, null
+               from generate_series(1, 508) n"#,
+    ).bind(user.to_string()).execute(&pool).await.unwrap();
+    let api = TestApi::new(state);
+    let query = format!(
+        "actor={}&actor_type=user&document_id=47&event_type=alpha%2Cbeta&outcome=success&from=2026-04-18&to=2026-04-18",
+        name.to_uppercase()
+    );
+    let first = api
+        .send(
+            Method::GET,
+            &format!("/api/audit?{query}&limit=500"),
+            &session,
+            None,
+        )
+        .await;
+    assert_eq!(first.status, StatusCode::OK);
+    let cursor = first.body["next_cursor"].as_str().unwrap();
+    let second = api
+        .send(
+            Method::GET,
+            &format!("/api/audit?{query}&cursor={cursor}"),
+            &session,
+            None,
+        )
+        .await;
+    let expected = [&first, &second]
+        .into_iter()
+        .flat_map(|page| page.body["items"].as_array().unwrap())
+        .map(|row| row["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 501);
+    let download = api
+        .send(
+            Method::GET,
+            &format!("/api/audit/export.csv?{query}&limit=1&cursor={cursor}"),
+            &session,
+            None,
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::OK, "{}", download.body);
+    let ids = download
+        .body
+        .as_str()
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|line| line.split_once(',').unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+    let filtered = api
+        .send(
+            Method::GET,
+            "/api/audit/export.csv?event_type=audit.exported",
+            &session,
+            None,
+        )
+        .await;
+    assert_eq!(
+        filtered.body.as_str().unwrap().lines().count(),
+        2,
+        "only the previous export"
+    );
+    for invalid in ["from=not-a-date", "to=2026-02-30", "document_id=abc"] {
+        let bad = api
+            .send(
+                Method::GET,
+                &format!("/api/audit/export.csv?{invalid}"),
+                &session,
+                None,
+            )
+            .await;
+        assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    }
+}
+
 #[test]
 fn csv_export_escapes_special_characters() {
     assert_eq!(csv_escape("plain"), "plain");

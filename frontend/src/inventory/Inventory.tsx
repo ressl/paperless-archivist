@@ -8,12 +8,16 @@ import {
   type Stage,
 } from '../api/client';
 import { languageOptions } from '../data/worldLanguages';
-import { replaceLocation } from '../lib/router';
+import { parseDocumentId } from '../lib/documentId';
+import { replaceLocation, routePath, useLocation } from '../lib/router';
+import { ErrorState } from '../lib/states';
 import { useI18n } from '../i18n/I18nProvider';
 import { localizedErrorMessage, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
 import { useResource } from '../lib/useResource';
+import { WORKFLOW_STAGES, manualRunEffect, workflowStages, workflowStageLabel } from '../lib/workflow';
 import { AdvancedPanel, type InventoryFacets } from './AdvancedPanel';
+import { AppliedFilters } from './AppliedFilters';
 import { DiagnoseDrawer } from './DiagnoseDrawer';
 import { DuplicatesPanel } from './DuplicatesPanel';
 import { InventoryFiltersBar } from './InventoryFiltersBar';
@@ -22,10 +26,9 @@ import { InventoryTable } from './InventoryTable';
 import { SavedViewsBar } from './SavedViewsBar';
 import {
   PAGE_SIZE,
-  RERUN_STAGES,
   filtersToParams,
   filtersToUrl,
-  parseFiltersFromUrl,
+  parseFiltersFromSearch,
   type Filters,
 } from './types';
 
@@ -33,25 +36,81 @@ import {
 const MAX_CHAT_DOCUMENTS = 50;
 const MAX_RERUN_DOCUMENTS = 500;
 
-export function Inventory({
-  setError,
-  onAskInChat
-}: {
+type PagePosition = { before_id: number } | { offset: number };
+type InventoryWorkflow = Pick<Awaited<ReturnType<typeof api.inventory>>,
+  'workflow_revision' | 'workflow_mode' | 'workflow_dry_run' | 'enabled_stages'>;
+
+function followingPage(data: Awaited<ReturnType<typeof api.inventory>>): PagePosition | null {
+  if (!data.items.length || data.next_before_id === null) return null;
+  if (data.next_before_id != null) return { before_id: data.next_before_id };
+  // An API from before cursor pagination returns only the offset and total.
+  const offset = data.offset + data.items.length;
+  return offset < data.total ? { offset } : null;
+}
+
+type InventoryProps = {
   setError: (error: string | null) => void;
   /** Open the chat scoped to these documents; omitted without chat permission (#449). */
   onAskInChat?: (documentIds: number[]) => void;
-}) {
+};
+
+export function Inventory(props: InventoryProps) {
+  const { t } = useI18n();
+  const { search } = useLocation();
+  const filters = useMemo(() => parseFiltersFromSearch(search), [search]);
+  if (!filters) {
+    return (
+      <section className="page inventory-page">
+        <header className="page-header">
+          <h2>{t('inventory.title')}</h2>
+          <button className="secondary-button" onClick={() => replaceLocation(routePath('inventory'))}>
+            <X size={14} aria-hidden="true" /> {t('inventory.clear_filters')}
+          </button>
+        </header>
+        <ErrorState title={t('inventory.invalid_filters')} />
+      </section>
+    );
+  }
+  return <InventoryResults {...props} filters={filters} />;
+}
+
+// The applied filters live in the URL. Back, Forward and same-tab navigation
+// must all update the list, even when the page never unmounts.
+function setFilters(next: React.SetStateAction<Filters>) {
+  const current = parseFiltersFromSearch(window.location.search);
+  if (!current) return;
+  const filters = typeof next === 'function' ? next(current) : next;
+  replaceLocation(`${routePath('inventory')}${filtersToUrl(filters)}`);
+}
+
+function InventoryResults({ setError, onAskInChat, filters }: InventoryProps & { filters: Filters }) {
   const { t, locale, formatNumber } = useI18n();
   const [viewsOpen, setViewsOpen] = useState(false);
   const [items, setItems] = useState<InventoryItem[]>([]);
+  const [workflow, setWorkflow] = useState<InventoryWorkflow>({});
+  const [workflowChanged, setWorkflowChanged] = useState(false);
+  const stages = useMemo(() => workflowStages(workflow.enabled_stages), [workflow.enabled_stages]);
+  const revision = workflow.workflow_revision;
+  const mode = workflow.workflow_mode;
+  const dryRun = Boolean(workflow.workflow_dry_run);
+  // A later page or one row refresh must not silently change how an earlier
+  // selection will run. Only a complete reload can adopt a different revision.
+  const sameWorkflow = useCallback((data: InventoryWorkflow) => {
+    if (data.workflow_revision === revision) return true;
+    setWorkflowChanged(true);
+    return false;
+  }, [revision]);
   const [total, setTotal] = useState<number>(0);
+  const [nextPage, setNextPage] = useState<PagePosition | null>(null);
+  const [inventoryChanged, setInventoryChanged] = useState(false);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
-  const [filters, setFilters] = useState<Filters>(() => parseFiltersFromUrl());
-  const [searchText, setSearchText] = useState<string>(() => {
-    const f = parseFiltersFromUrl();
-    return f.id != null ? String(f.id) : (f.q ?? '');
-  });
+  const appliedSearch = filters.id != null ? String(filters.id) : (filters.q ?? '');
+  const [draftSearch, setDraftSearch] = useState<string | null>(null);
+  const searchText = draftSearch ?? appliedSearch;
+  const searchPending = searchText.trim() !== appliedSearch.trim();
+  const invalidId = searchPending && /^\d+$/.test(searchText.trim()) && parseDocumentId(searchText) === null;
+  useEffect(() => setDraftSearch(null), [appliedSearch]);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [duplicatesOpen, setDuplicatesOpen] = useState(false);
   const [diagnoseDocumentId, setDiagnoseDocumentId] = useState<number | null>(null);
@@ -62,6 +121,7 @@ export function Inventory({
   const [diagnoseMissing, setDiagnoseMissing] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
   const [notice, setNotice] = useState<string | null>(null);
+  const [statusOutdated, setStatusOutdated] = useState(false);
   // #429: a failed first-page load is shown as an error state, not "no results".
   const [loadError, setLoadError] = useState<string | null>(null);
   // #426: per-row pending state; the ref blocks a double click synchronously.
@@ -85,7 +145,7 @@ export function Inventory({
 
   // #447: apply a saved view — replace the filters and the search box text.
   const applyFilters = useCallback((next: Filters) => {
-    setSearchText(next.id != null ? String(next.id) : (next.q ?? ''));
+    setDraftSearch(null);
     setFilters(next);
   }, []);
 
@@ -97,18 +157,6 @@ export function Inventory({
     () => new Set(Array.from(selected).filter((documentId) => visibleDocumentIds.has(documentId))),
     [selected, visibleDocumentIds]
   );
-
-  // Sync filters → URL whenever filters change.
-  const urlSyncRef = useRef(true);
-  useEffect(() => {
-    if (!urlSyncRef.current) return;
-    const next = filtersToUrl(filters);
-    const current = window.location.search;
-    if (next !== current) {
-      // Through the router so the app shell sees the new query string. (#424)
-      replaceLocation(`${window.location.pathname}${next}`);
-    }
-  }, [filters]);
 
   // Monotonic request id: a slower earlier response (e.g. after a fast filter
   // change) must never overwrite the result of a newer in-flight request.
@@ -122,6 +170,11 @@ export function Inventory({
     setSelected(new Set());
     setItems([]);
     setTotal(0);
+    setNextPage(null);
+    setInventoryChanged(false);
+    setWorkflowChanged(false);
+    setNotice(null);
+    setStatusOutdated(false);
     setLoading(true);
     setLoadError(null);
     return api
@@ -129,7 +182,14 @@ export function Inventory({
       .then((data) => {
         if (requestId !== requestIdRef.current) return;
         setItems(data.items);
+        setWorkflow({
+          workflow_revision: data.workflow_revision,
+          enabled_stages: data.enabled_stages,
+          workflow_mode: data.workflow_mode,
+          workflow_dry_run: data.workflow_dry_run
+        });
         setTotal(data.total);
+        setNextPage(followingPage(data));
         // The operator may have selected an old row while the refresh was in
         // flight. The replacing response defines a new selection context.
         setSelected(new Set());
@@ -147,19 +207,26 @@ export function Inventory({
   }, [filters, t]);
 
   const loadMore = useCallback(() => {
-    const requestId = ++requestIdRef.current;
+    if (!nextPage) return;
+    // Appending a page retains the current query and in-flight row actions.
+    const requestId = requestIdRef.current;
     return api
-      .inventory({ ...filtersToParams(filters), offset: items.length, limit: PAGE_SIZE })
+      .inventory({ ...filtersToParams(filters), ...nextPage, limit: PAGE_SIZE })
       .then((data) => {
-        if (requestId !== requestIdRef.current) return;
-        setItems((prev) => [...prev, ...data.items]);
+        if (requestId !== requestIdRef.current || !sameWorkflow(data)) return;
+        setItems((prev) => {
+          const ids = new Set(prev.map((item) => item.paperless_document_id));
+          return [...prev, ...data.items.filter((item) => !ids.has(item.paperless_document_id))];
+        });
+        if (data.total !== total) setInventoryChanged(true);
         setTotal(data.total);
+        setNextPage(followingPage(data));
       })
       .catch((err) => {
         if (requestId !== requestIdRef.current) return;
         setError(localizedErrorMessage(err, t));
       });
-  }, [filters, items.length, setError, t]);
+  }, [filters, nextPage, sameWorkflow, total, setError, t]);
 
   useEffect(() => {
     // Query changes are result boundaries. Invalidate requests and remove the
@@ -169,6 +236,10 @@ export function Inventory({
     setSelected(new Set());
     setItems([]);
     setTotal(0);
+    setNextPage(null);
+    setInventoryChanged(false);
+    setNotice(null);
+    setStatusOutdated(false);
     setLoading(true);
     // Debounce filter-driven reloads so rapid changes (date pickers, toggles)
     // collapse into one 500-row query instead of firing per change. The
@@ -180,57 +251,69 @@ export function Inventory({
     return () => window.clearTimeout(handle);
   }, [filters, loadFirst]);
 
-  const commitSearch = useCallback(() => {
+  const commitSearch = () => {
+    if (invalidId) return;
+    setDraftSearch(null);
+    if (!searchPending) return;
     const trimmed = searchText.trim();
-    if (!trimmed) {
-      setFilters((f) => ({ ...f, id: undefined, q: undefined }));
-      return;
-    }
-    if (/^\d+$/.test(trimmed)) {
-      setFilters((f) => ({ ...f, id: Number(trimmed), q: undefined }));
-    } else {
-      setFilters((f) => ({ ...f, q: trimmed, id: undefined }));
-    }
-  }, [searchText]);
+    const id = parseDocumentId(trimmed) ?? undefined;
+    setFilters((current) => ({ ...current, id, q: id ? undefined : trimmed || undefined }));
+  };
 
   // Re-fetch just one document and patch it into the loaded list, keeping
   // every loaded page, the selection and the scroll position (#426).
   const refreshRow = useCallback(async (documentId: number) => {
     const contextId = requestIdRef.current;
     try {
-      const data = await api.inventory({ id: documentId, offset: 0, limit: 1 });
+      const data = await api.inventory({ ...filtersToParams(filters), id: documentId, offset: 0, limit: 1 });
       // A query change in the meantime replaced the list; do not patch it.
-      if (contextId !== requestIdRef.current) return;
+      if (contextId !== requestIdRef.current || !sameWorkflow(data)) return;
       const fresh = data.items.find((item) => item.paperless_document_id === documentId);
-      if (!fresh) return;
+      if (!fresh) {
+        // The document can leave the current filter when its status changes.
+        setItems((current) => current.filter((item) => item.paperless_document_id !== documentId));
+        setSelected((current) => {
+          const next = new Set(current);
+          next.delete(documentId);
+          return next;
+        });
+        setTotal((current) => Math.max(0, current - 1));
+        return;
+      }
       setItems((current) =>
         current.map((item) => (item.paperless_document_id === documentId ? fresh : item))
       );
     } catch {
-      // The trigger itself succeeded; a failed row refresh keeps the old row.
+      // The trigger succeeded. Keep the old row and do not suggest rerunning it.
+      if (contextId === requestIdRef.current) setStatusOutdated(true);
     }
-  }, []);
+  }, [filters, sameWorkflow]);
 
   const triggerRow = useCallback(
     async (documentId: number, stages: Stage[]) => {
-      if (rowActionsInFlight.current.has(documentId)) return;
+      if (workflowChanged || rowActionsInFlight.current.has(documentId)) return;
       rowActionsInFlight.current.add(documentId);
       setPendingRows(new Set(rowActionsInFlight.current));
       setNotice(null);
+      const context = requestIdRef.current;
       try {
-        const context = requestIdRef.current;
-        const result = await api.triggerDocument(documentId, stages);
+        const result = await api.triggerDocument(documentId, stages, revision);
         if (context !== requestIdRef.current) return;
         setNotice(t(result.created ? 'inventory.trigger_queued' : 'inventory.trigger_reused', { id: documentId }));
         await refreshRow(documentId);
       } catch (err) {
+        if (context !== requestIdRef.current) return;
+        if (isApiError(err) && err.status === 409) {
+          setWorkflowChanged(true);
+          return;
+        }
         setError(localizedErrorMessage(err, t));
       } finally {
         rowActionsInFlight.current.delete(documentId);
         setPendingRows(new Set(rowActionsInFlight.current));
       }
     },
-    [refreshRow, setError, t]
+    [refreshRow, revision, setError, t, workflowChanged]
   );
 
   const triggerOcr = useCallback((documentId: number) => void triggerRow(documentId, ['ocr']), [triggerRow]);
@@ -273,49 +356,62 @@ export function Inventory({
   const refreshLoaded = useCallback(async (context: number) => {
     if (requestIdRef.current !== context) return;
     const requestId = ++requestIdRef.current;
-    const rows: InventoryItem[] = [];
+    const rows = new Map<number, InventoryItem>();
     const target = Math.max(items.length, PAGE_SIZE);
-    let count = target;
+    let position: PagePosition | null = { offset: 0 };
+    let count = 0;
+    let changed = false;
     try {
-      while (rows.length < Math.min(count, target)) {
+      while (position && rows.size < target) {
         const data = await api.inventory({
-          ...filtersToParams(filters), offset: rows.length, limit: Math.min(PAGE_SIZE, target - rows.length)
+          ...filtersToParams(filters), ...position, limit: Math.min(PAGE_SIZE, target - rows.size)
         });
-        if (requestId !== requestIdRef.current) return;
+        if (requestId !== requestIdRef.current || !sameWorkflow(data)) return;
+        if (rows.size && count !== data.total) changed = true;
         count = data.total;
-        if (data.items.length === 0) break;
-        rows.push(...data.items);
+        const previousSize = rows.size;
+        for (const item of data.items) rows.set(item.paperless_document_id, item);
+        position = followingPage(data);
+        if (rows.size === previousSize) break;
       }
-      setItems(rows);
+      setItems([...rows.values()]);
       setTotal(count);
+      setNextPage(position);
+      setInventoryChanged(changed);
+      setStatusOutdated(false);
     } catch (err) {
       if (requestId === requestIdRef.current) setError(localizedErrorMessage(err, t));
     }
-  }, [filters, items.length, setError, t]);
+  }, [filters, items.length, sameWorkflow, setError, t]);
 
   const rerunSelected = useCallback(async () => {
     // Only IDs in the rendered result may reach the bulk endpoint, even if a
     // future state-management regression leaves a hidden ID in `selected`.
     const ids = Array.from(visibleSelected);
-    if (ids.length === 0 || ids.length > MAX_RERUN_DOCUMENTS) return;
+    if (workflowChanged || searchPending || !stages.length || ids.length === 0 || ids.length > MAX_RERUN_DOCUMENTS) return;
     const context = requestIdRef.current;
     // #417: bulk re-run queues AI work for every selected document.
     const confirmed = await confirm({
-      title: t('inventory.rerun_confirm.title', { count: ids.length }),
-      description: t('inventory.rerun_confirm.description', { count: ids.length }),
+      title: t('inventory.rerun_confirm.title', { count: formatNumber(ids.length) }),
+      description: t('inventory.rerun_confirm.description', { steps: workflowStageLabel(stages, t) }),
       confirmLabel: t('inventory.rerun_selected'),
-      tone: 'default'
+      details: mode && <p>{manualRunEffect(mode, dryRun, t)}</p>,
+      tone: mode === 'full_auto' && !dryRun ? 'danger' : 'default'
     });
     if (!confirmed || requestIdRef.current !== context) return;
     setNotice(null);
     await run(setBusy, setError, async () => {
-      const result = await api.bulkRerun(ids, RERUN_STAGES);
-      if (requestIdRef.current !== context) return;
+      const result = await api.bulkRerun(ids, stages, revision).catch((error) => {
+        if (!isApiError(error) || error.status !== 409) throw error;
+        if (requestIdRef.current === context) setWorkflowChanged(true);
+        return null;
+      });
+      if (!result || requestIdRef.current !== context) return;
       setSelected(new Set());
-      setNotice(t('inventory.rerun_done', { count: result.created, reused: result.reused }));
+      setNotice(t('inventory.rerun_done', { count: formatNumber(result.created), reused: formatNumber(result.reused) }));
       await refreshLoaded(context);
     }, t);
-  }, [visibleSelected, confirm, refreshLoaded, setError, t]);
+  }, [visibleSelected, stages, revision, mode, dryRun, workflowChanged, searchPending, confirm, refreshLoaded, setError, t]);
 
   const openDiagnose = useCallback(
     async (documentId: number) => {
@@ -355,14 +451,19 @@ export function Inventory({
     setDiagnoseMissing(false);
   }, []);
 
-  const hasMore = items.length < total;
+  const hasMore = nextPage !== null;
+  const changed = inventoryChanged || (!hasMore && items.length !== total);
 
   return (
     <section className="page inventory-page">
       <header className="page-header">
         <h2>{t('inventory.title')}</h2>
         {!loadError && !loading && (
-          <span className="inventory-count">{t('inventory.count_label', { shown: formatNumber(items.length), total: formatNumber(total) })}</span>
+          <span className="inventory-count">
+            {changed
+              ? t('inventory.loaded_count', { shown: formatNumber(items.length) })
+              : t('inventory.count_label', { shown: formatNumber(items.length), total: formatNumber(total) })}
+          </span>
         )}
       </header>
 
@@ -371,7 +472,9 @@ export function Inventory({
           filters={filters}
           setFilters={setFilters}
           searchText={searchText}
-          setSearchText={setSearchText}
+          setSearchText={setDraftSearch}
+          searchPending={searchPending}
+          invalidId={invalidId}
           commitSearch={commitSearch}
           busy={busy}
           setBusy={setBusy}
@@ -385,7 +488,8 @@ export function Inventory({
           setDuplicatesOpen={setDuplicatesOpen}
         />
 
-        <SavedViewsBar filters={filters} applyFilters={applyFilters} setError={setError} />
+        <SavedViewsBar filters={filters} applyFilters={applyFilters} searchPending={searchPending} setError={setError} />
+        <AppliedFilters filters={filters} setFilters={setFilters} languages={languages} facets={facets.data ?? null} />
       </div>
 
       {advancedOpen && (
@@ -394,10 +498,18 @@ export function Inventory({
 
       {duplicatesOpen && <DuplicatesPanel setError={setError} />}
 
-      <div className="toolbar inventory-selection-bar" data-active={visibleSelected.size > 0}>
+      {workflowChanged && (
+        <div className="toolbar inventory-selection-bar" role="alert">
+          <span>{t('inventory.workflow_changed')}</span>
+          <button className="secondary-button" disabled={busy} onClick={() => void loadFirst()}>
+            <RotateCcw size={16} aria-hidden="true" /> {t('generic.reload')}
+          </button>
+        </div>
+      )}
+      <div className="toolbar inventory-selection-bar" data-active={!workflowChanged && visibleSelected.size > 0}>
         <button
           className="primary-button"
-          disabled={busy || visibleSelected.size === 0 || visibleSelected.size > MAX_RERUN_DOCUMENTS}
+          disabled={workflowChanged || !stages.length || busy || searchPending || visibleSelected.size === 0 || visibleSelected.size > MAX_RERUN_DOCUMENTS}
           onClick={() => void rerunSelected()}
         >
           <RotateCcw size={16} /> {t('inventory.rerun_selected')}
@@ -405,7 +517,7 @@ export function Inventory({
         {onAskInChat && (
           <button
             className="secondary-button"
-            disabled={visibleSelected.size === 0 || visibleSelected.size > MAX_CHAT_DOCUMENTS}
+            disabled={searchPending || visibleSelected.size === 0 || visibleSelected.size > MAX_CHAT_DOCUMENTS}
             title={t('inventory.ask_in_chat_hint', { max: MAX_CHAT_DOCUMENTS })}
             onClick={() => onAskInChat(Array.from(visibleSelected).sort((a, b) => a - b))}
           >
@@ -413,6 +525,9 @@ export function Inventory({
           </button>
         )}
         <small className="field-hint">{t('inventory.selected_count', { count: visibleSelected.size })}</small>
+        {stages.length < WORKFLOW_STAGES.length && (
+          <small className="field-hint">{t('workflow.steps.title')} · {workflowStageLabel(stages, t)}</small>
+        )}
         {visibleSelected.size > MAX_RERUN_DOCUMENTS && (
           <small role="status">{t('inventory.rerun_limit', { max: MAX_RERUN_DOCUMENTS })}</small>
         )}
@@ -422,7 +537,10 @@ export function Inventory({
           </button>
         )}
       </div>
-      <div className="inline-notice inventory-notice" role="status">{notice}</div>
+      <div className="inline-notice inventory-notice" role="status">
+        {notice}
+        {statusOutdated && <span> {t('inventory.status_outdated')}</span>}
+      </div>
 
       <InventoryTable
         items={items}
@@ -430,19 +548,28 @@ export function Inventory({
         loadError={loadError}
         onRetry={() => void loadFirst()}
         pendingRows={pendingRows}
+        queueDisabled={workflowChanged}
         selected={visibleSelected}
         allOnPageSelected={allOnPageSelected}
         onToggleSelect={toggleSelect}
         onToggleSelectAll={toggleSelectAll}
         languages={languages}
         onTriggerOcr={triggerOcr}
-        onTriggerMetadata={triggerMetadata}
-        onTriggerPipeline={triggerPipeline}
+        onTriggerMetadata={stages.includes('metadata') ? triggerMetadata : undefined}
+        onTriggerPipeline={stages.length === WORKFLOW_STAGES.length ? triggerPipeline : undefined}
         onDiagnose={openDiagnose}
       />
 
+      {changed && !workflowChanged && (
+        <div className="toolbar inventory-changed">
+          <span role="status">{t('inventory.changed', { total: formatNumber(total) })}</span>
+          <button className="secondary-button" disabled={busy} onClick={() => void loadFirst()}>
+            {t('generic.reload')}
+          </button>
+        </div>
+      )}
       <InventoryPagination
-        hasMore={hasMore}
+        hasMore={!workflowChanged && hasMore}
         busy={busy}
         setBusy={setBusy}
         setError={setError}

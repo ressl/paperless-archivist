@@ -7,9 +7,7 @@ use archivist_apply::{
     review_apply_baseline_for_archive,
 };
 use archivist_core::{AuditEventInput, DocumentPatch, OldTagStrategy, RuntimeSettings, Stage};
-use archivist_db::{
-    DbPool, JobRecord, append_audit, complete_job, create_review_item, is_last_active_job,
-};
+use archivist_db::{DbPool, JobRecord, append_audit, complete_job, create_review_item};
 use archivist_paperless::{PaperlessClient, PaperlessDocumentDetail, document_date_equals};
 use serde_json::json;
 use tracing::warn;
@@ -108,6 +106,29 @@ pub(crate) async fn tags_for_old_tag_strategy(
     ))
 }
 
+/// A long model call can outlive an operator's mode change. A review job
+/// stays a review, and a job started in full auto may now need a human too.
+pub(crate) async fn auto_apply_permitted(
+    pool: &DbPool,
+    paperless: &PaperlessClient,
+    settings: &RuntimeSettings,
+    job: &JobRecord,
+) -> Result<bool> {
+    if settings.workflow.dry_run || !settings.workflow.mode.auto_apply_validated_suggestions() {
+        return Ok(false);
+    }
+    let live = archivist_db::get_runtime_settings(pool).await?;
+    match archivist_db::check_automatic_write(
+        &live,
+        &paperless.archive_identity(),
+        archivist_db::AutomaticWrite::for_job(job),
+    ) {
+        Ok(()) => Ok(true),
+        Err(error) if error.is::<archivist_db::AutomaticWriteDisabled>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_patch_result(
     pool: &DbPool,
@@ -120,14 +141,26 @@ pub(crate) async fn handle_patch_result(
     review_metadata: Option<serde_json::Value>,
     lease_owner: &str,
 ) -> Result<()> {
-    // Effective routing policy is the live runtime workflow mode, not the per-run mode that was
-    // stamped onto pipeline_runs at queue time. Per-run mode is captured at queue time from the
-    // runtime default, so once a batch is queued it cannot follow later operator policy changes
-    // (e.g. operator flips runtime from manual_review to full_auto). Honoring runtime mode here
-    // matches the operator's live intent and the dashboard mode badge. Per-run mode is still
-    // recorded for audit/UX context. dry_run always forces review regardless of mode.
-    let auto_apply = settings.workflow.mode.auto_apply_validated_suggestions();
-    if !auto_apply || settings.workflow.dry_run {
+    if !auto_apply_permitted(pool, paperless, settings, job).await?
+        || apply_patch_with_workflow_tags(
+            pool,
+            paperless,
+            settings,
+            job,
+            document,
+            patch.clone(),
+            &archivist_apply::PendingNewObjects::default(),
+            lease_owner,
+        )
+        .await?
+        .is_none()
+    {
+        let dry_run = settings.workflow.mode.auto_apply_validated_suggestions()
+            && (settings.workflow.dry_run
+                || archivist_db::get_runtime_settings(pool)
+                    .await?
+                    .workflow
+                    .dry_run);
         let baseline = review_apply_baseline_for_archive(document, paperless);
         let mut review_patch = serde_json::to_value(patch)?;
         if let Some(metadata) = review_metadata
@@ -136,7 +169,7 @@ pub(crate) async fn handle_patch_result(
             object.insert("standard_metadata".to_owned(), metadata);
         }
         let mut review_warnings = warnings;
-        if settings.workflow.dry_run && auto_apply {
+        if dry_run {
             review_warnings.push(
                 "Dry-run is enabled: validated patch was evaluated but not auto-applied."
                     .to_owned(),
@@ -159,7 +192,7 @@ pub(crate) async fn handle_patch_result(
             );
             return Ok(());
         };
-        if settings.workflow.dry_run && auto_apply {
+        if dry_run {
             append_audit(
                 pool,
                 AuditEventInput {
@@ -182,19 +215,6 @@ pub(crate) async fn handle_patch_result(
         }
         return Ok(());
     }
-    let final_run_stage = is_last_active_job(pool, job.run_id, job.id).await?;
-    apply_patch_with_workflow_tags(
-        pool,
-        paperless,
-        settings,
-        job,
-        document,
-        patch,
-        &archivist_apply::PendingNewObjects::default(),
-        final_run_stage,
-        lease_owner,
-    )
-    .await?;
     if !complete_job(
         pool,
         job,
@@ -215,12 +235,11 @@ pub(crate) async fn handle_patch_result(
 /// Which workflow tags a terminal outcome that wrote no business patch must
 /// remove and add (#400). A permanent failure aborts the whole run, so every
 /// trigger goes and the failure markers are set; a skip retires only the
-/// triggers of this stage, plus `trigger_process` when it was the run's last
-/// active stage (mirroring the success path).
+/// triggers of this stage, plus `trigger_process` once the workflow is complete.
 fn terminal_trigger_tag_plan(
     tags: &archivist_core::WorkflowTags,
     stage: Stage,
-    final_run_stage: bool,
+    workflow_complete: bool,
     failed: bool,
 ) -> (Vec<&str>, Vec<&str>) {
     if failed {
@@ -230,7 +249,7 @@ fn terminal_trigger_tag_plan(
         );
     }
     let mut removals = tags.trigger_tags_requesting_stage(stage);
-    if final_run_stage {
+    if workflow_complete {
         removals.push(tags.trigger_process.as_str());
     }
     (removals, Vec::new())
@@ -268,20 +287,25 @@ pub(crate) async fn deliver_workflow_tags(
         let tags = &settings.workflow.tags;
         let operations = if update.outcome == "completed" {
             archivist_apply::completion_tag_operations(
+                pool,
                 &paperless,
                 &mut catalog,
-                tags,
+                &settings.workflow,
                 update.stage,
-                update.final_stage,
+                update.final_stage.then_some(update.job_id),
             )
             .await?
         } else {
-            let (remove, add) = terminal_trigger_tag_plan(
-                tags,
-                update.stage,
-                update.final_stage,
-                update.outcome == "failed",
-            );
+            let complete = update.outcome != "failed"
+                && update.final_stage
+                && archivist_db::job_completes_workflow(
+                    pool,
+                    update.job_id,
+                    &settings.workflow.enabled_stages,
+                )
+                .await?;
+            let (remove, add) =
+                terminal_trigger_tag_plan(tags, update.stage, complete, update.outcome == "failed");
             let removals = catalog
                 .iter()
                 .filter(|tag| {
@@ -325,22 +349,22 @@ pub(crate) async fn apply_patch_with_workflow_tags(
     document: &PaperlessDocumentDetail,
     mut patch: DocumentPatch,
     pending: &archivist_apply::PendingNewObjects,
-    final_run_stage: bool,
     lease_owner: &str,
-) -> Result<ApplyExecution> {
+) -> Result<Option<ApplyExecution>> {
     let source_key = format!("job:{}", job.id);
     let mut catalog = paperless.list_tags().await?;
     let tag_operations = archivist_apply::completion_tag_operations(
+        pool,
         paperless,
         &mut catalog,
-        &settings.workflow.tags,
+        &settings.workflow,
         job.stage,
-        final_run_stage,
+        Some(job.id),
     )
     .await?;
     prune_unchanged_patch_fields(&mut patch, document);
     let before_value = audit_before_for_patch(document, &patch);
-    let execution = apply_document_with_objects(
+    let execution = match apply_document_with_objects(
         pool,
         paperless,
         ApplyRequest {
@@ -354,7 +378,7 @@ pub(crate) async fn apply_patch_with_workflow_tags(
             review_id: None,
             patch,
             before: Some(before_value),
-            metadata: json!({ "stage": job.stage }),
+            metadata: json!({ "stage": job.stage, "workflow_managed": job.payload["workflow_managed"] == true }),
             review_revert_status: None,
             review_precondition: Some(ReviewApplyPrecondition {
                 baseline: review_apply_baseline_for_archive(document, paperless),
@@ -367,7 +391,14 @@ pub(crate) async fn apply_patch_with_workflow_tags(
             archivist_apply::NewObjectPolicy::from_settings(settings),
         )),
     )
-    .await?;
+    .await
+    {
+        Ok(execution) => execution,
+        // The policy changed during a Paperless read. Keep the unmodified
+        // proposal and its baseline for the normal review path.
+        Err(error) if error.is::<archivist_db::AutomaticWriteDisabled>() => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if execution.custom_fields_dropped() {
         audit_custom_fields_dropped(
             pool,
@@ -378,7 +409,7 @@ pub(crate) async fn apply_patch_with_workflow_tags(
         )
         .await?;
     }
-    Ok(execution)
+    Ok(Some(execution))
 }
 
 /// Keep the existing operator-visible marker when the shared durable executor
@@ -569,6 +600,102 @@ mod tests {
             custom_fields: serde_json::Value::Null,
             original_file_name: Some("document.pdf".to_owned()),
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+    async fn ocr_switch_during_inference_retains_the_proposal_for_review() {
+        use archivist_core::ProcessingMode;
+        use sqlx::Executor;
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            return;
+        };
+        let pool = archivist_db::connect(&url, 3).await.unwrap();
+        archivist_db::migrate(&pool).await.unwrap();
+        let mut started = RuntimeSettings::default();
+        started.workflow.mode = ProcessingMode::FullAuto;
+        started.paperless.base_url = "http://127.0.0.1:1".into();
+        let paperless = PaperlessClient::new(
+            &started.paperless.base_url,
+            secrecy::SecretString::from("test".to_owned()),
+            1,
+        )
+        .unwrap();
+        let document = document_detail();
+        for (mode, dry_run, disable_ocr) in [
+            (ProcessingMode::ManualReview, false, false),
+            (ProcessingMode::FullAuto, true, false),
+            (ProcessingMode::FullAuto, false, true),
+        ] {
+            pool.execute(
+                "truncate document_inventory, pipeline_runs, jobs, review_items,
+                          audit_events restart identity cascade",
+            )
+            .await
+            .unwrap();
+            archivist_db::create_run_with_jobs(
+                &pool,
+                document.id,
+                &[Stage::Ocr],
+                ProcessingMode::FullAuto,
+                "manual",
+                if disable_ocr { "webhook" } else { "test" },
+            )
+            .await
+            .unwrap();
+            let job = archivist_db::claim_jobs(&pool, 1, "worker", 300)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut live = started.clone();
+            live.workflow.mode = mode;
+            live.workflow.dry_run = dry_run;
+            if disable_ocr {
+                live.workflow.enabled_stages = vec![Stage::Metadata];
+                assert_eq!(job.payload["workflow_managed"], true);
+            }
+            sqlx::query(
+                "insert into settings (key, value) values ('runtime', $1)
+                         on conflict (key) do update set value = excluded.value",
+            )
+            .bind(json!(live))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let patch = serde_json::from_value(json!({"content": "New OCR proposal"})).unwrap();
+            handle_patch_result(
+                &pool,
+                &paperless,
+                &started,
+                &job,
+                &document,
+                patch,
+                vec![],
+                None,
+                "worker",
+            )
+            .await
+            .expect("the switch must not need a Paperless request");
+            let pending = archivist_db::list_reviews(&pool, Some("pending"), 10)
+                .await
+                .unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].suggested_patch["content"], "New OCR proposal");
+            assert_eq!(
+                pending[0].validation_warnings.as_array().unwrap().len(),
+                usize::from(dry_run)
+            );
+            let status: String = sqlx::query_scalar("select status from jobs where id = $1")
+                .bind(job.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(status, "waiting_review");
+        }
+        pool.execute("delete from settings where key = 'runtime'")
+            .await
+            .unwrap();
     }
 
     #[test]

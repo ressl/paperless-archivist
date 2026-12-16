@@ -6,8 +6,9 @@ use std::sync::LazyLock;
 
 use archivist_core::{ProcessingMode, Stage, WorkflowRules};
 use archivist_db::{
-    completed_document_ids_missing_full_tag, connect, create_run_with_jobs, migrate,
-    queue_missing_pipeline, release_completion_tag_reservation, reserve_completion_tag_reconcile,
+    completed_document_ids_missing_full_tag, connect, create_run_with_jobs, job_completes_workflow,
+    migrate, queue_missing_pipeline, release_completion_tag_reservation,
+    reserve_completion_tag_reconcile,
 };
 use sqlx::{Executor, Row};
 use tokio::{
@@ -16,6 +17,290 @@ use tokio::{
 };
 
 static DB_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn skipped_jobs_distinguish_a_disabled_stage_from_a_completed_policy_decision() {
+    let _guard = DB_LOCK.lock().await;
+    let pool = connect(&std::env::var("DATABASE_URL").unwrap(), 4)
+        .await
+        .unwrap();
+    migrate(&pool).await.unwrap();
+    pool.execute(
+        "truncate document_inventory, pipeline_runs, audit_events restart identity cascade",
+    )
+    .await
+    .unwrap();
+    for (doc, before, disabled, expected) in [
+        (1, "unknown", true, "unknown"),
+        (2, "rejected", true, "rejected"),
+        (3, "succeeded", true, "succeeded"),
+        (4, "failed", true, "failed"),
+        (5, "unknown", false, "skipped"),
+    ] {
+        create_run_with_jobs(
+            &pool,
+            doc,
+            &[Stage::Metadata],
+            ProcessingMode::ManualReview,
+            "manual",
+            "test",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "update document_inventory set metadata_status = $2 where paperless_document_id = $1",
+        )
+        .bind(doc)
+        .bind(before)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let jobs = archivist_db::claim_jobs_for_archive(
+            &pool,
+            1,
+            "no-op-worker",
+            300,
+            Some("archive-a"),
+            true,
+        )
+        .await
+        .unwrap();
+        let job = &jobs[0];
+        let result = if disabled {
+            serde_json::json!({"skipped":"no metadata fields are enabled in workflow settings", "skip_reason":"stage_disabled"})
+        } else {
+            serde_json::json!({"skipped":"all metadata fields skipped by model omission or overwrite policy"})
+        };
+        assert!(
+            archivist_db::complete_job(&pool, job, "no-op-worker", result)
+                .await
+                .unwrap()
+        );
+        let status: String = sqlx::query_scalar(
+            "select metadata_status from document_inventory where paperless_document_id = $1",
+        )
+        .bind(doc)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, expected, "document {doc}");
+        let updates = sqlx::query_scalar::<_, i64>(
+            "select count(*) from workflow_tag_updates where job_id = $1",
+        )
+        .bind(job.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if disabled {
+            assert_eq!(updates, 0, "an inactive step must not consume trigger tags");
+            assert!(
+                !job_completes_workflow(&pool, job.id, &[Stage::Metadata])
+                    .await
+                    .unwrap()
+            );
+        } else {
+            assert_eq!(updates, 1, "a policy skip still handles the request");
+            assert!(
+                job_completes_workflow(&pool, job.id, &[Stage::Metadata])
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn historical_disabled_metadata_is_reopened_only_for_an_unambiguous_first_attempt() {
+    let _guard = DB_LOCK.lock().await;
+    let pool = connect(&std::env::var("DATABASE_URL").unwrap(), 4)
+        .await
+        .unwrap();
+    migrate(&pool).await.unwrap();
+    pool.execute("truncate document_inventory, pipeline_runs, audit_events, settings restart identity cascade")
+        .await.unwrap();
+    let archive = archivist_db::get_runtime_settings(&pool)
+        .await
+        .unwrap()
+        .paperless
+        .archive_identity()
+        .unwrap();
+    let stages = [Stage::Metadata];
+    for doc in [1, 2, 3, 4, 5, 6, 7, 8, 8] {
+        create_run_with_jobs(
+            &pool,
+            doc,
+            &stages,
+            ProcessingMode::ManualReview,
+            "manual",
+            "test",
+        )
+        .await
+        .unwrap();
+        let jobs = archivist_db::claim_jobs_for_archive(
+            &pool,
+            1,
+            "legacy-worker",
+            300,
+            Some(&archive),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            archivist_db::complete_job(&pool, &jobs[0], "legacy-worker", serde_json::json!({}))
+                .await
+                .unwrap()
+        );
+    }
+    pool.execute(r#"
+        update jobs set result = '{"skipped":"no metadata fields are enabled in workflow settings"}'
+            where paperless_document_id <> 6;
+        update jobs set tag_archive_identity = 'other' where paperless_document_id = 4;
+        update document_inventory set has_full_completion_tag = true where paperless_document_id = 2;
+        update document_inventory set has_tagging_completion_tag = true where paperless_document_id = 3;
+        update document_inventory set metadata_status = 'rejected' where paperless_document_id = 5;
+        update document_inventory set last_run_id = null where paperless_document_id = 7;
+    "#).await.unwrap();
+    assert!(
+        archivist_db::repair_disabled_metadata_status(&pool, "other")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        archivist_db::repair_disabled_metadata_status(&pool, &archive)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        archivist_db::repair_disabled_metadata_status(&pool, &archive)
+            .await
+            .unwrap(),
+        0
+    );
+    let states: Vec<String> = sqlx::query_scalar(
+        "select metadata_status from document_inventory order by paperless_document_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        states,
+        [
+            "unknown",
+            "succeeded",
+            "succeeded",
+            "succeeded",
+            "rejected",
+            "succeeded",
+            "succeeded",
+            "succeeded"
+        ]
+    );
+    let queued = queue_missing_pipeline(
+        &pool,
+        &stages,
+        ProcessingMode::ManualReview,
+        "auto-selector",
+        "worker",
+        &WorkflowRules::default(),
+        Some(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued, 1);
+    let selected: Vec<i32> =
+        sqlx::query_scalar("select paperless_document_id from jobs where status = 'queued'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(selected, vec![1]);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn a_one_stage_run_cannot_claim_the_other_stage_was_processed() {
+    let _db_lock = DB_LOCK.lock().await;
+    let pool = connect(&std::env::var("DATABASE_URL").unwrap(), 4)
+        .await
+        .unwrap();
+    migrate(&pool).await.unwrap();
+    pool.execute(
+        "truncate document_inventory, pipeline_runs, audit_events restart identity cascade",
+    )
+    .await
+    .unwrap();
+    let both = [Stage::Ocr, Stage::Metadata];
+    for (doc, stage) in [(1, Stage::Ocr), (2, Stage::Metadata)] {
+        let run = create_run_with_jobs(
+            &pool,
+            doc,
+            &[stage],
+            ProcessingMode::ManualReview,
+            "manual",
+            "test",
+        )
+        .await
+        .unwrap();
+        let job = sqlx::query_scalar("select id from jobs where run_id = $1")
+            .bind(run)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!job_completes_workflow(&pool, job, &both).await.unwrap());
+        assert!(job_completes_workflow(&pool, job, &[stage]).await.unwrap());
+        assert!(!job_completes_workflow(&pool, job, &[]).await.unwrap());
+        // Prior work can be known from a sync or a terminal local decision.
+        sqlx::query(
+            "update document_inventory set
+               has_tagging_completion_tag = ($1 = 1),
+               ocr_status = case when $1 = 2 then 'skipped' else 'unknown' end
+             where paperless_document_id = $1",
+        )
+        .bind(doc)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(job_completes_workflow(&pool, job, &both).await.unwrap());
+        sqlx::query(
+            "update document_inventory set last_run_id = null where paperless_document_id = $1",
+        )
+        .bind(doc)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(!job_completes_workflow(&pool, job, &both).await.unwrap());
+    }
+    let run = create_run_with_jobs(&pool, 3, &both, ProcessingMode::FullAuto, "manual", "test")
+        .await
+        .unwrap();
+    let jobs: Vec<uuid::Uuid> =
+        sqlx::query_scalar("select id from jobs where run_id = $1 order by stage_priority")
+            .bind(run)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(
+        !job_completes_workflow(&pool, jobs[0], &[Stage::Ocr])
+            .await
+            .unwrap()
+    );
+    assert!(!job_completes_workflow(&pool, jobs[1], &both).await.unwrap());
+    sqlx::query("update jobs set status='succeeded' where id=$1")
+        .bind(jobs[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.execute(
+        "update document_inventory set ocr_status='succeeded' where paperless_document_id=3",
+    )
+    .await
+    .unwrap();
+    assert!(job_completes_workflow(&pool, jobs[1], &both).await.unwrap());
+}
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]

@@ -557,6 +557,10 @@ pub async fn mark_run_running(pool: &DbPool, run_id: Uuid, _document_id: i32) ->
     Ok(())
 }
 
+/// The worker did no work because the workflow had changed. This differs
+/// from a completed model call that legitimately produced no patch.
+pub const STAGE_DISABLED_REASON: &str = "stage_disabled";
+
 /// Mark a job succeeded, but only if `lease_owner` still owns the lease. Returns
 /// `true` when our row matched (we owned the lease and applied the completion)
 /// and `false` when no row matched — the lease was lost to another replica that
@@ -636,16 +640,22 @@ async fn complete_job_tx(
         return Ok(false);
     }
 
-    set_inventory_stage_status_tx(
-        tx,
-        job.paperless_document_id,
-        job.stage,
-        "succeeded",
-        None,
-        false,
-        Some(job.run_id),
-    )
-    .await?;
+    let skipped = result.get("skipped").is_some();
+    let disabled = result.get("skip_reason").and_then(Value::as_str) == Some(STAGE_DISABLED_REASON);
+    // The lease and run can settle without claiming that this document was
+    // processed. Preserve earlier decisions and eligibility on reactivation.
+    if !disabled {
+        set_inventory_stage_status_tx(
+            tx,
+            job.paperless_document_id,
+            job.stage,
+            if skipped { "skipped" } else { "succeeded" },
+            None,
+            false,
+            Some(job.run_id),
+        )
+        .await?;
+    }
 
     // Succeed the run once nothing is left, otherwise reset it to 'queued'
     // while stage N+1 is pending. Without the reset, runs that went through a
@@ -654,7 +664,7 @@ async fn complete_job_tx(
     // next-stage jobs were waiting in the queue. #410/#414 via the mirror.
     settle_run_after_stage_tx(tx, job.run_id).await?;
 
-    if result.get("skipped").is_some() {
+    if skipped && !disabled {
         enqueue_terminal_tags_tx(tx, job.id, "skipped").await?;
     }
     // Job and intent settle atomically, including after a lost worker lease.
@@ -705,24 +715,49 @@ async fn complete_job_tx(
     Ok(true)
 }
 
-pub async fn is_last_active_job(pool: &DbPool, run_id: Uuid, current_job_id: Uuid) -> Result<bool> {
+/// A manual run can request a single stage of a larger workflow. Adding the
+/// global tag would tell the next sync to mark *every* stage successful. Only
+/// do so if this job is the last active job of the latest run and completing
+/// its stage leaves the automatic selector with no other work.
+pub async fn job_completes_workflow(
+    pool: &DbPool,
+    job_id: Uuid,
+    enabled_stages: &[Stage],
+) -> Result<bool> {
+    if Stage::business_sequence(enabled_stages).is_empty() {
+        return Ok(false);
+    }
     let row = sqlx::query(concat!(
         r#"
-        select not exists(
-          select 1 from jobs
-           where run_id = $1
-             and id <> $2
-             and status in ("#,
+        select j.stage, d.ocr_status, d.metadata_status, d.has_ocr_completion_tag,
+               d.has_tagging_completion_tag, d.has_full_completion_tag
+          from jobs j
+          join document_inventory d on d.paperless_document_id = j.paperless_document_id
+                                   and d.last_run_id = j.run_id
+         where j.id = $1
+           and j.result->>'skip_reason' is distinct from $2
+           and not exists (
+               select 1 from jobs other
+                where other.run_id = j.run_id and other.id <> j.id
+                  and other.status in ("#,
         sql_active_job_statuses!(),
         r#")
-        ) as is_last
+           )
         "#
     ))
-    .bind(run_id)
-    .bind(current_job_id)
-    .fetch_one(pool)
+    .bind(job_id)
+    .bind(STAGE_DISABLED_REASON)
+    .fetch_optional(pool)
     .await?;
-    row.try_get("is_last").context("read last active job state")
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let stage: Stage = row.try_get::<String, _>("stage")?.parse()?;
+    let missing = missing_pipeline_stages_for_inventory(
+        enabled_stages,
+        &InventoryStageState::from_row(&row)?,
+    );
+    Ok(missing.into_iter().all(|pending| pending == stage))
 }
 
 /// Whether a processing error exhausts the document or infrastructure budget.
@@ -913,55 +948,115 @@ pub async fn release_job_lease_for_cooldown(
     Ok(true)
 }
 
+pub const DEFAULT_RECOVERY_WINDOW_SECONDS: i64 = 600;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RecoveryCounts {
+    pub stale_leases: i64,
+    pub stuck_runs: i64,
+}
+
+pub struct RecoveryOverview {
+    pub counts: RecoveryCounts,
+    pub items: Vec<RecoveryCandidate>,
+}
+
+// Alerts, previews and writes must agree on the window and which rows can
+// actually be recovered. $1 is always the age in seconds.
+macro_rules! stale_lease {
+    () => {
+        r#"j.status = 'running'
+           and j.attempts < j.max_attempts
+           and j.lease_until < now() - make_interval(secs => $1)"#
+    };
+}
+
+macro_rules! old_recoverable_run {
+    () => {
+        r#"r.status in ('queued', 'running', 'applying')
+           and r.updated_at < now() - make_interval(secs => $1)"#
+    };
+}
+
+macro_rules! stuck_run {
+    () => {
+        concat!(
+            old_recoverable_run!(),
+            " and not exists (select 1 from jobs j where j.run_id = r.id and j.status in (",
+            sql_active_job_statuses!(),
+            "))"
+        )
+    };
+}
+
+pub(crate) async fn recovery_counts(
+    pool: &DbPool,
+    older_than_seconds: i64,
+) -> Result<RecoveryCounts> {
+    let (stale_leases, stuck_runs) = sqlx::query_as(concat!(
+        "select (select count(*) from jobs j where ",
+        stale_lease!(),
+        "), ",
+        "(select count(*) from pipeline_runs r where ",
+        stuck_run!(),
+        ")"
+    ))
+    .bind(older_than_seconds as f64)
+    .fetch_one(pool)
+    .await?;
+    Ok(RecoveryCounts {
+        stale_leases,
+        stuck_runs,
+    })
+}
+
+/// Compatibility for consumers interested only in the first 100 candidates.
 pub async fn recovery_candidates(
     pool: &DbPool,
     older_than_seconds: i64,
 ) -> Result<Vec<RecoveryCandidate>> {
+    Ok(recovery_overview(pool, older_than_seconds).await?.items)
+}
+
+/// Compute both totals in the same snapshot as the bounded sample. A run
+/// with no active jobs may follow hundreds of older leases, or vice versa.
+pub async fn recovery_overview(pool: &DbPool, older_than_seconds: i64) -> Result<RecoveryOverview> {
     let rows = sqlx::query(concat!(
         r#"
-        select j.run_id,
-               j.id as job_id,
-               j.paperless_document_id,
-               j.stage,
-               j.status,
-               j.lease_owner,
-               j.lease_until,
-               j.updated_at,
-               'stale_lease' as reason
-          from jobs j
-         where j.status = 'running'
-           and j.attempts < j.max_attempts
-           and j.lease_until < now() - make_interval(secs => $1)
-        union all
-        select r.id as run_id,
-               null::uuid as job_id,
-               r.paperless_document_id,
-               null::text as stage,
-               r.status,
-               null::text as lease_owner,
-               null::timestamptz as lease_until,
-               r.updated_at,
-               'stuck_run_without_active_jobs' as reason
-          from pipeline_runs r
-         where r.status in ('queued', 'running', 'applying')
-           and r.updated_at < now() - make_interval(secs => $1)
-           and not exists (
-             select 1
-               from jobs j
-              where j.run_id = r.id
-                and j.status in ("#,
-        sql_active_job_statuses!(),
-        r#")
-           )
-         order by updated_at asc
+        select candidates.*,
+               count(*) filter (where reason = 'stale_lease') over () as stale_leases,
+               count(*) filter (where reason = 'stuck_run_without_active_jobs') over () as stuck_runs
+          from (
+            select j.run_id, j.id as job_id, j.paperless_document_id, j.stage,
+                   j.status, j.lease_owner, j.lease_until, j.updated_at,
+                   'stale_lease' as reason
+              from jobs j where "#,
+        stale_lease!(),
+        r#"
+            union all
+            select r.id, null::uuid, r.paperless_document_id, null::text,
+                   r.status, null::text, null::timestamptz, r.updated_at,
+                   'stuck_run_without_active_jobs'
+              from pipeline_runs r where "#,
+        stuck_run!(),
+        r#"
+          ) candidates
+         order by updated_at, run_id, job_id
          limit 100
         "#
     ))
     .bind(older_than_seconds as f64)
     .fetch_all(pool)
     .await?;
-
-    rows.into_iter()
+    let counts = match rows.first() {
+        Some(row) => RecoveryCounts {
+            stale_leases: row.try_get("stale_leases")?,
+            stuck_runs: row.try_get("stuck_runs")?,
+        },
+        None => RecoveryCounts::default(),
+    };
+    let items = rows
+        .into_iter()
         .map(|row| {
             let stage: Option<String> = row.try_get("stage")?;
             Ok(RecoveryCandidate {
@@ -976,7 +1071,8 @@ pub async fn recovery_candidates(
                 reason: row.try_get("reason")?,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok(RecoveryOverview { counts, items })
 }
 
 pub async fn recover_stale_leases(
@@ -985,14 +1081,12 @@ pub async fn recover_stale_leases(
     actor_id: Uuid,
 ) -> Result<RecoverySummary> {
     let mut tx = pool.begin().await?;
-    let rows = sqlx::query(
+    let rows = sqlx::query(concat!(
         r#"
         with stale as (
-          select id, run_id, paperless_document_id
-            from jobs
-           where status = 'running'
-             and attempts < max_attempts
-             and lease_until < now() - make_interval(secs => $1)
+          select j.id from jobs j where "#,
+        stale_lease!(),
+        r#"
            for update
         )
         update jobs j
@@ -1005,7 +1099,7 @@ pub async fn recover_stale_leases(
          where j.id = stale.id
         returning j.id, j.run_id, j.paperless_document_id
         "#,
-    )
+    ))
     .bind(older_than_seconds as f64)
     .fetch_all(&mut *tx)
     .await?;
@@ -1058,12 +1152,10 @@ pub async fn recover_stuck_runs(
     let mut tx = pool.begin().await?;
     // #439: select the stuck runs, then move them through the transition
     // table (which re-checks the source status) and mirror the result.
-    let completed_candidates: Vec<Uuid> = sqlx::query_scalar(
+    let completed_candidates: Vec<Uuid> = sqlx::query_scalar(concat!(
+        "select r.id from pipeline_runs r where ",
+        old_recoverable_run!(),
         r#"
-        select r.id
-          from pipeline_runs r
-         where r.status in ('queued', 'running', 'applying')
-           and r.updated_at < now() - make_interval(secs => $1)
            and exists (select 1 from jobs j where j.run_id = r.id)
            and not exists (
              select 1
@@ -1073,7 +1165,7 @@ pub async fn recover_stuck_runs(
            )
          for update
         "#,
-    )
+    ))
     .bind(older_than_seconds as f64)
     .fetch_all(&mut *tx)
     .await?;
@@ -1086,21 +1178,9 @@ pub async fn recover_stuck_runs(
     .await?;
 
     let failed_candidates: Vec<Uuid> = sqlx::query_scalar(concat!(
-        r#"
-        select r.id
-          from pipeline_runs r
-         where r.status in ('queued', 'running', 'applying')
-           and r.updated_at < now() - make_interval(secs => $1)
-           and not exists (
-             select 1
-               from jobs j
-              where j.run_id = r.id
-                and j.status in ("#,
-        sql_active_job_statuses!(),
-        r#")
-           )
-         for update
-        "#
+        "select r.id from pipeline_runs r where ",
+        stuck_run!(),
+        " for update"
     ))
     .bind(older_than_seconds as f64)
     .fetch_all(&mut *tx)

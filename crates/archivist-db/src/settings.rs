@@ -87,6 +87,17 @@ pub async fn lock_runtime_settings_tx(
     decode_runtime_settings(row)
 }
 
+/// Keep a live decision coherent with the short database transition that
+/// uses it. Callers must commit before doing any HTTP work.
+pub(crate) async fn read_runtime_settings_tx(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<RuntimeSettings> {
+    let row = sqlx::query("select value from settings where key = 'runtime' for share")
+        .fetch_optional(&mut **tx)
+        .await?;
+    decode_runtime_settings(row)
+}
+
 pub async fn update_runtime_settings(
     pool: &DbPool,
     settings: &RuntimeSettings,
@@ -395,6 +406,41 @@ pub async fn create_prompt_in_group(
     experiment_group: Option<&str>,
     actor_id: Uuid,
 ) -> Result<Uuid> {
+    let draft = PromptVersionInput {
+        stage,
+        name,
+        content,
+        output_schema,
+        experiment_group,
+        activate: false,
+    };
+    Ok(save_prompt_version(pool, draft, actor_id).await?.id)
+}
+
+pub struct PromptVersionInput<'a> {
+    pub stage: Stage,
+    pub name: &'a str,
+    pub content: &'a str,
+    pub output_schema: Option<Value>,
+    pub experiment_group: Option<&'a str>,
+    pub activate: bool,
+}
+
+/// Allocate the version, optionally replace the active prompt and record both
+/// audit events in a single transaction under the same stage lock.
+pub async fn save_prompt_version(
+    pool: &DbPool,
+    input: PromptVersionInput<'_>,
+    actor_id: Uuid,
+) -> Result<PromptRecord> {
+    let PromptVersionInput {
+        stage,
+        name,
+        content,
+        output_schema,
+        experiment_group,
+        activate,
+    } = input;
     let mut tx = pool.begin().await?;
     lock_prompt_stage(&mut tx, &stage.to_string()).await?;
     let version: i32 = sqlx::query(
@@ -405,11 +451,11 @@ pub async fn create_prompt_in_group(
     .fetch_one(&mut *tx)
     .await?
     .try_get("version")?;
-    let id: Uuid = sqlx::query(
+    let row = sqlx::query(
         r#"
         insert into prompts (stage, name, version, content, output_schema, active, created_by, experiment_group)
         values ($1, $2, $3, $4, $5, false, $6, $7)
-        returning id
+        returning id, stage, name, version, content, output_schema, active, created_at, experiment_group
         "#,
     )
     .bind(stage.to_string())
@@ -420,60 +466,57 @@ pub async fn create_prompt_in_group(
     .bind(actor_id)
     .bind(experiment_group)
     .fetch_one(&mut *tx)
-    .await?
-    .try_get("id")?;
-    append_audit_tx(
-        &mut tx,
-        AuditEventInput {
-            event_type: "prompt.created".to_owned(),
-            actor_type: "user".to_owned(),
-            actor_id: Some(actor_id.to_string()),
-            run_id: None,
-            job_id: None,
-            paperless_document_id: None,
-            before: None,
-            after: Some(
-                json!({ "prompt_id": id, "stage": stage, "name": name, "version": version, "experiment_group": experiment_group }),
-            ),
-            metadata: None,
-            outcome: "success".to_owned(),
-            error_message: None,
-            source_ip: None,
-            user_agent: None,
-        },
-    )
     .await?;
+    let mut prompt = prompt_from_row(row)?;
+    audit_prompt_tx(&mut tx, "prompt.created", &prompt, actor_id).await?;
+    if activate {
+        activate_prompt_locked(&mut tx, &prompt, actor_id).await?;
+        prompt.active = true;
+    }
     tx.commit().await?;
-    Ok(id)
+    Ok(prompt)
 }
 
 pub async fn activate_prompt(pool: &DbPool, prompt_id: Uuid, actor_id: Uuid) -> Result<()> {
     let mut tx = pool.begin().await?;
-    let row =
-        sqlx::query("select stage, name, version, experiment_group from prompts where id = $1")
-            .bind(prompt_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(NotFoundError::Prompt)?;
-    let stage: String = row.try_get("stage")?;
-    let name: String = row.try_get("name")?;
-    let version: i32 = row.try_get("version")?;
+    let prompt = load_prompt_by_id(&mut *tx, prompt_id)
+        .await?
+        .ok_or(NotFoundError::Prompt)?;
+    lock_prompt_stage(&mut tx, &prompt.stage.to_string()).await?;
+    activate_prompt_locked(&mut tx, &prompt, actor_id).await?;
+    tx.commit().await?;
+    Ok(())
+}
 
-    let group: Option<String> = row.try_get("experiment_group")?;
-    lock_prompt_stage(&mut tx, &stage).await?;
-    sqlx::query("update prompts set active = false where active and stage = $1 and experiment_group is not distinct from $2")
-        .bind(&stage)
-        .bind(&group)
-        .execute(&mut *tx)
+async fn activate_prompt_locked(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    prompt: &PromptRecord,
+    actor_id: Uuid,
+) -> Result<()> {
+    sqlx::query("update prompts set active = false where active and stage = $1 and experiment_group is not distinct from $2 and id <> $3")
+        .bind(prompt.stage.to_string())
+        .bind(&prompt.experiment_group)
+        .bind(prompt.id)
+        .execute(&mut **tx)
         .await?;
-    sqlx::query("update prompts set active = true where id = $1")
-        .bind(prompt_id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query("update prompts set active = true where id = $1 returning id")
+        .bind(prompt.id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(NotFoundError::Prompt)?;
+    audit_prompt_tx(tx, "prompt.activated", prompt, actor_id).await
+}
+
+async fn audit_prompt_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event_type: &str,
+    prompt: &PromptRecord,
+    actor_id: Uuid,
+) -> Result<()> {
     append_audit_tx(
-        &mut tx,
+        tx,
         AuditEventInput {
-            event_type: "prompt.activated".to_owned(),
+            event_type: event_type.to_owned(),
             actor_type: "user".to_owned(),
             actor_id: Some(actor_id.to_string()),
             run_id: None,
@@ -481,7 +524,8 @@ pub async fn activate_prompt(pool: &DbPool, prompt_id: Uuid, actor_id: Uuid) -> 
             paperless_document_id: None,
             before: None,
             after: Some(
-                json!({ "prompt_id": prompt_id, "stage": stage, "name": name, "version": version, "experiment_group": group }),
+                json!({ "prompt_id": prompt.id, "stage": prompt.stage, "name": prompt.name,
+                    "version": prompt.version, "experiment_group": prompt.experiment_group }),
             ),
             metadata: None,
             outcome: "success".to_owned(),
@@ -490,9 +534,7 @@ pub async fn activate_prompt(pool: &DbPool, prompt_id: Uuid, actor_id: Uuid) -> 
             user_agent: None,
         },
     )
-    .await?;
-    tx.commit().await?;
-    Ok(())
+    .await
 }
 
 fn prompt_from_row(row: PgRow) -> Result<PromptRecord> {
@@ -681,6 +723,13 @@ pub(crate) fn decrypt_secret(secret_key: &SecretString, ciphertext: &str) -> Res
 
 /// Load one prompt version by id (any activation state). #445
 pub async fn get_prompt_by_id(pool: &DbPool, prompt_id: Uuid) -> Result<Option<PromptRecord>> {
+    load_prompt_by_id(pool, prompt_id).await
+}
+
+async fn load_prompt_by_id<'e>(
+    connection: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    prompt_id: Uuid,
+) -> Result<Option<PromptRecord>> {
     let row = sqlx::query(
         r#"
         select id, stage, name, version, content, output_schema, active, created_at, experiment_group
@@ -689,7 +738,7 @@ pub async fn get_prompt_by_id(pool: &DbPool, prompt_id: Uuid) -> Result<Option<P
         "#,
     )
     .bind(prompt_id)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await?;
     row.map(prompt_from_row).transpose()
 }

@@ -261,6 +261,26 @@ async fn run_worker(pool: DbPool, config: Arc<AppConfig>) -> Result<()> {
     })
     .await;
 
+    run_startup_repair(&pool, StartupRepair::REVIEW_OCR_INDEX, || async {
+        let settings = get_runtime_settings(&pool).await?;
+        let Some(archive) = settings.paperless.archive_identity() else {
+            return Ok(None);
+        };
+        let summary = archivist_db::repair_review_ocr_index(&pool, &archive).await?;
+        Ok(Some(json!(summary)))
+    })
+    .await;
+
+    run_startup_repair(&pool, StartupRepair::DISABLED_METADATA_STATUS, || async {
+        let settings = get_runtime_settings(&pool).await?;
+        let Some(archive) = settings.paperless.archive_identity() else {
+            return Ok(None);
+        };
+        let reopened = archivist_db::repair_disabled_metadata_status(&pool, &archive).await?;
+        Ok(Some(json!({ "reopened": reopened })))
+    })
+    .await;
+
     // Reconcile durable Paperless intents before the legacy stale-review
     // sweep. Active/confirmed intents remain fenced; only rows with no active
     // intent or a settled failure may return to a retryable review status.

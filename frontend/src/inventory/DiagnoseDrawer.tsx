@@ -3,6 +3,9 @@ import { X } from 'lucide-react';
 import { type MetadataFieldOutcome, type MetadataTrace } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
 import { Status, useFocusTrap } from '../lib/ui';
+import { RawJsonDetails } from '../lib/RawJsonDetails';
+import { isCalendarDay } from '../lib/format';
+import { confidenceLabel, validationWarnings } from '../lib/validationWarnings';
 
 type FieldKey = MetadataFieldOutcome['field'];
 type OutcomeKey = MetadataFieldOutcome['outcome'];
@@ -55,11 +58,13 @@ function describeFieldValue(field: FieldKey, value: unknown): string | null {
     if (Array.isArray(value)) {
       const parts = value
         .map((entry) => {
-          if (entry && typeof entry === 'object' && 'name' in entry && 'value' in entry) {
-            const rec = entry as { name: unknown; value: unknown };
-            return `${String(rec.name)}: ${String(rec.value)}`;
-          }
-          return null;
+          if (typeof entry === 'string') return entry;
+          if (!entry || typeof entry !== 'object') return null;
+          const name = typeof entry.name === 'string' ? entry.name :
+            typeof entry.field === 'number' ? `#${entry.field}` : null;
+          if (!name || !('value' in entry)) return name;
+          const text = typeof entry.value === 'string' && entry.value !== '' ? entry.value : JSON.stringify(entry.value);
+          return `${name}: ${text}`;
         })
         .filter((s): s is string => s != null);
       return parts.length ? parts.join(', ') : null;
@@ -68,14 +73,6 @@ function describeFieldValue(field: FieldKey, value: unknown): string | null {
   }
   if (typeof value === 'string') return value;
   return String(value);
-}
-
-function describeWarning(t: TFunction, warning: Record<string, unknown>): string {
-  const kind = typeof warning.kind === 'string' ? warning.kind : null;
-  if (kind === 'LowConfidence' && typeof warning.got === 'number' && typeof warning.threshold === 'number') {
-    return `${kind} ${Math.round((warning.got as number) * 100)}%/${Math.round((warning.threshold as number) * 100)}%`;
-  }
-  return kind ?? JSON.stringify(warning);
 }
 
 type DiagnoseDrawerProps = {
@@ -208,10 +205,7 @@ export function DiagnoseDrawer({ documentId, trace, busy, missing, onClose }: Di
                 </div>
               </section>
 
-              <details className="diagnose-raw">
-                <summary>{t('inventory.diagnose.raw_suggestion')}</summary>
-                <pre>{JSON.stringify(trace.latest_run.llm_suggestion ?? null, null, 2)}</pre>
-              </details>
+              <RawJsonDetails label={t('inventory.diagnose.raw_suggestion')} value={trace.latest_run.llm_suggestion} />
             </>
           )}
         </div>
@@ -221,6 +215,7 @@ export function DiagnoseDrawer({ documentId, trace, busy, missing, onClose }: Di
 }
 
 function FieldOutcomeCard({ field, outcome, t }: { field: FieldKey; outcome?: MetadataFieldOutcome; t: TFunction }) {
+  const { formatPercent, formatDocumentDate } = useI18n();
   const label = t(`inventory.diagnose.field.${field}` as Parameters<TFunction>[0]);
   if (!outcome) {
     return (
@@ -234,13 +229,14 @@ function FieldOutcomeCard({ field, outcome, t }: { field: FieldKey; outcome?: Me
   }
   const tone = outcomeTone(outcome.outcome);
   const value = describeFieldValue(field, outcome.value);
-  const confidencePct =
-    typeof outcome.confidence === 'number' ? Math.round(outcome.confidence * 100) : null;
+  const displayValue = field === 'document_date' && value && isCalendarDay(value) ? formatDocumentDate(value) : value;
+  const confidence = typeof outcome.confidence === 'number' ? confidenceLabel(outcome.confidence, formatPercent) : null;
   const reasonText =
     outcome.reason && KNOWN_REASONS.has(outcome.reason)
       ? t(`inventory.diagnose.reason.${outcome.reason}` as Parameters<TFunction>[0])
       : outcome.reason;
-  const warnings = Array.isArray(outcome.warnings) ? outcome.warnings : [];
+  const { messages: warnings, reported } = validationWarnings(outcome.warnings, t, formatPercent);
+  const thresholdExplained = outcome.reason === 'below_threshold' && reported.size > 0;
   return (
     <article className={`diagnose-field-card tone-${tone}`}>
       <header>
@@ -249,19 +245,19 @@ function FieldOutcomeCard({ field, outcome, t }: { field: FieldKey; outcome?: Me
           {t(`inventory.diagnose.outcome.${outcome.outcome}` as Parameters<TFunction>[0])}
         </span>
       </header>
-      {value != null && <p className="diagnose-field-value">{value}</p>}
-      {confidencePct != null && (
+      {displayValue != null && <p className="diagnose-field-value">{displayValue}</p>}
+      {confidence != null && !reported.has(confidence) && (
         <p className="diagnose-field-confidence">
-          {t('inventory.diagnose.confidence')}: {confidencePct}%
+          {t('inventory.diagnose.confidence')}: {confidence}
         </p>
       )}
-      {reasonText && <p className="diagnose-field-reason">{reasonText}</p>}
+      {reasonText && !thresholdExplained && !warnings.includes(reasonText) && (
+        <p className="diagnose-field-reason">{reasonText}</p>
+      )}
       {warnings.length > 0 && (
         <div className="diagnose-chip-row">
-          {warnings.map((warning, idx) => (
-            <span key={idx} className="diagnose-warning-chip">
-              {describeWarning(t, warning as Record<string, unknown>)}
-            </span>
+          {warnings.map(warning => (
+            <span key={warning} className="diagnose-warning-chip">{warning}</span>
           ))}
         </div>
       )}

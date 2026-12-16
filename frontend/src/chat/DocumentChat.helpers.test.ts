@@ -19,6 +19,13 @@ describe('parseDocumentIds', () => {
     expect(parseDocumentIds('1,2,1,3,2')).toEqual([1, 2, 3]);
   });
 
+  it('accepts decimal Paperless IDs in the same integer range as the API', () => {
+    expect(parseDocumentIds('0007, 2147483647')).toEqual([7, 2147483647]);
+    for (const input of ['2e3', '0x12', '99.0', '2147483648', '9007199254740993']) {
+      expect(parseDocumentIds(input)).toBe(false);
+    }
+  });
+
   it('rejects non-positive and non-integer ids', () => {
     expect(parseDocumentIds('0')).toBe(false);
     expect(parseDocumentIds('-5')).toBe(false);

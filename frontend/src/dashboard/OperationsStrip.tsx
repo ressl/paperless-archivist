@@ -4,7 +4,7 @@ import { DashboardLiveStatus, ProcessingMode } from '../api/client';
 import { stageLabel } from '../lib/format';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
 import { Status } from '../lib/ui';
-import { workflowModeDescription, workflowModeOptions } from '../lib/workflow';
+import { workflowModeDescription, workflowModeOptions, workflowStageLabel } from '../lib/workflow';
 
 function QuotaBar({
   label,
@@ -45,6 +45,7 @@ function QuotaBar({
 
 function AutoProcessingCard({
   mode,
+  stages,
   safety,
   nextSelectorScanAt,
   busy,
@@ -53,6 +54,7 @@ function AutoProcessingCard({
   onPauseChange
 }: {
   mode: ProcessingMode;
+  stages?: DashboardLiveStatus['enabled_stages'];
   safety?: DashboardLiveStatus['workflow_safety'] | null;
   nextSelectorScanAt?: string | null;
   busy: boolean;
@@ -96,7 +98,10 @@ function AutoProcessingCard({
         {!canToggle && <small>{t('generic.admin_only')}</small>}
       </div>
       <div className="autopilot-body">
-        <p>{workflowModeDescription(mode, t)}</p>
+        <p>{stages?.length === 0 ? t('workflow.steps.none') : workflowModeDescription(mode, t, safety)}</p>
+        {stages && stages.length > 0 && (
+          <small>{t('workflow.steps.title')} · {workflowStageLabel(stages, t)}</small>
+        )}
         {dryRun && (
           <div className="dry-run-banner" role="alert">
             <AlertTriangle size={16} />
@@ -134,6 +139,7 @@ function serviceDescription(service: Service, live: DashboardLiveStatus, t: TFun
   const status = live[service];
   if (service === 'selector') {
     switch (status.state) {
+      case 'disabled': return t('workflow.steps.none');
       case 'paused': return t('dashboard.service.selector_paused');
       case 'idle': return t('dashboard.service.selector_manual');
       case 'limited': return t('dashboard.service.selector_limited');
@@ -203,6 +209,7 @@ export function OperationsStrip({
     <div className="operations-strip">
       <AutoProcessingCard
         mode={live.workflow_mode ?? 'manual_review'}
+        stages={live.enabled_stages}
         safety={live.workflow_safety}
         nextSelectorScanAt={live.next_selector_scan_at}
         busy={modeBusy}

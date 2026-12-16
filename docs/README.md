@@ -7,10 +7,11 @@ Archivist.
 
 | Audience | Start with | Purpose |
 | --- | --- | --- |
+| Evaluating Paperless tools | [Project comparison](COMPARISON.md) | Workflows, trade-offs and versioned sources for five alternatives |
 | New user | [Installation Guide](INSTALLATION.md), then [User Guide](USER_GUIDE.md) | Install, first login, daily workflows, model providers, review, autopilot, chat |
 | Operator | [Operations Guide](OPERATIONS.md) | Deployment, environment, secrets, backups, metrics, maintenance |
 | Developer | [Development Guide](DEVELOPMENT.md) | Local setup, commands, code workflow |
-| AI coding agent | [AI Agent Guide](AI_AGENT_GUIDE.md) | Repository map, safety boundaries, implementation checklist |
+| AI agent | [llms.txt](../llms.txt), [AI Agent Guide](AI_AGENT_GUIDE.md) | Plain-text documentation map, code locations and verification commands |
 | API integrator | [API Reference](API_REFERENCE.md) | Endpoints, auth, request/response behavior |
 | Security reviewer | [Security Guide](SECURITY.md), then [Security Design](SECURITY_DESIGN.md) | Auth, RBAC, sessions, CSRF, secrets, audit boundaries |
 | Prompt author | [Prompt Pack](PROMPTS.md) | Default prompts, output contracts, upgrade behavior |

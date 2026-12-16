@@ -12,12 +12,13 @@ export type InventoryRowProps = {
   selected: boolean;
   /** A trigger request for this row is in flight (#426). */
   pending?: boolean;
+  queueDisabled?: boolean;
   onToggleSelect: (documentId: number) => void;
   languages: ReturnType<typeof languageOptions>;
   t: TFunction;
   onTriggerOcr: (documentId: number) => void;
-  onTriggerMetadata: (documentId: number) => void;
-  onTriggerPipeline: (documentId: number) => void;
+  onTriggerMetadata?: (documentId: number) => void;
+  onTriggerPipeline?: (documentId: number) => void;
   onDiagnose: (documentId: number) => void;
 };
 
@@ -39,7 +40,7 @@ function DocumentTags({ tags }: { tags: string[] }) {
 }
 
 export const InventoryRow = memo(
-  function InventoryRow({ item, selected, pending = false, onToggleSelect, languages, t, onTriggerOcr, onTriggerMetadata, onTriggerPipeline, onDiagnose }: InventoryRowProps) {
+  function InventoryRow({ item, selected, pending = false, queueDisabled, onToggleSelect, languages, t, onTriggerOcr, onTriggerMetadata, onTriggerPipeline, onDiagnose }: InventoryRowProps) {
     const { formatDocumentDate } = useI18n();
     const id = item.paperless_document_id;
     // Icon-only buttons get a document-specific accessible name (#426).
@@ -91,35 +92,39 @@ export const InventoryRow = memo(
               type="button"
               title={t('inventory.trigger_ocr')}
               aria-label={actionLabel(t('inventory.trigger_ocr'))}
-              disabled={pending}
+              disabled={pending || queueDisabled}
               aria-busy={pending}
               onClick={() => onTriggerOcr(id)}
             >
               <FileText size={16} aria-hidden="true" />
               <span>{t('inventory.ocr')}</span>
             </button>
-            <button
-              type="button"
-              title={t('inventory.trigger_metadata')}
-              aria-label={actionLabel(t('inventory.trigger_metadata'))}
-              disabled={pending}
-              aria-busy={pending}
-              onClick={() => onTriggerMetadata(id)}
-            >
-              <Tags size={16} aria-hidden="true" />
-              <span>{t('inventory.metadata')}</span>
-            </button>
-            <button
-              type="button"
-              title={t('inventory.trigger_pipeline')}
-              aria-label={actionLabel(t('inventory.trigger_pipeline'))}
-              disabled={pending}
-              aria-busy={pending}
-              onClick={() => onTriggerPipeline(id)}
-            >
-              <Sparkles size={16} aria-hidden="true" />
-              <span>{t('inventory.action.pipeline')}</span>
-            </button>
+            {onTriggerMetadata && (
+              <button
+                type="button"
+                title={t('inventory.trigger_metadata')}
+                aria-label={actionLabel(t('inventory.trigger_metadata'))}
+                disabled={pending || queueDisabled}
+                aria-busy={pending}
+                onClick={() => onTriggerMetadata(id)}
+              >
+                <Tags size={16} aria-hidden="true" />
+                <span>{t('inventory.metadata')}</span>
+              </button>
+            )}
+            {onTriggerPipeline && (
+              <button
+                type="button"
+                title={t('inventory.trigger_pipeline')}
+                aria-label={actionLabel(t('inventory.trigger_pipeline'))}
+                disabled={pending || queueDisabled}
+                aria-busy={pending}
+                onClick={() => onTriggerPipeline(id)}
+              >
+                <Sparkles size={16} aria-hidden="true" />
+                <span>{t('inventory.action.pipeline')}</span>
+              </button>
+            )}
             <button
               type="button"
               title={t('inventory.diagnose.button')}
@@ -138,6 +143,7 @@ export const InventoryRow = memo(
     if (prev.t !== next.t) return false;
     if (prev.selected !== next.selected) return false;
     if (prev.pending !== next.pending) return false;
+    if (prev.queueDisabled !== next.queueDisabled) return false;
     if (prev.onToggleSelect !== next.onToggleSelect) return false;
     if (prev.languages !== next.languages) return false;
     if (prev.onTriggerOcr !== next.onTriggerOcr) return false;

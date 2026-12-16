@@ -1,8 +1,9 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, type AuditEvent, type AuditQueryParams } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
+import { replaceLocation } from '../lib/router';
 
 expect.extend(toHaveNoViolations);
 
@@ -90,10 +91,76 @@ describe('<Audit> filters, paging and diff (#448)', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Load older events' }));
     await waitFor(() =>
-      expect(searchMock).toHaveBeenLastCalledWith(expect.objectContaining({ actor: 'alice', cursor: 'cursor-1' }))
+      expect(searchMock).toHaveBeenLastCalledWith(expect.objectContaining({ actor: 'alice', cursor: 'cursor-1' }), expect.anything())
     );
     expect(await screen.findByText('41')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Load older events' })).not.toBeInTheDocument();
+  });
+
+  it('exports all applied filters and disables exports while edits are pending or invalid', async () => {
+    await renderAudit();
+    expect(await screen.findByRole('link', { name: 'Export CSV' })).toHaveAttribute('href', '/api/audit/export.csv');
+    const change = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    change('Actor type', 'worker');
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
+    expect(screen.getByText(/Apply or cancel your edits/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(screen.getByLabelText('Actor type')).toHaveValue('');
+    expect(screen.getByRole('link', { name: 'Export CSV' })).toBeInTheDocument();
+
+    const apply = screen.getByRole('button', { name: 'Apply filters' });
+    change('Actor type', 'user');
+    change('Event type', ' settings.updated ');
+    change('Document ID', '0');
+    expect(apply).toBeDisabled();
+    change('Document ID', '42');
+    change('From (UTC)', '2026-04-18');
+    change('To (UTC)', '2026-04-17');
+    expect(apply).toBeDisabled();
+    expect(screen.getByText(/end date must be/)).toBeInTheDocument();
+    change('To (UTC)', '2026-04-18');
+    fireEvent.click(apply);
+    const link = await screen.findByRole('link', { name: 'Export filtered CSV' });
+    expect(link).toHaveAttribute('href',
+      '/api/audit/export.csv?actor_type=user&event_type=settings.updated&document_id=42&from=2026-04-18&to=2026-04-18');
+    fireEvent.click(screen.getByRole('button', { name: 'Load older events' }));
+    expect(await screen.findByText('41')).toBeInTheDocument();
+    expect(link).toHaveAttribute('href', '/api/audit/export.csv' + window.location.search);
+  });
+
+  it('keeps timestamp bounds, bad dates and custom outcomes visible on direct links', async () => {
+    window.history.replaceState(null, '', '/audit?from=2026-02-31&to=2026-03-02T02%3A21%3A00Z&outcome=archived');
+    await renderAudit();
+    await screen.findByText('alice');
+    expect(screen.getByLabelText('From (UTC)')).toHaveValue('2026-02-31');
+    expect(screen.getByLabelText('To (UTC)')).toHaveValue('2026-03-02T02:21:00Z');
+    expect(screen.getByLabelText('Outcome')).toHaveValue('archived');
+  });
+
+  it('ignores old cursor responses even after navigating away and back to the same query', async () => {
+    await renderAudit();
+    const older = await screen.findByRole('button', { name: 'Load older events' });
+    let finish!: (page: Awaited<ReturnType<typeof api.auditSearch>>) => void;
+    searchMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    fireEvent.click(older);
+    const signal = searchMock.mock.calls.at(-1)?.[1]?.signal;
+    act(() => replaceLocation('/audit?actor_type=worker'));
+    await waitFor(() => expect(screen.getByLabelText('Actor type')).toHaveValue('worker'));
+    expect(signal?.aborted).toBe(true);
+    act(() => replaceLocation('/audit'));
+    await screen.findByText('alice');
+    await act(async () => finish({ items: [event('old', { actor_username: 'bob' })], next_cursor: null }));
+    expect(screen.queryByText('bob')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Load older events' })).toBeEnabled();
+  });
+
+  it('removes a previous verification result when a recheck fails', async () => {
+    await renderAudit();
+    await screen.findByText('Audit chain verified');
+    vi.mocked(api.auditIntegrity).mockRejectedValueOnce(new Error('offline'));
+    fireEvent.click(screen.getByRole('button', { name: 'Verify chain' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Verify chain' })).toBeEnabled());
+    expect(screen.queryByText('Audit chain verified')).not.toBeInTheDocument();
   });
 
   it('restores filters from the URL on reload', async () => {

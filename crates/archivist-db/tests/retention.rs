@@ -7,8 +7,11 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
-use archivist_core::RuntimeSettings;
-use archivist_db::{DbPool, apply_security_retention, connect, migrate};
+use archivist_core::{RuntimeSettings, Timestamp};
+use archivist_db::{
+    DbPool, RetentionCounts, apply_security_retention, apply_security_retention_at, connect,
+    migrate, preview_security_retention,
+};
 use sqlx::{Executor, Row};
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
@@ -25,7 +28,7 @@ async fn fresh_pool() -> Option<(MutexGuard<'static, ()>, DbPool)> {
     migrate(&pool).await.expect("apply migrations");
     pool.execute(
         r#"truncate ocr_page_cache, ai_artifacts, review_items, jobs, pipeline_runs,
-                    document_inventory, audit_events restart identity cascade;"#,
+                    document_inventory, audit_events, dashboard_snapshots restart identity cascade;"#,
     )
     .await
     .expect("truncate test tables");
@@ -64,6 +67,101 @@ async fn retention_prunes_expired_ocr_page_cache_rows() {
         .await
         .expect("count cache rows");
     assert_eq!(remaining, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn retention_preview_counts_overlapping_windows_once_and_freezes_the_cutoff() {
+    let (_guard, pool) = fresh_pool().await.unwrap();
+    let expired = seed_run(&pool, 21, "succeeded", 100).await;
+    let active = seed_run(&pool, 22, "waiting_review", 100).await;
+    seed_job(&pool, expired, 21, "succeeded").await;
+    seed_job(&pool, active, 22, "waiting_review").await;
+
+    // In each table, one row expires both ways. Another expires only by age
+    // despite the active run. The fresh child of the active run survives.
+    for parent in [expired, active] {
+        sqlx::query(
+            "insert into ai_artifacts (run_id, stage, provider, model, input_hash, created_at)
+             values ($1, 'ocr', 'test', 'model', 'old', now() - interval '60 days'),
+                    ($1, 'ocr', 'test', 'model', 'new', now())",
+        )
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into ai_provider_calls (run_id, stage, purpose, provider, model,
+                 duration_ms, input_tokens, output_tokens, created_at)
+             values ($1, 'ocr', 'ocr', 'test', 'model', 1, 2, 3, now() - interval '60 days'),
+                    ($1, 'ocr', 'ocr', 'test', 'model', 1, 2, 3, now())",
+        )
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let as_of: Timestamp = sqlx::query_scalar("select now() - interval '1 day'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into ocr_page_cache (paperless_document_id, page_index, page_hash, ocr_text, created_at)
+         values (21, 0, 'expired', 'expire', $1::timestamptz - interval '31 days'),
+                (21, 1, 'exact', 'keep', $1::timestamptz - interval '720 hours')"
+    ).bind(as_of).execute(&pool).await.unwrap();
+    pool.execute(
+        "insert into dashboard_snapshots (captured_at, total_documents, complete,
+        missing_ocr, waiting_review, failed, running, never_processed)
+        values (now() - interval '60 days', 2, 1, 0, 1, 0, 0, 0)",
+    )
+    .await
+    .unwrap();
+    let mut settings = RuntimeSettings::default();
+    settings.security.ai_artifact_retention_days = 30;
+    settings.security.runs_retention_days = 90;
+    settings.security.audit_retention_days = 30;
+    let counts = preview_security_retention(&pool, &settings, as_of)
+        .await
+        .unwrap();
+    assert_eq!(
+        counts,
+        RetentionCounts {
+            pipeline_runs: 1,
+            jobs: 1,
+            ai_artifacts: 3,
+            provider_calls: 3,
+            ocr_page_cache: 1,
+            dashboard_snapshots: 1,
+            audit_events: 0,
+        }
+    );
+    let result = apply_security_retention_at(&pool, &settings, Uuid::now_v7(), as_of)
+        .await
+        .unwrap();
+    assert_eq!(result.pipeline_runs_deleted, counts.pipeline_runs);
+    assert_eq!(result.jobs_deleted, counts.jobs);
+    assert_eq!(result.ai_artifacts_deleted, counts.ai_artifacts);
+    assert_eq!(result.provider_calls_deleted, counts.provider_calls);
+    assert_eq!(result.ocr_page_cache_deleted, counts.ocr_page_cache);
+    assert_eq!(
+        result.dashboard_snapshots_deleted,
+        counts.dashboard_snapshots
+    );
+    assert_eq!(result.audit_events_deleted, counts.audit_events);
+    assert_eq!(
+        preview_security_retention(&pool, &settings, as_of)
+            .await
+            .unwrap(),
+        RetentionCounts::default()
+    );
+    assert_eq!(
+        preview_security_retention(&pool, &settings, Timestamp::now())
+            .await
+            .unwrap()
+            .ocr_page_cache,
+        1
+    );
 }
 
 async fn seed_run(pool: &DbPool, document_id: i32, status: &str, age_days: i32) -> Uuid {

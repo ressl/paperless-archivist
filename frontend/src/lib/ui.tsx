@@ -1,10 +1,14 @@
 import {
+  Children,
+  cloneElement,
+  isValidElement,
   useEffect,
   useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type AriaAttributes,
   type ButtonHTMLAttributes,
   type ReactNode,
   type RefObject
@@ -14,6 +18,7 @@ import { AlertTriangle, Check, CircleDashed, Eye, Info, X } from 'lucide-react';
 import { ApiError } from '../api/client';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
 import { deltaTone, statusLabel } from './format';
+import { useFieldDraft } from './fieldDrafts';
 
 // --- Shared form / surface primitives (UI redesign) -------------------------
 // One set of building blocks so forms, sections, buttons and metric tiles look
@@ -135,7 +140,9 @@ export function Section({ title, children, className }: { title: string; childre
   );
 }
 
-/** A labelled form control with optional help text. Wrap an input/select/etc. */
+type FieldDescription = Pick<AriaAttributes, 'aria-describedby' | 'aria-invalid'>;
+
+/** Keep help and validation messages out of the field's accessible name. */
 export function FormField({
   label,
   help,
@@ -151,17 +158,38 @@ export function FormField({
   htmlFor?: string;
   children: ReactNode;
 }) {
+  const id = useId();
+  const helpId = help ? `${id}-help` : undefined;
+  const messageId = error ? errorId ?? `${id}-error` : undefined;
+  const messages = (
+    <>
+      {help && <span className="form-field-help" id={helpId}>{help}</span>}
+      {error && <span className="form-field-error" id={messageId} role="alert">{error}</span>}
+    </>
+  );
+  if (!htmlFor) {
+    return (
+      <label className="form-field">
+        <span className="form-field-label">{label}</span>
+        {children}
+        {messages}
+      </label>
+    );
+  }
   return (
-    <label className="form-field" htmlFor={htmlFor}>
-      <span className="form-field-label">{label}</span>
-      {children}
-      {help && <span className="form-field-help">{help}</span>}
-      {error && (
-        <span className="form-field-error" id={errorId} role="alert">
-          {error}
-        </span>
-      )}
-    </label>
+    <div className="form-field">
+      <label className="form-field-label" htmlFor={htmlFor}>{label}</label>
+      {Children.map(children, (child) => {
+        if (!isValidElement<FieldDescription & { id?: string }>(child) || child.props.id !== htmlFor) return child;
+        const existing = child.props['aria-describedby']?.split(/\s+/) ?? [];
+        const ids = new Set([...existing, helpId, messageId].filter(Boolean));
+        return cloneElement(child, {
+          'aria-describedby': [...ids].join(' ') || undefined,
+          'aria-invalid': error ? true : child.props['aria-invalid']
+        });
+      })}
+      {messages}
+    </div>
   );
 }
 
@@ -177,8 +205,9 @@ export function CommaListInput({
   onCommit,
   placeholder,
   className,
-  id
-}: {
+  id,
+  ...description
+}: FieldDescription & {
   values: string[];
   onCommit: (values: string[]) => void;
   placeholder?: string;
@@ -193,17 +222,16 @@ export function CommaListInput({
     setRaw(joined);
   }, [joined]);
   const commit = () => {
-    onCommit(
-      raw
-        .split(',')
-        .map((part) => part.trim())
-        .filter(Boolean)
-    );
+    const next = raw.split(',').map((part) => part.trim()).filter(Boolean);
+    onCommit(next);
+    setRaw(next.join(', '));
   };
+  useFieldDraft(raw !== joined, commit);
   return (
     <input
       id={id}
       type="text"
+      {...description}
       className={className}
       placeholder={placeholder}
       value={raw}
@@ -223,7 +251,7 @@ type NumberFieldBaseProps = {
   ariaLabel?: string;
 };
 
-export type NumberFieldProps = NumberFieldBaseProps &
+export type NumberFieldProps = NumberFieldBaseProps & FieldDescription &
   (
     | { nullable?: false; value: number; onCommit: (value: number) => void }
     | { nullable: true; value: number | null | undefined; onCommit: (value: number | null) => void }
@@ -265,6 +293,7 @@ export function NumberField(props: NumberFieldProps) {
     props.onCommit(next);
     setRaw(String(next));
   };
+  useFieldDraft(raw !== text, commit);
   return (
     <input
       type="number"
@@ -274,6 +303,8 @@ export function NumberField(props: NumberFieldProps) {
       step={step ?? (integer ? 1 : undefined)}
       placeholder={placeholder}
       aria-label={ariaLabel}
+      aria-describedby={props['aria-describedby']}
+      aria-invalid={props['aria-invalid']}
       value={raw}
       onChange={(event) => setRaw(event.target.value)}
       onBlur={commit}
@@ -330,6 +361,24 @@ export function Banner({ tone, message, onDismiss }: { tone: BannerTone; message
       </button>
     </div>
   );
+}
+
+/** Make a scroll area keyboard-reachable only when there is more to read. */
+export function useScrollTabIndex(ref: RefObject<HTMLElement | null>, content: unknown) {
+  const [overflow, setOverflow] = useState(false);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!element) return;
+    const measure = () => setOverflow(element.scrollHeight > element.clientHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    // The viewport can stay the same size when fonts load or async text wraps.
+    for (const child of element.children) observer.observe(child);
+    return () => observer.disconnect();
+  }, [ref, content]);
+  return overflow ? 0 : undefined;
 }
 
 /**

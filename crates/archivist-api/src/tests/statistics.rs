@@ -2,6 +2,93 @@
 
 use crate::*;
 
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn statistics_prices_shared_models_and_counts_only_measured_durations() -> anyhow::Result<()>
+{
+    use crate::test_support::{TestApi, harness_user, security_db_state};
+    let state = security_db_state().await.expect("disposable database");
+    let pool = state.pool.clone();
+    let (_, admin) = harness_user(&pool, "usage-example", &[Role::Admin]).await;
+    let old: Option<Value> = sqlx::query_scalar("select value from settings where key='runtime'")
+        .fetch_optional(&pool)
+        .await?;
+    let mut settings = RuntimeSettings::default();
+    let provider = |name: &str, input, output| AiProviderSettings {
+        name: name.into(),
+        cost_per_1m_input_tokens_usd: Some(input),
+        cost_per_1m_output_tokens_usd: Some(output),
+        ..AiProviderSettings::ollama_default()
+    };
+    settings.ai.providers = vec![provider("ollama", 2.0, 3.0), provider("Zürich", 5.0, 7.0)];
+    sqlx::query("insert into settings (key, value) values ('runtime',$1) on conflict (key) do update set value=excluded.value")
+        .bind(serde_json::to_value(&settings)?).execute(&pool).await?;
+    sqlx::query(
+        r#"with sample as (
+             insert into pipeline_runs (paperless_document_id,mode,trigger_tag,status,stages)
+             values (51,'manual_review','manual','succeeded','["ocr","metadata"]') returning id
+           )
+           insert into ai_artifacts (run_id,provider,model,stage,input_hash,created_at,input_tokens,output_tokens,duration_ms)
+           select id,provider,model,stage,'usage','2021-01-04T09:04:00Z',src,dest,ms
+           from sample cross join (values
+             ('ollama','shared','ocr',500000,0,100),
+             ('ollama','shared','ocr',500000,0,null),
+             ('ollama','solo','metadata',0,1000000,300),
+             ('ZÜRICH','shared','ocr',1000000,0,400),
+             ('ZÜRICH','shared','metadata',0,1000000,500),
+             ('Unpriced','shared','metadata',1000000,1000000,200)
+           ) as r(provider,model,stage,src,dest,ms)"#
+    ).execute(&pool).await?;
+    let api = TestApi::new(state);
+    let response = api
+        .send(
+            Method::GET,
+            "/api/statistics?from=2021-01-04&to=2021-01-05&bucket=day",
+            &admin,
+            None,
+        )
+        .await;
+    if let Some(old) = old {
+        sqlx::query("update settings set value=$1 where key='runtime'")
+            .bind(old)
+            .execute(&pool)
+            .await?;
+    } else {
+        sqlx::query("delete from settings where key='runtime'")
+            .execute(&pool)
+            .await?;
+    }
+    assert_eq!(response.status, StatusCode::OK);
+    let body = response.body;
+    assert_eq!(body["summary"]["request_count"], 6);
+    assert_eq!(body["summary"]["avg_duration_ms"], 300.0);
+    assert_eq!(body["summary"]["estimated_cost_usd"], 17.0);
+    assert_eq!(body["summary"]["unpriced_request_count"], 1);
+    for key in ["by_provider", "by_model", "by_stage", "time_series"] {
+        let rows = body[key].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter_map(|r| r["estimated_cost_usd"].as_f64())
+                .sum::<f64>(),
+            17.0,
+            "{key}"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["unpriced_request_count"].as_i64().unwrap())
+                .sum::<i64>(),
+            1,
+            "{key}"
+        );
+    }
+    assert_eq!(body["by_model"][0]["model"], "shared");
+    assert_eq!(body["by_model"][0]["estimated_cost_usd"], 14.0);
+    assert_eq!(body["by_stage"][1]["stage"], "ocr");
+    assert_eq!(body["by_stage"][1]["estimated_cost_usd"], 7.0);
+    assert!(body["time_series"][1]["avg_duration_ms"].is_null());
+    Ok(())
+}
+
 fn utc(y: i32, m: u32, d: u32, h: u8, min: u8, s: u8) -> Timestamp {
     Timestamp::from_utc(
         archivist_core::calendar_date(y, m, d)

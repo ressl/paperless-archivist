@@ -1,10 +1,60 @@
 use archivist_db::{connect, migrate};
 use sqlx::{Executor, Row};
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+// Migration 0001 installs pg_trgm in the first schema on the search path.
+// The extension is database-wide. Keep the temporary schema's whole lifetime,
+// including its removal, separate from the fresh install in public.
+static MIGRATION_LOCK: Mutex<()> = Mutex::const_new(());
+
+#[tokio::test]
+#[ignore = "requires disposable PostgreSQL 18"]
+async fn worker_waits_for_catalog_sync_and_tag_binding_migrations() {
+    let _guard = MIGRATION_LOCK.lock().await;
+    let url = std::env::var("DATABASE_URL").expect("disposable PostgreSQL 18");
+    // A single connection holds the test schema's search_path throughout.
+    let pool = connect(&url, 1).await.unwrap();
+    let schema = format!("worker_upgrade_{}", Uuid::new_v4().simple());
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "create schema {schema}; set search_path to {schema}, public;"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let dir = std::env::var("ARCHIVIST_MIGRATIONS_DIR").unwrap_or_else(|_| "migrations".into());
+    let migrator = sqlx::migrate::Migrator::new(std::path::Path::new(&dir))
+        .await
+        .unwrap();
+    for version in [62_i64, 63] {
+        migrator.run_to(version, &pool).await.unwrap();
+        let applied: i64 =
+            sqlx::query_scalar("select max(version) from _sqlx_migrations where success")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(applied, version);
+        assert!(
+            archivist_db::require_worker_schema(&pool).await.is_err(),
+            "worker accepted incomplete schema {version}"
+        );
+    }
+    migrator.run(&pool).await.unwrap();
+    archivist_db::require_worker_schema(&pool)
+        .await
+        .expect("fully migrated worker schema");
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "reset search_path; drop schema {schema} cascade;"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18; run scripts/verify/migration_smoke.sh"]
 async fn migrations_apply_on_fresh_postgresql_18_database() {
+    let _guard = MIGRATION_LOCK.lock().await;
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must point to a PostgreSQL 18 database");
     let pool = connect(&database_url, 10)

@@ -6,6 +6,8 @@ use crate::*;
 pub(crate) struct ReviewQuery {
     pub(crate) status: Option<String>,
     pub(crate) limit: Option<i64>,
+    pub(crate) offset: Option<i64>,
+    pub(crate) focus_id: Option<Uuid>,
 }
 
 pub(crate) async fn reviews(
@@ -13,21 +15,26 @@ pub(crate) async fn reviews(
     _auth: Authenticated,
     Query(query): Query<ReviewQuery>,
 ) -> ApiResult<Json<Value>> {
-    let settings = get_runtime_settings(&state.pool).await?;
-    let items = list_reviews(
+    let page = archivist_db::review_page(
         &state.pool,
         query.status.as_deref(),
-        query.limit.unwrap_or(100).clamp(1, 500),
+        query.limit.unwrap_or(100),
+        query.offset.unwrap_or(0),
+        query.focus_id,
     )
-    .await?
-    .into_iter()
-    .map(|review| review_with_debug(review, &settings))
-    .collect::<Result<Vec<_>>>()?;
-    let total = count_reviews(&state.pool, query.status.as_deref()).await?;
-    let has_more = total > items.len() as i64;
+    .await?;
+    let settings = page.settings;
+    let items = page
+        .items
+        .into_iter()
+        .map(|review| review_with_debug(review, &settings))
+        .collect::<Result<Vec<_>>>()?;
+    let has_more = page.offset + (items.len() as i64) < page.total;
     Ok(Json(json!({
         "items": items,
-        "total": total,
+        "catalog": page.catalog,
+        "offset": page.offset,
+        "total": page.total,
         "has_more": has_more
     })))
 }
@@ -136,13 +143,7 @@ pub(crate) async fn review_retry_options(
     _auth: Authenticated,
 ) -> ApiResult<Json<Value>> {
     let settings = get_runtime_settings(&state.pool).await?;
-    let default_provider = settings
-        .ai
-        .stage_models
-        .iter()
-        .find(|entry| entry.stage == Stage::Metadata)
-        .map(|entry| entry.provider.clone())
-        .unwrap_or_else(|| settings.ai.default_provider.clone());
+    let default_provider = settings.ai.provider_name_for_stage(Stage::Metadata);
     let prompts: Vec<Value> = list_prompts(&state.pool)
         .await?
         .into_iter()
@@ -158,6 +159,7 @@ pub(crate) async fn review_retry_options(
         })
         .collect();
     Ok(Json(json!({
+        "metadata_enabled": settings.workflow.enabled_stages.contains(&Stage::Metadata),
         "providers": settings.ai.metadata_retry_providers(),
         "default_provider": default_provider,
         "prompts": prompts
@@ -231,6 +233,12 @@ pub(crate) async fn retry_review(
         }
         archivist_db::ReviewRetryOutcome::UnsupportedStage => Err(ApiError::bad_request(
             "only metadata reviews can be retried with another model or prompt",
+        )),
+        archivist_db::ReviewRetryOutcome::StageDisabled => Err(ApiError::conflict(
+            "metadata processing is disabled in workflow settings",
+        )),
+        archivist_db::ReviewRetryOutcome::ProviderChanged => Err(ApiError::conflict(
+            "the selected metadata provider is no longer available",
         )),
         archivist_db::ReviewRetryOutcome::SiblingInFlight => Err(ApiError::conflict(
             "another suggestion for this document is being applied; retry once it has finished",
@@ -526,8 +534,45 @@ pub(crate) struct AutoFixRequest {
     /// Limit how many pending reviews to touch in this call.
     #[serde(default)]
     pub(crate) limit: Option<i64>,
+    /// When present, both steps must operate on these exact pending reviews.
+    #[serde(default, deserialize_with = "explicit_review_ids")]
+    pub(crate) ids: Option<Vec<Uuid>>,
     #[serde(default)]
     pub(crate) preview_token: Option<String>,
+}
+
+// Only omission opts into the legacy limit-only selection. An explicit null
+// must not accidentally select the newest pending documents.
+fn explicit_review_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Uuid>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+async fn auto_fix_items(
+    pool: &DbPool,
+    request: &AutoFixRequest,
+) -> ApiResult<Vec<ReviewItemRecord>> {
+    let limit = request.limit.unwrap_or(500).clamp(1, 2000);
+    let Some(ids) = &request.ids else {
+        // Older clients request the newest pending reviews by count.
+        return Ok(archivist_db::list_reviews(pool, Some("pending"), limit).await?);
+    };
+    if ids.is_empty()
+        || ids.len() > limit as usize
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err(ApiError::bad_request(
+            "ids must be unique, non-empty and within the requested limit",
+        ));
+    }
+    let items = archivist_db::pending_reviews_by_id(pool, ids).await?;
+    if items.len() != ids.len() {
+        return Err(ApiError::conflict(
+            "pending reviews changed; refresh the review queue",
+        ));
+    }
+    Ok(items)
 }
 
 fn auto_fix_eligible(item: &archivist_db::ReviewItemRecord) -> bool {
@@ -572,8 +617,7 @@ pub(crate) async fn auto_fix_preview(
     _auth: Authenticated,
     Json(request): Json<AutoFixRequest>,
 ) -> ApiResult<Json<Value>> {
-    let limit = request.limit.unwrap_or(500).clamp(1, 2000);
-    let items = archivist_db::list_reviews(&state.pool, Some("pending"), limit).await?;
+    let items = auto_fix_items(&state.pool, &request).await?;
     let mut apply_count = 0_i64;
     let mut reject_count = 0_i64;
     let mut sample: Vec<Value> = Vec::with_capacity(20);
@@ -610,8 +654,7 @@ pub(crate) async fn auto_fix_bulk(
     Json(request): Json<AutoFixRequest>,
 ) -> ApiResult<Json<Value>> {
     let actor_id = auth.session_user_id()?;
-    let limit = request.limit.unwrap_or(500).clamp(1, 2000);
-    let items = archivist_db::list_reviews(&state.pool, Some("pending"), limit).await?;
+    let items = auto_fix_items(&state.pool, &request).await?;
     if request.preview_token.as_deref() != Some(auto_fix_snapshot(&items)?.as_str()) {
         return Err(ApiError::conflict(
             "pending reviews changed; refresh the auto-fix preview",
@@ -979,13 +1022,6 @@ pub(crate) async fn apply_claimed_review(
         }
     }
     let patch: DocumentPatch = serde_json::from_value(patch_value)?;
-    // run_id is None only for review items whose run was pruned by retention
-    // (terminal runs only — a pending review keeps its run alive).
-    let final_run_stage = if let (Some(run_id), Some(job_id)) = (review.run_id, review.job_id) {
-        archivist_db::is_last_active_job(&state.pool, run_id, job_id).await?
-    } else {
-        false
-    };
     let client = paperless_client_from_settings(&state.pool, &state.config, &settings).await?;
     archivist_apply::ensure_review_archive(&review.baseline, &client)?;
     let tag_operations = if archivist_db::review_has_siblings(&state.pool, review).await? {
@@ -994,11 +1030,12 @@ pub(crate) async fn apply_claimed_review(
     } else {
         let mut catalog = client.list_tags().await?;
         archivist_apply::completion_tag_operations(
+            &state.pool,
             &client,
             &mut catalog,
-            &settings.workflow.tags,
+            &settings.workflow,
             review.stage,
-            final_run_stage,
+            review.job_id,
         )
         .await?
     };

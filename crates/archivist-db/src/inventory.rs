@@ -134,6 +134,69 @@ pub struct InventoryUpsert {
     pub has_full_completion_tag: bool,
 }
 
+impl InventoryUpsert {
+    /// One projection for the API sync, worker sync and confirmed writes.
+    pub fn from_document(
+        document: &archivist_core::PaperlessDocumentSummary,
+        tag_names_by_id: &HashMap<i32, &str>,
+        tags: &archivist_core::WorkflowTags,
+    ) -> Self {
+        let names = document
+            .tags
+            .iter()
+            .filter_map(|id| tag_names_by_id.get(id).copied())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        Self {
+            paperless_document_id: document.id,
+            title: document.title.clone(),
+            original_file_name: document.original_file_name.clone(),
+            current_tag_ids: document.tags.clone(),
+            correspondent_id: document.correspondent,
+            document_type_id: document.document_type,
+            document_date: parse_paperless_document_date(document.created.as_deref()),
+            paperless_modified_at: parse_paperless_modified_at(document.modified.as_deref()),
+            has_ocr_completion_tag: tags.has_completion(&names, Stage::Ocr),
+            has_tagging_completion_tag: tags.has_completion(&names, Stage::Metadata),
+            has_full_completion_tag: tags.has_completion(&names, Stage::Apply),
+            current_tags: names,
+        }
+    }
+}
+
+/// Refresh only the mirrored fields of a confirmed Paperless response. The
+/// caller holds the document lock. Never borrow a second pool slot, advance
+/// the sync cursor, settle a review, or label a partial tag list as complete.
+pub async fn refresh_applied_document(
+    connection: &mut DbConnection,
+    archive_identity: &str,
+    document: &archivist_core::PaperlessDocumentSummary,
+) -> Result<()> {
+    if parse_paperless_modified_at(document.modified.as_deref()).is_none() {
+        return Ok(());
+    }
+    let mut tx = connection.begin().await?;
+    let settings = read_runtime_settings_tx(&mut tx).await?;
+    if settings.paperless.archive_identity().as_deref() != Some(archive_identity) {
+        return Ok(());
+    }
+    let catalog: Vec<(i32, String)> =
+        sqlx::query_as("select id, name from paperless_tags where id = any($1)")
+            .bind(&document.tags)
+            .fetch_all(&mut *tx)
+            .await?;
+    let names = catalog
+        .iter()
+        .map(|(id, name)| (*id, name.as_str()))
+        .collect();
+    let item = InventoryUpsert::from_document(document, &names, &settings.workflow.tags);
+    if item.current_tags.len() == item.current_tag_ids.len() {
+        write_inventory_items(&mut tx, std::slice::from_ref(&item), false).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Parse the Paperless `created` field into the typed inventory document
 /// date. Paperless reports a plain ISO date on current releases (verified on
 /// the live data: every row matches `YYYY-MM-DD`); older releases used a full
@@ -163,18 +226,61 @@ pub async fn upsert_inventory_item(
     tx: &mut Transaction<'_, Postgres>,
     item: &InventoryUpsert,
 ) -> Result<()> {
-    let ocr_status = if item.has_ocr_completion_tag || item.has_full_completion_tag {
-        "succeeded"
-    } else {
-        "unknown"
-    };
-    let metadata_status = if item.has_tagging_completion_tag || item.has_full_completion_tag {
-        "succeeded"
-    } else {
-        "unknown"
-    };
-    let complete = item.has_full_completion_tag;
-    sqlx::query(
+    write_inventory_items(tx, std::slice::from_ref(item), true).await
+}
+
+/// Keep bound parameters and row locks bounded even for large full scans.
+pub const INVENTORY_SYNC_BATCH_SIZE: usize = 500;
+
+/// Sort before taking locks, preserving source order for repeated ids.
+pub fn ordered_inventory_documents(
+    documents: &[archivist_core::PaperlessDocumentSummary],
+) -> Vec<&archivist_core::PaperlessDocumentSummary> {
+    let mut ordered: Vec<_> = documents.iter().collect();
+    ordered.sort_by_key(|document| document.id);
+    ordered
+}
+
+/// The caller owns the transaction and checks that its catalog is current.
+/// PostgreSQL cannot upsert a row twice in a single statement. Split on a
+/// repeated id (also on out-of-order input) so each snapshot is applied in
+/// sequence, including status changes and the modified-time guard.
+pub async fn upsert_inventory_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    documents: &[&archivist_core::PaperlessDocumentSummary],
+    tag_names_by_id: &HashMap<i32, &str>,
+    tags: &archivist_core::WorkflowTags,
+) -> Result<()> {
+    for batch in documents.chunks(INVENTORY_SYNC_BATCH_SIZE) {
+        let items: Vec<_> = batch
+            .iter()
+            .map(|document| InventoryUpsert::from_document(document, tag_names_by_id, tags))
+            .collect();
+        for run in items.chunk_by(|a, b| a.paperless_document_id < b.paperless_document_id) {
+            write_inventory_items(tx, run, true).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_inventory_items(
+    tx: &mut Transaction<'_, Postgres>,
+    items: &[InventoryUpsert],
+    infer_stage_status: bool,
+) -> Result<()> {
+    // The global marker can also mean "resolved by rejection". Only a
+    // stage-specific tag proves that a previously declined step succeeded.
+    // A pending review always belongs to its own settlement transaction.
+    // Use the same expressions in SET and in the no-op guard.
+    const OCR_STATUS: &str = "case when excluded.ocr_status = 'succeeded' and (
+        document_inventory.ocr_status in ('unknown', 'queued', 'failed')
+        or (excluded.has_ocr_completion_tag and document_inventory.ocr_status in ('rejected', 'skipped', 'not_needed'))
+    ) then 'succeeded' else document_inventory.ocr_status end";
+    const METADATA_STATUS: &str = "case when excluded.metadata_status = 'succeeded' and (
+        document_inventory.metadata_status in ('unknown', 'queued', 'failed')
+        or (excluded.has_tagging_completion_tag and document_inventory.metadata_status in ('rejected', 'skipped', 'not_needed'))
+    ) then 'succeeded' else document_inventory.metadata_status end";
+    let mut sql = QueryBuilder::<Postgres>::new(
         r#"
         insert into document_inventory (
           paperless_document_id, title, original_file_name, current_tags, current_tag_ids,
@@ -182,7 +288,36 @@ pub async fn upsert_inventory_item(
           has_ocr_completion_tag, has_tagging_completion_tag, has_full_completion_tag,
           ocr_status, metadata_status, complete, last_seen_at, updated_at
         )
-        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), now())
+        "#,
+    );
+    sql.push_values(items, |mut row, item| {
+        let stage_status = |specific| {
+            if infer_stage_status && (specific || item.has_full_completion_tag) {
+                "succeeded"
+            } else {
+                "unknown"
+            }
+        };
+        row.push_bind(item.paperless_document_id)
+            .push_bind(&item.title)
+            .push_bind(&item.original_file_name)
+            .push_bind(&item.current_tags)
+            .push_bind(&item.current_tag_ids)
+            .push_bind(item.correspondent_id)
+            .push_bind(item.document_type_id)
+            .push_bind(item.document_date)
+            .push_bind(item.paperless_modified_at)
+            .push_bind(item.has_ocr_completion_tag)
+            .push_bind(item.has_tagging_completion_tag)
+            .push_bind(item.has_full_completion_tag)
+            .push_bind(stage_status(item.has_ocr_completion_tag))
+            .push_bind(stage_status(item.has_tagging_completion_tag))
+            .push_bind(item.has_full_completion_tag)
+            .push("now()")
+            .push("now()");
+    });
+    sql.push(format_args!(
+        r#"
         on conflict (paperless_document_id)
         do update set title = excluded.title,
                       original_file_name = excluded.original_file_name,
@@ -195,8 +330,8 @@ pub async fn upsert_inventory_item(
                       has_ocr_completion_tag = excluded.has_ocr_completion_tag,
                       has_tagging_completion_tag = excluded.has_tagging_completion_tag,
                       has_full_completion_tag = excluded.has_full_completion_tag,
-                      ocr_status = case when excluded.has_ocr_completion_tag or excluded.has_full_completion_tag then 'succeeded' else document_inventory.ocr_status end,
-                      metadata_status = case when excluded.has_tagging_completion_tag or excluded.has_full_completion_tag then 'succeeded' else document_inventory.metadata_status end,
+                      ocr_status = {OCR_STATUS},
+                      metadata_status = {METADATA_STATUS},
                       complete = excluded.has_full_completion_tag,
                       last_seen_at = now(),
                       updated_at = now()
@@ -228,40 +363,32 @@ pub async fn upsert_inventory_item(
                excluded.has_ocr_completion_tag,
                excluded.has_tagging_completion_tag,
                excluded.has_full_completion_tag,
-               case when excluded.has_ocr_completion_tag or excluded.has_full_completion_tag then 'succeeded' else document_inventory.ocr_status end,
-               case when excluded.has_tagging_completion_tag or excluded.has_full_completion_tag then 'succeeded' else document_inventory.metadata_status end,
+               {OCR_STATUS},
+               {METADATA_STATUS},
                excluded.has_full_completion_tag)
-        "#,
-    )
-    .bind(item.paperless_document_id)
-    .bind(&item.title)
-    .bind(&item.original_file_name)
-    .bind(&item.current_tags)
-    .bind(&item.current_tag_ids)
-    .bind(item.correspondent_id)
-    .bind(item.document_type_id)
-    .bind(item.document_date)
-    .bind(item.paperless_modified_at)
-    .bind(item.has_ocr_completion_tag)
-    .bind(item.has_tagging_completion_tag)
-    .bind(item.has_full_completion_tag)
-    .bind(ocr_status)
-    .bind(metadata_status)
-    .bind(complete)
-    .execute(&mut **tx)
-    .await?;
+        "#
+    ));
+    // Avoid filling the statement cache with variable-sized tail batches.
+    sql.build()
+        .persistent(items.len() == 1 || items.len() == INVENTORY_SYNC_BATCH_SIZE)
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
-pub async fn paperless_sync_cursor(pool: &DbPool, archive_name: &str) -> Result<Option<Timestamp>> {
-    let row =
-        sqlx::query("select last_delta_cursor from paperless_sync_state where archive_name = $1")
-            .bind(archive_name)
-            .fetch_optional(pool)
-            .await?;
-    Ok(row
-        .map(|row| row.try_get("last_delta_cursor"))
-        .transpose()?)
+pub async fn paperless_sync_cursor(
+    pool: &DbPool,
+    settings: &RuntimeSettings,
+    tags: &[archivist_core::PaperlessTag],
+) -> Result<SyncCursor> {
+    let row = sqlx::query(
+        "select last_delta_cursor as cursor_at, tag_binding_hash, highest_tag_id
+         from paperless_sync_state where archive_name = $1",
+    )
+    .bind(&settings.paperless.active_archive)
+    .fetch_optional(pool)
+    .await?;
+    SyncCursor::from_row(row, settings, tags)
 }
 
 pub async fn update_paperless_sync_cursor(
@@ -269,15 +396,19 @@ pub async fn update_paperless_sync_cursor(
     archive_name: &str,
     mode: &str,
     cursor: Timestamp,
+    binding: &SyncCursor,
 ) -> Result<()> {
     sqlx::query(
         r#"
-        insert into paperless_sync_state (archive_name, last_sync_at, last_delta_cursor, last_mode, updated_at)
-        values ($1, now(), $2, $3, now())
+        insert into paperless_sync_state (archive_name, last_sync_at, last_delta_cursor, last_mode, updated_at,
+                                          tag_binding_hash, highest_tag_id)
+        values ($1, now(), $2, $3, now(), $4, $5)
         on conflict (archive_name)
         do update set last_sync_at = excluded.last_sync_at,
                       last_delta_cursor = greatest(paperless_sync_state.last_delta_cursor, excluded.last_delta_cursor),
                       last_mode = excluded.last_mode,
+                      tag_binding_hash = excluded.tag_binding_hash,
+                      highest_tag_id = excluded.highest_tag_id,
                       updated_at = now()
         where paperless_sync_state.last_delta_cursor is null
            or paperless_sync_state.last_delta_cursor <= excluded.last_delta_cursor
@@ -286,6 +417,8 @@ pub async fn update_paperless_sync_cursor(
     .bind(archive_name)
     .bind(cursor)
     .bind(mode)
+    .bind(&binding.tag_binding_hash)
+    .bind(binding.highest_tag_id)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -712,28 +845,91 @@ pub async fn list_inventory(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<DocumentInventoryItem>> {
-    select_inventory(pool, query, None, limit, offset).await
+    let stages = get_runtime_settings(pool).await?.workflow.enabled_stages;
+    select_inventory(pool, query, None, limit, offset, &stages).await
 }
 
 /// Keyset page of the filtered inventory for the export (#447): rows with
 /// `paperless_document_id < before_id` (all rows when `None`), in the same
-/// descending id order as [`list_inventory`]. Each page is one short query,
-/// so a slow export client never pins a pool connection.
+/// descending id order as [`list_inventory`].
 pub async fn list_inventory_keyset(
     pool: &DbPool,
     query: &InventoryQuery,
     before_id: Option<i32>,
     limit: i64,
 ) -> Result<Vec<DocumentInventoryItem>> {
-    select_inventory(pool, query, before_id, limit, 0).await
+    let stages = get_runtime_settings(pool).await?.workflow.enabled_stages;
+    list_inventory_keyset_for_stages(pool, query, before_id, limit, &stages).await
 }
 
-async fn select_inventory(
+/// An export keeps the same steps across all of its pages. Each page is one
+/// short query so a slow client never pins a connection.
+pub async fn list_inventory_keyset_for_stages(
+    pool: &DbPool,
+    query: &InventoryQuery,
+    before_id: Option<i32>,
+    limit: i64,
+    stages: &[Stage],
+) -> Result<Vec<DocumentInventoryItem>> {
+    select_inventory(pool, query, before_id, limit, 0, stages).await
+}
+
+pub struct InventoryPage {
+    /// Same snapshot as the items, for displaying the rules and revision
+    /// behind the next steps. Never serialize the settings into a page.
+    pub settings: RuntimeSettings,
+    pub items: Vec<DocumentInventoryItem>,
+    pub total: i64,
+    pub next_before_id: Option<i32>,
+}
+
+/// The total is for the entire filter. A lookahead below the last document
+/// determines if another page exists, even if a sync changed that total.
+pub async fn inventory_page(
     pool: &DbPool,
     query: &InventoryQuery,
     before_id: Option<i32>,
     limit: i64,
     offset: i64,
+) -> Result<InventoryPage> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("set transaction isolation level repeatable read, read only")
+        .execute(&mut *tx)
+        .await?;
+    let limit = limit.clamp(1, 500);
+    let settings = get_runtime_settings_from(&mut *tx).await?;
+    let mut items = select_inventory(
+        &mut *tx,
+        query,
+        before_id,
+        limit + 1,
+        offset.max(0),
+        &settings.workflow.enabled_stages,
+    )
+    .await?;
+    let total = count_inventory(&mut *tx, query).await?;
+    tx.commit().await?;
+    let next_before_id = if items.len() > limit as usize {
+        items.truncate(limit as usize);
+        items.last().map(|item| item.paperless_document_id)
+    } else {
+        None
+    };
+    Ok(InventoryPage {
+        settings,
+        items,
+        total,
+        next_before_id,
+    })
+}
+
+async fn select_inventory<'e>(
+    pool: impl sqlx::PgExecutor<'e>,
+    query: &InventoryQuery,
+    before_id: Option<i32>,
+    limit: i64,
+    offset: i64,
+    stages: &[Stage],
 ) -> Result<Vec<DocumentInventoryItem>> {
     // Correspondent / document type names are resolved per returned row with
     // scalar subqueries on the tiny, primary-keyed paperless_* tables (#447);
@@ -741,7 +937,8 @@ async fn select_inventory(
     let mut builder = QueryBuilder::<Postgres>::new(
         "select paperless_document_id, title, original_file_name, current_tags, ocr_status, \
          metadata_status, current_run_status, \
-         last_run_id, last_error, next_required_stage, needs_review, complete, \
+         last_run_id, last_error, needs_review, complete, has_ocr_completion_tag, \
+         has_tagging_completion_tag, has_full_completion_tag, \
          document_date, detected_language, detected_language_confidence, \
          detected_language_source, last_seen_at, correspondent_id, document_type_id, \
          (select c.name from paperless_correspondents c \
@@ -765,17 +962,21 @@ async fn select_inventory(
 
     rows.into_iter()
         .map(|row| {
+            // A workflow edit can immediately change the first missing step
+            // without writing a single inventory row.
+            let state = InventoryStageState::from_row(&row)?;
+            let next_required_stage = state.next_required_stage(stages);
             Ok(DocumentInventoryItem {
                 paperless_document_id: row.try_get("paperless_document_id")?,
                 title: row.try_get("title")?,
                 original_file_name: row.try_get("original_file_name")?,
                 current_tags: row.try_get("current_tags")?,
-                ocr_status: row.try_get("ocr_status")?,
-                metadata_status: row.try_get("metadata_status")?,
+                ocr_status: state.ocr_status,
+                metadata_status: state.metadata_status,
                 current_run_status: row.try_get("current_run_status")?,
                 last_run_id: row.try_get("last_run_id")?,
                 last_error: row.try_get("last_error")?,
-                next_required_stage: row.try_get("next_required_stage")?,
+                next_required_stage,
                 needs_review: row.try_get("needs_review")?,
                 complete: row.try_get("complete")?,
                 document_date: row.try_get("document_date")?,
@@ -795,11 +996,12 @@ async fn select_inventory(
 /// Count inventory rows matching the same filters as `list_inventory`. Used
 /// by `/api/inventory` to compute `total` so the frontend's "Showing N of M"
 /// counter reflects the FILTERED total, not the unfiltered table size.
-pub async fn count_inventory(pool: &DbPool, query: &InventoryQuery) -> Result<i64> {
+pub async fn count_inventory<'e>(
+    pool: impl sqlx::PgExecutor<'e>,
+    query: &InventoryQuery,
+) -> Result<i64> {
     if query.is_empty() {
-        // Fast path for the unfiltered case — avoids the QueryBuilder
-        // overhead and lets Postgres serve the answer from the relation
-        // count cache rather than scanning.
+        // Skip QueryBuilder for the unfiltered count.
         let count: i64 = sqlx::query_scalar("select count(*)::bigint from document_inventory")
             .fetch_one(pool)
             .await?;
@@ -982,6 +1184,19 @@ pub async fn list_paperless_document_type_options(
     list_paperless_named_options(
         pool,
         "select id, name from paperless_document_types order by lower(name), id limit $1",
+        limit,
+    )
+    .await
+}
+
+/// Names for custom field mappings. Never return document values.
+pub async fn list_paperless_custom_field_options(
+    pool: &DbPool,
+    limit: i64,
+) -> Result<Vec<PaperlessNamedOption>> {
+    list_paperless_named_options(
+        pool,
+        "select id, name from paperless_custom_fields order by lower(name), id limit $1",
         limit,
     )
     .await

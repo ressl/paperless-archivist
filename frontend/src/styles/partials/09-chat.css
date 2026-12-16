@@ -93,6 +93,8 @@
   font-weight: 450;
 }
 
+.chat-session-select .chat-draft { color: var(--teal-fg); font-weight: 650; }
+
 .chat-session-actions {
   display: flex;
   align-items: center;
@@ -143,19 +145,25 @@
   overflow: hidden;
 }
 
-.chat-messages {
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
+/* Keep the stored history in its own grid so resizing the composer or
+   streaming a reply doesn't lay out every earlier message again. */
+.chat-messages, .chat-history {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 18px;
+}
+
+.chat-messages {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
   padding: clamp(12px, 2.2cqi, 26px);
   scrollbar-width: thin;
 }
 
 .chat-messages:has(.empty-state) { align-content: center; }
+.chat-messages:focus-visible { outline: 2px solid var(--teal); outline-offset: -3px; }
 .chat-messages .empty-state { align-content: center; gap: 12px; }
 .chat-messages .empty-state svg { color: var(--teal); }
 
@@ -183,6 +191,14 @@
   border-radius: 16px 4px 16px 16px;
   background: var(--teal-soft);
 }
+
+.chat-message.chat-unsent {
+  border: 1px dashed var(--teal);
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.chat-unsent footer { display: flex; gap: 6px; flex-wrap: wrap; }
+.chat-unsent footer button { font-size: 13px; }
 
 .chat-message.assistant {
   justify-self: start;
@@ -239,15 +255,21 @@
   border-top: 1px solid var(--line);
 }
 
-.chat-composer label:not(.wide) { display: flex; flex-wrap: wrap; align-items: center; color: var(--muted); }
+.chat-composer > label { display: flex; flex-wrap: wrap; align-items: center; color: var(--muted); }
 .chat-composer input { flex: 1; min-width: min(110px, 100%); max-width: 280px; }
 .chat-composer .wide { grid-column: 1 / -1; }
+.chat-question-field { min-width: 0; display: grid; gap: 6px; }
+.chat-question-heading { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.chat-question-heading small { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
+.chat-question-heading .chat-length-error { color: var(--danger); }
 .chat-composer textarea {
   min-height: 62px;
   max-height: 22dvh;
   background: var(--surface-2);
 }
 .chat-scope-hint { overflow-y: auto; max-height: 70px; }
+.chat-composer input[aria-invalid=true], .chat-question-field:has(.chat-length-error) textarea { border-color: var(--danger); }
+.chat-form-error { margin-top: -6px; color: var(--danger); }
 
 @media (max-width: 860px) {
   .chat-page { height: max(515px, calc(100dvh - 110px)); }
@@ -272,7 +294,7 @@
 }
 
 @container chat (max-width: 420px) {
-  .chat-composer label:not(.wide) { display: grid; }
+  .chat-composer > label { display: grid; }
   .chat-composer .primary-button { padding-inline: 10px; }
   .chat-page .page-header { gap: 6px; }
 }

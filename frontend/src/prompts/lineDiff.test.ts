@@ -1,9 +1,37 @@
 import { describe, expect, it } from 'vitest';
-import { diffLines, lineDiffStats } from './lineDiff';
+import { changeBlocks, diffLines, lineDiffStats } from './lineDiff';
 
 const lines = (...values: string[]) => values.join('\n');
 
 describe('lineDiff (#435)', () => {
+  it('keeps context around separated edits and counts omitted lines once', () => {
+    const a = lines('1', '2', '3', '4', 'old', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15');
+    const b = a.replace('old', 'new\nnext').replace('11\n', '');
+    expect(changeBlocks(diffLines(a, b))).toEqual([
+      { kind: 'gap', count: 2 },
+      { kind: 'equal', text: '3\n4' },
+      { kind: 'removed', text: 'old' },
+      { kind: 'added', text: 'new\nnext' },
+      { kind: 'equal', text: '5\n6' },
+      { kind: 'gap', count: 2 },
+      { kind: 'equal', text: '9\n10' },
+      { kind: 'removed', text: '11' },
+      { kind: 'equal', text: '12\n13' },
+      { kind: 'gap', count: 2 }
+    ]);
+    expect(changeBlocks(diffLines(a, a))).toEqual([]);
+  });
+
+  it('skips entire unchanged paragraphs before or after the edit', () => {
+    const prose = 'abc '.repeat(100);
+    expect(changeBlocks(diffLines(lines(prose, 'a', prose), lines(prose, 'b', prose)))).toEqual([
+      { kind: 'gap', count: 1 },
+      { kind: 'removed', text: 'a' },
+      { kind: 'added', text: 'b' },
+      { kind: 'gap', count: 1 }
+    ]);
+  });
+
   it('reports identical text as unchanged', () => {
     expect(lineDiffStats(lines('a', 'b'), lines('a', 'b'))).toEqual({ changedLines: 0, addedLines: 0, removedLines: 0 });
   });

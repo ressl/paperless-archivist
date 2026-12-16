@@ -48,6 +48,9 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --locked
       - run: bash scripts/verify/migration_smoke.sh
+      - run: python3 -B scripts/verify/test_local_tools.py
+      - name: Exercise inventory benchmark against current migrations
+        run: BENCH_SIZES="1000 2000" bash scripts/perf/run_postgres_inventory_benchmark.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo install cargo-audit --locked
       - run: cargo install cargo-deny --locked

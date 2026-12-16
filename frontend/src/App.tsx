@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   CircleUserRound,
   LayoutDashboard,
@@ -25,6 +25,7 @@ import { ToastProvider, useToast } from './lib/toast';
 import { ThemeSelector } from './lib/theme';
 import { LanguageSelector } from './lib/LanguageSelector';
 import { isTab, navigate, parseRoute, replaceLocation, routePath, useLocation, type Route, type Tab } from './lib/router';
+import { parseDocumentId } from './lib/documentId';
 
 // Dashboard pulls in Recharts; keep it (and the other tab pages) out of the
 // critical shell/login chunk by loading them lazily on first navigation.
@@ -175,20 +176,22 @@ function AppShell() {
   useEffect(() => {
     if (!viewable || activeTab === null) return;
     if (route.tab === 'inventory' && route.id !== undefined) {
-      const documentId = Number(route.id);
-      replaceLocation(
-        Number.isInteger(documentId) && documentId > 0 ? `${routePath('inventory')}?id=${documentId}` : routePath('inventory')
-      );
+      // Keep malformed IDs visible so Inventory can report the invalid link.
+      const documentId = parseDocumentId(route.id) ?? route.id;
+      replaceLocation(`${routePath('inventory')}?id=${encodeURIComponent(documentId)}`);
       return;
     }
     if (activeTab !== route.tab || !route.known) replaceLocation(routePath('dashboard'));
   }, [viewable, activeTab, route.tab, route.id, route.known]);
 
-  // A new page starts without the previous page's banners and with the mobile
-  // menu collapsed — also on browser back/forward.
+  // Collapse before paint on every page change, including back/forward. A
+  // passive reset can undo a click made as soon as the menu button appears.
+  useLayoutEffect(() => {
+    setMenuOpen(false);
+  }, [activeTab]);
+
   useEffect(() => {
     toast.clear('page');
-    setMenuOpen(false);
     if (activeTab) document.scrollingElement?.scrollTo?.(0, 0);
   }, [activeTab, toast]);
 
@@ -368,7 +371,7 @@ function AppShell() {
         {page('reviews', <Reviews setError={setError} setSuccess={setSuccess} focusReviewId={route.tab === 'reviews' ? route.id : undefined} />)}
         {page('settings', <SettingsPage setError={setError} />)}
         {page('prompts', <Prompts setError={setError} />)}
-        {page('audit', <Audit setError={setError} />)}
+        {page('audit', <Audit setError={setError} canManageSettings={canManageSettings} />)}
         {page('users', <Users setError={setError} />)}
         {page('debug', <DebugConsole />)}
       </main>

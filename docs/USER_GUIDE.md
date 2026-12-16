@@ -57,10 +57,9 @@ Archivist detects the browser language on first load and stores the selected UI
 language in the browser. You can change it from the login screen, the sidebar,
 or `Settings`.
 
-English and German are complete UI catalogs. Other world languages are listed
-with native names and marked as fallback languages. They keep locale-aware
-number/date formatting but use the English UI text until a full translation
-catalog is contributed.
+The interface is available in English, German, French, Spanish, Italian, Dutch
+and Polish. Other languages in the selector use English text and retain local
+number and date formats.
 
 ### Theme And Notifications
 
@@ -123,6 +122,29 @@ Commercial providers usually only need an API key. Local Ollama usually needs
 installed models. `mineru` targets a self-hosted vision-only OCR server and
 ships disabled until it is configured; see MinerU (Vision-Only OCR) below.
 
+### Models by stage
+
+Open **Settings → AI & models → Models by stage** to send page images to one
+provider and extract metadata with another. The two cards show the primary
+model for each step as you edit. Choosing a provider here leaves the workflow
+and the other step unchanged.
+
+1. Configure and enable the providers you want to use. MinerU supports OCR
+   only. If it is the global default, explicitly select a text provider
+   for metadata before enabling that step.
+2. Choose a provider for a step. Picking a named provider keeps that step on
+   the chosen provider even if the global default changes later.
+3. Leave the model ID blank to follow the displayed default, select a
+   suggestion or enter an exact ID. Switching providers clears the previous
+   model ID. Check the preview before saving.
+4. Choose **Default** to remove that step's custom provider and model.
+   Save, then try a representative document in manual review.
+
+For the global provider, the model in **AI Defaults** takes precedence over
+the one on the provider card. For other providers the card takes precedence.
+The vision crash fallback is only used during recovery. A model suggestion
+does not guarantee that the model is installed or available to your account.
+
 ### Local Ollama
 
 For local Ollama providers, the model dropdown is loaded from the configured
@@ -165,6 +187,23 @@ common hints include whether the service is reachable and whether the selected
 model is installed. For commercial providers, the hints focus on API key,
 provider Base URL, model access, and rate limits.
 
+### Editing the model catalog
+
+Open `Model catalog` below the provider cards. Type part of a model ID,
+provider name or capability to narrow the list. Multiple words must all
+match. The arrows move through 20 entries at a time. When you edit a match
+it stays in place until you change the search. `Add model` clears the search
+and focuses the new ID. Save your changes in the bar at the bottom.
+
+Each model ID must be unique for its provider kind and capability. The same
+ID can appear once for text and once for vision. Case matters. Leading and
+trailing spaces are removed. If an ID is missing or duplicated, use
+`Check catalog` in the save bar to open the affected row, even if a search
+has hidden it. Row numbers refer to the full catalog.
+
+For a local Ollama provider, expand `Tuning` to see the running version and
+loaded models. Save connection changes before inspecting this information.
+
 ### Reasoning Models And Output Tuning
 
 OpenAI and OpenAI-compatible providers (for example a self-hosted SGLang
@@ -195,6 +234,12 @@ the request has a schema, text context, and request timeout. Choosing a
 different provider or overriding its model in Prompt Tester keeps that
 provider's own profile and does not inherit values from the default provider.
 
+For Ollama requests, the worker reads the text or vision context from the
+provider handling the stage. A blank override inherits the global Ollama
+setting. The worker uses at least 32,768 tokens for text and 16,384 for
+vision. Changing the stage provider leaves workflow-wide concurrency and
+document limits on the default provider.
+
 ### MinerU (Vision-Only OCR)
 
 The `mineru` provider kind connects to a MinerU API server (a small FastAPI
@@ -203,9 +248,9 @@ service in front of a vision-language OCR model):
 - `Base URL` is the MinerU server address without a `/v1` suffix.
 - The vision model is fixed to `mineru`; there is no model dropdown or
   `Refresh`/sync button for this kind.
-- The text-model picker is hidden. Selecting `mineru` for a text stage
-  (metadata, tagging, document type, chat, ...) fails with a clear
-  configuration error instead of a model call.
+- The text-model picker is hidden. Metadata extraction and document chat
+  require a separate text provider. For a mixed setup, keep a text provider
+  as the default and assign MinerU to the OCR step.
 - `Test` sends a `GET /docs` request instead of a chat call.
 - Token usage and estimated cost are not tracked for this provider; MinerU
   does not return usage data.
@@ -255,8 +300,8 @@ Configure the preset in `Settings`:
    `Structured output = auto`, `Request timeout = 180 seconds`, and reasoning
    unset/off for the conservative default profile.
 6. Enable the provider, save, select it as `Default provider` under
-   `AI Defaults`, and confirm the effective `Fallback text model` and
-   `Fallback vision model` selectors also show the exact M3 ID. Selecting a new
+   `AI Defaults`, and confirm the effective `Default text model` and
+   `Default vision model` selectors also show the exact M3 ID. Selecting a new
    default provider copies its provider defaults into these effective values;
    later edits on the active provider card keep them synchronized. Existing
    persisted settings remain visible until the operator selects a value. Run
@@ -304,7 +349,7 @@ timeout.
 There are two ways to choose M3 for OCR:
 
 1. Select M3 as the `Vision model` on the default `sglang-minimax-m3`
-   provider and confirm M3 as the effective `Fallback vision model` under
+   provider and confirm M3 as the effective `Default vision model` under
    `AI Defaults`. OCR uses that global effective value when no OCR-stage
    override exists.
 2. Keep another global default and add an explicit OCR stage override that
@@ -331,15 +376,11 @@ split is:
 // settings.ai.stage_models = [{ "stage": "ocr", "provider": "mineru", "model": "mineru" }]
 ```
 
-The OCR override routes only page images to MinerU while every text consumer
-uses M3. The current Settings UI edits the provider's vision default but does
-not edit `stage_models`; an administrator reads the current document with
-`GET /api/settings`, preserves the other
-settings, and sends the added override through `PUT /api/settings` using an
-interactive administrator cookie session and its CSRF token. Bearer/API tokens
-are rejected for settings updates regardless of scope; see the
-[API reference](API_REFERENCE.md#runtime-settings). Selecting a model does not
-enable its provider, add an OCR override, or change `workflow.enabled_stages`.
+To configure this split under [Models by stage](#models-by-stage), choose
+`mineru` for OCR and leave metadata on **Default**. This routes page images
+to MinerU and keeps metadata on M3. The [API reference](API_REFERENCE.md#runtime-settings)
+describes the equivalent `ai.stage_models` update. Changing a model on a
+provider card leaves any explicit stage assignment in place.
 Keep manual review or dry-run enabled until representative archive pages have
 passed quality and latency checks. The OCR prompt tester remains a text wrapper
 around sample OCR text; use a queued OCR job or the live OCR contract to test
@@ -358,11 +399,28 @@ Run sync before processing:
 
 1. Open `Dashboard`.
 2. Click `Sync`.
-3. Wait for the inventory to update.
+3. Check the document and catalog counts when the sync finishes. In delta
+   mode the document count covers the current sync window.
 
 Sync reads Paperless metadata, tags, correspondents, document types, the
 Paperless document date, modified timestamp, custom fields, and document status
 through the REST API.
+
+If the dashboard warns that custom fields could not be refreshed, Archivist
+keeps the previous list. Check the Paperless connection and permissions
+before editing field mappings, then run `Sync` again. After a successful
+refresh, renamed or deleted catalog entries no longer appear under their
+old names in the selection lists.
+
+Renaming a tag can cause a full refresh even with delta sync enabled.
+This lets inventory searches find documents under the new tag name
+without having to edit each document in Paperless.
+
+After an approval or an automatic change, Archivist also updates the inventory
+from the confirmed Paperless response. Reload the inventory to see the result.
+If the response lacks a usable modification time or contains a tag that the
+local catalog does not know yet, run `Sync` to refresh the catalog and document
+together.
 
 Admins can also use the Paperless maintenance panel:
 
@@ -372,20 +430,39 @@ Admins can also use the Paperless maintenance panel:
 - `Apply planned tags` applies the planned full completion tag updates after the
   dry run has been reviewed.
 
-Completion-tag reconcile only adds the full completion tag when all enabled
-stage completion tags already exist on the Paperless document.
+Reconciliation adds a missing full completion tag if Paperless already has
+all enabled stage tags or if every enabled stage has a final local status
+(`succeeded`, `skipped`, `not_needed` or `rejected`). The global marker alone
+does not turn a rejected suggestion into a success. A later successful run or
+a completion tag for that particular stage can update its status. A pending
+review still needs a decision.
 
 ### Filter, Save And Export The Inventory
 
-`Advanced filters` in `Inventory` also filter by Paperless correspondent and
-document type (including "Not set" for documents without one); the names come
-from the last metadata sync and are shown under each document title. The active
-filters are part of the page URL, so a reload or a shared link keeps them.
+Use `Advanced filters` to filter by rejected OCR or metadata suggestions.
+To see work in progress, choose `Running` under `Run status`.
 
+Enter a document ID, title or filename and press `Enter` or choose `Search`.
+A number on its own looks up the exact Paperless ID. Until you apply the
+search, the current results stay visible. Press `Esc` or choose `Cancel` to
+return to them. Apply or cancel the search before exporting, saving a view
+or acting on the selection.
+
+`Advanced filters` in `Inventory` also filter by Paperless correspondent and
+document type. Choose `Not set` for documents without one. The names come
+from the last metadata sync and appear below each title. The URL keeps the
+applied filters when you reload, share a link or use Back and Forward.
+Filters without a shortcut appear below the search controls. Choose the
+cross on a filter to remove it and keep the others.
+
+- `Load more` continues below the last document ID and keeps your selection.
+  If a sync changes the number of matches while you browse, the inventory
+  shows a notice. `Reload` starts again at the newest IDs and clears the selection.
 - `Save view` stores the current filters under a name. Saved views are private
   to your user account and stored on the server, so they are available after a
-  reload and in other browsers. Pick a view to apply it, `Update view` to
-  overwrite it with the current filters, or `Delete view` (with confirmation).
+  reload and in other browsers. Pick a view to apply it. After changing the
+  filters, choose `Restore view` to return to the saved filters or `Update view`
+  to store your changes. `Delete view` asks for confirmation.
   Each user can keep up to 50 views.
 - `Export CSV` / `Export JSON` download every document matching the current
   filters (not just the loaded page). Exports need the same permission as the
@@ -393,6 +470,21 @@ filters are part of the page URL, so a reload or a shared link keeps them.
   the filters used), and run one at a time per user. In CSV files, cells that
   start with `=`, `+`, `-` or `@` are prefixed with `'` so spreadsheets do not
   execute them.
+
+### Diagnose A Metadata Decision
+
+In `Inventory`, open `Diagnose metadata` on the document. The drawer separates
+the current inventory snapshot from the most recent metadata run. Check the
+card for the field you care about. A warning about the source date, for
+example, belongs on the document date card.
+
+- `Needs review` includes approved or edited proposals that still await a write.
+- `Applied` shows the value recorded in the write when available. A reviewer
+  or a conversion to the Paperless field type may have changed the proposal.
+- Names come from the local catalog. An unresolved ID remains visible as
+  `#123`. Refresh the catalog if you expect a name there.
+- Expand `Raw LLM suggestion` to compare the model output. When the text
+  scrolls, press `Tab` from the summary to read it with the arrow keys.
 
 ## Dashboard
 
@@ -420,26 +512,70 @@ The provider usage table shows provider/model/stage request counts, average and
 P95 latency, token totals when the provider returns usage data, and estimated
 cost when per-provider token pricing is configured in Settings.
 
-Monthly AI budget: set `Monthly AI cost budget (USD)` and the warning threshold
-(default 80 %) in `Settings` > `UI`. The dashboard then shows a notice once the
-estimated cost of the current calendar month (UTC) reaches the threshold or the
-budget, plus one notification per browser session per level. The estimate uses
-the same token prices as the cost panel, so it needs prices on the providers;
-without them the notice says the cost cannot be estimated. Document Chat
-answers are not part of the recorded usage. The budget is informational:
-processing is never paused or throttled.
+When a job is waiting on a previous step, check what the alert says before
+acting. `Open reviews` takes you to the proposals awaiting a decision.
+`Retry failed steps` requeues failed predecessors and leaves provider
+cooldowns and scheduled retries in place. Pending reviews still need a decision.
 
-## Run OCR And Tagging
+The recovery panel counts all eligible jobs and runs, even when the API
+returns only a sample. Each action rechecks eligibility when it runs. Use
+`Recover runs` for runs with no active jobs. Runs with all jobs successful
+are completed and the others are marked failed. `Lift cooldowns` clears all
+provider cooldowns and also releases all scheduled retries immediately.
+`Release scheduled jobs` makes delayed jobs eligible now without lifting
+provider cooldowns. Both actions ask for confirmation.
 
-From the dashboard or inventory:
+### Usage and monthly AI budget
 
-- queue OCR for all documents missing OCR
-- queue tagging for all documents missing tagging
-- queue the configured full pipeline
-- trigger selected stages for one document
+Use `Statistics` to compare requests, input and output tokens, latency and
+cost by provider, model or stage. Rolling presets end at the current instant.
+Choosing dates includes both days in UTC. Average latency uses the calls
+that reported a duration.
 
-Batch queues honor the workflow include/exclude tag rules configured in
-Settings. Direct single-document triggers ignore those batch rules.
+Enter both token prices in USD per million tokens for each provider. The
+price and budget fields accept a decimal point or comma. Omit thousands
+separators. Enter `0` for a free rate. A blank rate leaves the provider's calls out of the
+estimate. Statistics shows how many calls were excluded. Changing prices
+also changes estimates for earlier usage. Document Chat answers are outside
+the recorded usage.
+
+Set `Monthly AI cost budget (USD)` and the warning threshold (default 80 %)
+in `Settings` > `UI`. Leave the budget blank to turn off alerts.
+The dashboard shows a notice once estimated costs in
+the current calendar month (UTC) reach the threshold or budget, plus one
+notification per browser session per level. It flags calls without prices
+and stays quiet if there have been no calls this month. Processing continues
+even when the budget is exceeded.
+
+## Run OCR And Metadata
+
+Choose **Workflow steps** in **Settings → Workflow**. Both steps are enabled
+by default. OCR reads document text. Metadata uses that text to suggest a
+title, tags, correspondent, document type, date and configured fields.
+For an archive that already has good text, enable only **Metadata**.
+
+| Action | Which documents it selects | Steps it runs |
+| --- | --- | --- |
+| Queue missing OCR | Documents missing OCR that match the workflow tag rules | OCR, even if disabled for automatic processing |
+| Queue the full pipeline | Documents with unfinished work that match the workflow tag rules | Enabled steps |
+| Retry failed documents | Documents with a failure in an enabled step and no active run | Enabled steps |
+| Re-run a selection in Inventory | The selected IDs, regardless of tag rules | Enabled steps |
+| Run one document in Inventory | The chosen ID, regardless of tag rules | The chosen action. Manual OCR remains available even if disabled in Settings. |
+
+These actions use the current processing mode. Check **Dry-run** before
+starting a batch if you want to inspect the results before applying them.
+Reusing an active run keeps its original steps.
+
+**Check the count in the confirmation dialog.** Operator tools count matching
+documents using the current inventory. A document with text but no metadata
+can still qualify for the full pipeline, even if it has been processed before.
+The count can change as a sync finishes or another operator starts work.
+If it is zero or the preview fails, retry the preview before queueing.
+
+If someone saves new settings while you are deciding, the outdated request
+does not start work. Open the dashboard action again to see the latest scope.
+In Inventory, reload the list and reselect your documents. This also applies
+if settings change between pages or while a single row refreshes.
 
 Jobs are stored in PostgreSQL and processed by the worker. They are designed to
 be resumable and idempotent. If a worker restarts, another worker can pick up
@@ -460,6 +596,21 @@ applied automatically.
    the ISO date directly.
 4. Approved changes are applied through the Paperless REST API.
 5. The action writes an audit event.
+
+The queue opens with the 100 most recent suggestions. Use `Older` and `Newer`
+to move through the entire queue. On the first page, `Load more` expands the
+page up to 500 items. A link to a pending review opens the page containing it.
+
+After editing a field, choose `Apply edited` to submit your correction or
+`Reset edits` to restore the suggestion. The `a` and `r` shortcuts are disabled
+on edited cards. Use `Go to unsaved edits` to find unfinished corrections
+before changing pages. Drafts stay in this tab until you apply or discard them.
+
+The card lists proposed tags, custom field values and document text. When a
+name is missing from the last sync, the card shows the Paperless ID. Check
+the separate section for new tags and correspondents before approving.
+Archivist can create these entries if the corresponding setting is enabled
+when you apply the change. Open `Raw patch` to see the exact stored proposal.
 
 Each card shows a thumbnail of the document. Click it to open the full preview
 (archive PDF or image) in a new tab. Archivist fetches both from Paperless on
@@ -482,16 +633,22 @@ when Ctrl, Alt or Cmd is held.
 `Retry with…` (metadata reviews) rejects the suggestion, together with the
 run's other still-pending suggestions for that document, and queues a new
 metadata run with a chosen provider, model and prompt version. The choice
-applies to that one run only; runtime settings are not changed, and the result
-always comes back to the review queue, even in full-auto mode.
+applies to that one run only. The result comes back to the review queue,
+even in full-auto mode. The run observes the selected provider's cooldown.
+
+If metadata processing is disabled, your suggestions stay in the queue.
+If the current provider cannot process text, choose an enabled text provider.
+Changing providers clears a typed model name. Leave it blank to use the
+model shown for the new provider.
 
 For high-volume queues, select multiple review items and use `Approve selected`
 or `Reject selected`. Batch review reports partial failures without hiding which
 items failed.
 
-Auto-Fix shows counts and up to 20 example decisions. The confirmation covers
-the entire selection. If the queue changes before confirmation, inspect a
-fresh preview. Items with saved edits, conflicts, unresolved catalog names,
+Auto-Fix covers the entire current page, including unchecked cards. The
+preview shows how many suggestions would be applied, rejected or skipped.
+New arrivals stay out of that preview. If a previewed item changes, inspect
+a fresh preview. Items with saved edits, conflicts, unresolved catalog names,
 new catalog proposals or model disagreements need an individual decision.
 
 For a document with several suggestions, approving one can change that field
@@ -518,55 +675,71 @@ should remain off unless the team has a review process for new Paperless values.
 
 ## Custom Field Mappings
 
-Settings include custom-field mappings for Paperless custom fields. Use one line
-per field:
+In `Settings`, open `Documents` and then `Custom fields`. Search for a
+synchronized Paperless field by name or ID and select it to add a mapping.
+Fields already mapped or included in a valid paste are hidden from the
+picker. You can also use `Add a mapping` to enter a name manually.
+
+Expand a field to add alternative labels as aliases and enter extraction
+instructions. The individual controls support names with `|`, aliases with
+`;` and instructions spanning several lines. If a name does not match the
+last complete list, check the spelling and spaces. You can still save the
+rule for a field that will be created later.
+
+For example, for the Paperless field `Invoice number`, add `Rechnungsnummer`
+as an alias and enter `Keep leading zeroes.` The worker and the prompt test
+include these hints for enabled fields in the synced catalog. The model must
+return the Paperless name. An alias does not create another field.
+
+Clear `Allow AI extraction` to exclude the field. Removing its mapping restores
+the default behavior, which allows extraction.
+
+To add several simple mappings, paste one new field per line. Use the literal
+word `enabled` or `disabled` in the second column.
 
 ```text
 Field name | enabled | alias one; alias two | instructions
 ```
 
-Set the second column to `disabled` to exclude a field from AI extraction.
-Aliases and instructions help the prompt map business terminology to the exact
-Paperless custom field name while keeping the existing settings schema.
+Add the mappings to the draft or save directly. A duplicate field name or
+an invalid line keeps the entire paste available for correction.
 
 ## Prompt Workbench
 
-Archivist includes default prompts for:
-
-- OCR and OCR post-processing
-- tags
-- title
-- correspondent
-- document type
-- document date
-- custom fields
-
-The defaults are versioned database records. They are strict by design:
-classification prompts use exact Paperless metadata names, OCR prompts return
-plain text, and structured stages return JSON for backend validation. See
+**Prompts** keeps a separate version history for each of the two model steps.
+OCR returns plain text. Metadata extracts the title, correspondent, document
+type, date, tags and custom fields in a single JSON response. Archivist checks
+the response against your configuration and Paperless catalogue. See the
 [Prompt Pack](PROMPTS.md) for details.
 
-Use `Prompts` to inspect, edit, compare, and test prompt content before
-activating it:
-
-1. Select the stage in the left pipeline list.
+1. Choose **OCR** or **Metadata** at the top of the page.
 2. Review the active prompt and its version history.
 3. Hover or focus the info icon for the stage purpose, expected output, safety
    rules, and examples.
-4. Edit the prompt content. Saving creates a new immutable version; it never
-   overwrites older versions.
-5. Compare the editor content with another version when tuning changes.
-6. Provide sample text or a Paperless document ID, optionally pick a provider
-   and model (empty uses the stage default), and click `Test Current Editor`.
-7. Review raw model output, parsed output, validation errors, warnings,
-   provider/model, and duration.
-   `Test both versions` in the comparison panel runs the compared version and
-   the editor content one after the other with the same input, provider and
-   model and lists the parsed fields that differ.
-8. Activate the version only after the test result matches your archive rules.
+4. Edit the prompt. Under **Compare against**, choose a previous version.
+   **Changes** highlights removed and added lines. Use **Full texts** to
+   inspect the complete prompts.
+5. Paste a sample or enter a Paperless document ID. Pasted text takes
+   precedence. Clear it to test the existing document transcript.
+6. Check the provider and model, then choose **Test Current Editor**.
+   A metadata test uses the enabled stage's text model by default. An OCR
+   test uses a text model with a sample transcript. To evaluate image
+   recognition, run a representative scan through manual review.
+7. Choose **Test both versions** to compare the parsed fields. Each result
+   includes the provider, model and duration. Expand the parsed or raw
+   response to investigate warnings or validation errors. If the model
+   input or configuration changes between calls, restart the comparison.
+8. Saving creates a new version. Clear **Activate after save** to keep the
+   current version active while you evaluate the draft. This choice stays
+   off when you continue editing the newly saved version. **Activate
+   Selected** activates the stored version. Any unsaved edits remain in
+   the editor.
 
-Prompt tests call the configured model provider and write audit events, but they
-never apply changes to Paperless.
+The workbench uses up to 20,000 characters of the sample for preparation.
+The model receives the first 12,000 characters for OCR or 16,000 for metadata.
+The result indicates when the excerpt is shorter than the sample. A comparison
+can make two billable calls. Tests write audit events and leave Paperless
+unchanged.
 
 ## Workflow Modes
 
@@ -581,14 +754,40 @@ Archivist has three processing modes:
 Full autopilot still validates model output in Rust before applying changes.
 Invalid or risky output can fall back to review depending on workflow settings.
 
+Automatic selection and Paperless triggers use the enabled workflow steps.
+Full autopilot leaves suggestions for disabled steps in Review. If you turn
+off both steps, automatic selection and automatic pickup of pending reviews
+stop. Manual review decisions and explicit OCR requests remain available.
+Re-enabling a step can make its older suggestions eligible again. The
+confirmation dialog previews your proposed selection before you save.
+
+**Check the existing queue before switching.** Full autopilot can also apply
+eligible suggestions already in Review, including ones from manual processing
+and earlier dry runs. Reject unwanted suggestions first. The confirmation
+dialog shows the number of eligible suggestions and the number of distinct
+documents in the active archive. Two suggestions for one invoice count as
+two suggestions and one document. The separate backlog estimate on the
+Dashboard concerns unfinished documents, not pending approvals.
+
+The numbers are a snapshot. The worker rechecks each proposal before applying
+it. If you change archives in the same edit, the dialog omits the previous
+archive's counts. Save the connection in review mode first to inspect the
+new archive before enabling automatic writes.
+
 The Dashboard includes operational controls for administrators:
 
-- `Pause` stops automatic selector and trigger polling. Manual queue buttons can
-  still be used for controlled tests.
+- `Pause` stops automatic selection, trigger polling and automatic pickup of
+  pending reviews. Already queued jobs and manually queued runs can continue
+  and can still write to Paperless.
 - `Dry-run` lets `full_auto` select and process documents, but validated results
-  are written to Review instead of Paperless.
-- `Hourly limit` and `Daily limit` cap automatic document selection. Empty values
-  mean no limit.
+  go to Review. Switching to a review mode or enabling dry-run while a model
+  is working also sends its unsent proposal to Review. A Paperless request
+  already dispatched can still complete. Explicit approvals remain available.
+- `Hourly limit` and `Daily limit` cap automatic document selection. Set each
+  global limit to a whole number from 1 to 100,000 or clear it to remove the
+  global cap. A limit under the **default** provider's tuning takes precedence,
+  even when a different provider handles OCR or metadata. A provider limit
+  of zero stops automatic selection. Check the effective limits on the Dashboard.
 - The live status cards show whether the selector, Paperless, or model provider
   is idle, running, paused, limited, retrying, or failing.
 
@@ -601,10 +800,13 @@ Safe rollout pattern:
 5. Enable `full_auto` with `Dry-run` first.
 6. Remove dry-run only when the results are stable.
 
-Inventory and Review expose a compact debug context for each document. Use it to
-see why the selector did or did not pick a document, which language was detected
-for prompt context, which tag output language is configured, and whether a run
-is already queued, waiting for review, or blocked by tags.
+Expand the line below a document in Inventory or Review to see the processing
+mode, languages, active run and first open step. The step comes from the
+enabled workflow, completion tags and local status. For example, disabling
+OCR can move Metadata to the front without a new Paperless sync. The summary
+in Inventory also indicates pauses, tag exclusions and pending reviews.
+An open step alone does not guarantee immediate selection. Provider limits,
+retry delays and other work in progress can still affect scheduling.
 
 ## Language And Tag Output
 
@@ -637,8 +839,19 @@ Archivist uses workflow tags to coordinate with Paperless:
 Default completion tags include:
 
 - `archivist-ocr`
-- `archivist-tags`
+- `archivist-metadata` (the older `archivist-tags` is also recognized)
 - `ai-processed`
+
+With both stages enabled, approving OCR alone adds `archivist-ocr` and leaves
+metadata open. The full marker `ai-processed` is added when the last remaining
+stage is applied. Until then a request for the whole workflow (`ai-process`)
+stays on the document. An existing `ai-processed` tag still counts as complete.
+
+Paperless trigger tags use the enabled workflow stages. For example, if
+only metadata is enabled, `ai-process` requests metadata without downloading
+the original for OCR. A separate `ai-ocr` tag can trigger OCR when the
+stage is enabled again, even if the document has not been edited. You
+can still explicitly request OCR for a single document.
 
 Workflow tag names are configurable in `Settings`.
 
@@ -690,6 +903,21 @@ Deleting removes the session with all its messages after a confirmation.
 From `Inventory`, select up to 50 documents and choose `Ask in chat` to start a
 new chat that is limited to those documents.
 
+Use 3–4,000 characters per question. Each conversation keeps its own draft
+and document IDs while this page is open. Switch back to the conversation
+marked `Draft` to continue typing. Clear the ID field to search the inventory.
+Drafts stay in memory and are lost when you leave the page or reload the tab.
+
+If sending fails while you are writing a follow-up, `Use draft` swaps the
+two questions together with their document IDs. If only the transcript
+failed to reload, `Retry` fetches the conversation again without sending
+another question. Focus the transcript with Tab to scroll with the keyboard.
+
+Archivist indexes a new OCR result for chat and duplicate detection once
+Paperless confirms the write. If you edit the text in Review, the index uses
+the accepted version. Pending or rejected suggestions leave the previous
+index entry unchanged.
+
 Archivist retrieves candidate documents from the local inventory, fetches
 document content through Paperless REST, builds bounded snippets, and sends only
 those snippets to the configured default text provider.
@@ -738,20 +966,39 @@ Use `Audit` to inspect important actions:
 - document chat events
 
 Secrets are redacted before they are stored in audit metadata.
-Use `Export CSV` when an auditor needs the recent audit trail outside the UI.
 
-Filter the log by actor (username, user ID or API token name), event type,
-document ID, outcome and date range, then `Apply filters`. Filters are kept in
-the page URL. The newest 100 matching events are shown; `Load older events`
-continues from the last row without re-reading earlier pages, so this stays
-fast on large audit tables. Dates are interpreted in UTC; the `To` date
-includes that whole day.
+Filter by actor (username, user ID or API token name), actor type, event type,
+document ID, outcome and date range. `Apply filters` saves the selection in
+the page URL. The table shows the newest 100 matches. `Load older events`
+continues from the last row. Times are shown in UTC and the `To` date
+includes the entire UTC day.
+
+Use `Export filtered CSV` to download **all matching pages**, including rows
+you have not loaded. Apply or cancel pending edits first. The export uses
+the current log, so new matches since the page loaded may be included.
+Clear all filters to export the full history still held by Archivist.
+Each export adds an audit event. A filtered export excludes its own event.
 
 Events that recorded a before/after snapshot (for example metadata applied to
 Paperless, settings, roles or language detection) have a `Show changes`
 button. It opens a field-by-field comparison that lists only fields that were
 added, removed or changed, with the raw snapshots below. Credential-like fields
 are always shown as `[REDACTED]`.
+
+### Preview retention
+
+With permission to manage settings, select `Preview retention` to see the
+configured time windows and estimated deletions by category. **The cleanup
+applies to all Archivist records regardless of the current log filters.**
+The preview does not change data. It counts only the expired prefix of the
+audit chain and includes jobs, AI artifacts and usage records belonging to
+expired terminal runs, even if those records are newer.
+
+`Cancel` leaves the data alone. `Delete records` permanently removes eligible
+records using the preview time as the age cutoff reference. This does not
+delete documents from Paperless. If settings have changed, review a fresh
+preview. Concurrent processing may change the final counts. Archivist shows
+the actual totals after cleanup.
 
 ## Troubleshooting
 

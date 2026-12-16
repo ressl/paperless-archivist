@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Cpu, Files, LayoutGrid, Plus, Save, Settings2, Workflow } from 'lucide-react';
 import {
   api,
@@ -8,11 +8,13 @@ import {
   RuntimeSettings
 } from '../api/client';
 import {
+  defaultModelForProvider,
   defaultProvider,
-  isBuiltInProviderName,
-  isOllamaCloudProvider,
+  enabledProviderIndex,
+  normalizedProviderName,
   providerDefaults,
   recommendedModel,
+  runtimeProvider,
   withModelDefaults
 } from '../modelCatalog';
 import { useI18n, type TFunction } from '../i18n/I18nProvider';
@@ -21,22 +23,26 @@ import { useResource } from '../lib/useResource';
 import { ActionButton, PageHeader, errorToString, localizedErrorMessage, run } from '../lib/ui';
 import { LanguageSelector } from '../lib/LanguageSelector';
 import { useConfirm } from '../lib/ConfirmDialog';
+import { WorkflowConfirmation } from '../lib/WorkflowConfirmation';
+import { workflowStages } from '../lib/workflow';
 import { useUnsavedChangesGuard } from '../lib/unsavedChanges';
+import { FieldDrafts, useFieldDrafts } from '../lib/fieldDrafts';
 import { activePaperless } from './paperless';
 import { AiDefaultsSection } from './sections/AiDefaultsSection';
 import { CompletionTagsSection } from './sections/CompletionTagsSection';
-import { FieldsSection } from './sections/FieldsSection';
+import { FieldsSection, useFieldMappingEditor } from './sections/FieldsSection';
 import { FirstRunWizard, firstRunWizardSteps } from './sections/FirstRunWizard';
 import { MetadataSection } from './sections/MetadataSection';
-import { ModelCatalogEditor } from './sections/ModelCatalogEditor';
+import { ModelCatalogEditor, type CatalogHandle } from './sections/ModelCatalogEditor';
 import { NotificationsSection } from './sections/NotificationsSection';
 import { OcrSection } from './sections/OcrSection';
 import { PaperlessSection } from './sections/PaperlessSection';
-import { ProviderCard, type ProviderFieldErrors } from './sections/ProviderCard';
+import { ProviderCard, type ProviderFieldErrors, type RateDrafts, type RateKey } from './sections/ProviderCard';
 import { SecuritySection } from './sections/SecuritySection';
+import { StageModelsSection } from './sections/StageModelsSection';
 import { TaggingSection } from './sections/TaggingSection';
 import { UiSection } from './sections/UiSection';
-import { WorkflowProcessingSection } from './sections/WorkflowProcessingSection';
+import { WorkflowProcessingSection, useWorkflowLimits } from './sections/WorkflowProcessingSection';
 import {
   TUNING_PRESETS,
   tuningPresetKindFor,
@@ -52,8 +58,9 @@ import {
   providerTestFailure,
   providerTestSuccess
 } from './sections/connectionTests';
-import { sanitizeConnectionDetail } from './sections/helpers';
-import type { ConnectionTestState, OllamaModelLoadState } from './sections/types';
+import { parseCost, sanitizeConnectionDetail, validateCatalog } from './sections/helpers';
+import type { ConnectionTestState } from './sections/types';
+import { useProviderModels } from './useProviderModels';
 
 // #229: the typed-but-unsaved provider API keys are tracked by list index so a
 // rename keeps the entry. The save endpoint still matches secrets by provider
@@ -99,13 +106,20 @@ function validHttpBaseUrl(value: string) {
 
 export function validateProviderConfiguration(
   settings: RuntimeSettings,
-  t: TFunction
+  t: TFunction,
+  rates: Record<number, RateDrafts> = {}
 ): ProviderConfigurationValidation {
   const providers = settings.ai.providers;
   const providerErrors: ProviderFieldErrors[] = providers.map(() => ({}));
   const nameGroups = new Map<string, number[]>();
-
   providers.forEach((provider, index) => {
+    const invalidPrice = (key: RateKey) => parseCost(rates[index]?.[key] ?? String(provider[key] ?? '')) === undefined;
+    if (invalidPrice('cost_per_1m_input_tokens_usd')) {
+      providerErrors[index].inputCost = t('settings.provider.price_error');
+    }
+    if (invalidPrice('cost_per_1m_output_tokens_usd')) {
+      providerErrors[index].outputCost = t('settings.provider.price_error');
+    }
     const name = provider.name.trim();
     if (!name) {
       providerErrors[index].name = t('settings.provider.validation.name_required');
@@ -140,14 +154,9 @@ export function validateProviderConfiguration(
     else providerErrors[index].baseUrl = error;
   });
 
-  const enabledMatches = (reference: string) => {
-    const normalized = reference.trim().toLowerCase();
-    return providers.filter(
-      (provider) => provider.enabled && provider.name.trim().toLowerCase() === normalized
-    );
-  };
+  const enabled = enabledProviderIndex(providers);
   const defaultProvider =
-    enabledMatches(settings.ai.default_provider).length === 1
+    enabled.get(normalizedProviderName(settings.ai.default_provider))
       ? undefined
       : t('settings.provider.validation.default_invalid', {
           provider: settings.ai.default_provider.trim() || t('settings.provider.provider')
@@ -162,18 +171,26 @@ export function validateProviderConfiguration(
       );
     }
     stages.add(override.stage);
-    if (enabledMatches(override.provider).length !== 1) {
+    const match = enabled.get(normalizedProviderName(override.provider));
+    if (!match) {
       referenceErrors.push(
         t('settings.provider.validation.stage_invalid', {
           stage: override.stage,
           provider: override.provider.trim() || t('settings.provider.provider')
         })
       );
+    } else if (override.stage === 'metadata' && match.kind === 'mineru') {
+      referenceErrors.push(t('settings.stage_models.vision_only'));
     }
   }
 
+  if (!stages.has('metadata') && (settings.workflow.enabled_stages?.includes('metadata') ?? true)
+    && enabled.get(normalizedProviderName(settings.ai.default_provider))?.kind === 'mineru') {
+    referenceErrors.push(t('settings.stage_models.vision_only'));
+  }
+
   const hasErrors =
-    providerErrors.some((error) => Boolean(error.name || error.baseUrl)) ||
+    providerErrors.some((error) => Object.values(error).some(Boolean)) ||
     Boolean(defaultProvider || ollamaBaseUrl) ||
     referenceErrors.length > 0;
   return { providerErrors, defaultProvider, ollamaBaseUrl, referenceErrors, hasErrors };
@@ -189,6 +206,56 @@ const settingsGroups = [
 
 type SettingsGroup = typeof settingsGroups[number]['key'];
 
+function SettingsSaveButton({ busy, disabled, drafts, onSave }: {
+  busy: boolean;
+  disabled: boolean;
+  drafts: ReturnType<typeof useFieldDrafts>;
+  onSave: () => void;
+}) {
+  const { t } = useI18n();
+  const [requested, setRequested] = useState(false);
+  // A keyboard or assistive click can arrive without the input blurring.
+  // Let React render the committed values before validation and submission.
+  useEffect(() => {
+    if (!requested || drafts.pending) return;
+    setRequested(false);
+    if (!busy && !disabled) onSave();
+  }, [requested, drafts.pending, busy, disabled, onSave]);
+  return (
+    <ActionButton
+      icon={<Save />}
+      label={t('generic.save')}
+      busy={busy || requested}
+      disabled={disabled}
+      onClick={() => {
+        if (!drafts.pending) return onSave();
+        setRequested(true);
+        drafts.flush();
+      }}
+    />
+  );
+}
+
+// Feedback belongs to the draft that was tested. Edits invalidate both an
+// existing result and the eventual response to an in-flight check.
+function useConnectionTest(draft: object | undefined, transient: string | Record<number, string>) {
+  const [state, setState] = useState<ConnectionTestState | null>(null);
+  const generation = useRef(0);
+  // Invalidate the old check before the new draft can receive a click.
+  // A passive reset can clear a check already started for the new draft.
+  useLayoutEffect(() => {
+    setState(null);
+    return () => { generation.current++; };
+  }, [draft, transient]);
+  const begin = () => {
+    const id = ++generation.current;
+    return (result: ConnectionTestState) => {
+      if (generation.current === id) setState(result);
+    };
+  };
+  return [state, begin] as const;
+}
+
 export function SettingsPage({ setError }: { setError: (error: string | null) => void }) {
   const { t } = useI18n();
   const [group, setGroup] = useState<SettingsGroup>('all');
@@ -202,16 +269,20 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
   // the provider's stable list index rather than its mutable display name, so
   // renaming a provider no longer drops the in-progress secret or model list.
   const [providerSecrets, setProviderSecrets] = useState<Record<number, string>>({});
-  const [providerBuiltIns, setProviderBuiltIns] = useState<boolean[]>([]);
+  const [rates, setRates] = useState<Record<number, RateDrafts>>({});
+  const [budgetDraft, setBudgetDraft] = useState<string>();
+  const providerModels = useProviderModels(settings, providerSecrets);
   const [providerRemovalErrors, setProviderRemovalErrors] = useState<Record<number, string>>({});
   const [notificationWebhook, setNotificationWebhook] = useState('');
-  const [ollamaModels, setOllamaModels] = useState<Record<number, OllamaModelLoadState>>({});
-  const [paperlessTest, setPaperlessTest] = useState<ConnectionTestState | null>(null);
-  const [providerTest, setProviderTest] = useState<ConnectionTestState | null>(null);
-  const [notificationTest, setNotificationTest] = useState<ConnectionTestState | null>(null);
+  const [paperlessTest, beginPaperlessTest] = useConnectionTest(settings?.paperless, token);
+  const [providerTest, beginProviderTest] = useConnectionTest(settings?.ai, providerSecrets);
+  const [notificationTest, beginNotificationTest] = useConnectionTest(settings?.notifications, notificationWebhook);
   const [busy, setBusy] = useState(false);
+  const [confirmWorkflow, setConfirmWorkflow] = useState(false);
+  const limits = useWorkflowLimits();
+  const fieldMappings = useFieldMappingEditor(settings?.fields.mappings);
+  const drafts = useFieldDrafts();
   const [result, setResult] = useState<string | null>(null);
-  const providerStateGeneration = useRef(0);
   const { confirm, dialog: confirmDialog } = useConfirm();
 
   // #423: the form is dirty when the draft differs from the last saved/loaded
@@ -221,72 +292,25 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
     () => Boolean(settings && savedSettings && JSON.stringify(settings) !== JSON.stringify(savedSettings)),
     [settings, savedSettings]
   );
+  const budget = budgetDraft ?? String(settings?.ui?.monthly_cost_budget_usd ?? '');
+  const invalidBudget = parseCost(budget, true) === undefined;
   const dirty =
+    drafts.pending ||
+    (budgetDraft !== undefined && invalidBudget) ||
+    Object.values(rates).some((row) => Object.values(row).some((raw) => parseCost(raw) === undefined)) ||
+    Boolean(limits.firstError) ||
     settingsChanged ||
     token.trim() !== '' ||
     notificationWebhook.trim() !== '' ||
     Object.values(providerSecrets).some((secret) => secret.trim() !== '');
   useUnsavedChangesGuard(dirty);
 
-  const loadOllamaModels = (index: number, providerName: string) => {
-    const generation = providerStateGeneration.current;
-    setOllamaModels((current) => ({
-      ...current,
-      [index]: {
-        loading: true,
-        loaded: current[index]?.loaded ?? false,
-        models: current[index]?.models ?? [],
-        error: null
-      }
-    }));
-    return api
-      .ollamaModels(providerName)
-      .then((data) => {
-        if (providerStateGeneration.current !== generation) return;
-        setOllamaModels((current) => ({
-          ...current,
-          [index]: {
-            loading: false,
-            loaded: true,
-            models: data.models,
-            error: null
-          }
-        }));
-      })
-      .catch((err: unknown) => {
-        if (providerStateGeneration.current !== generation) return;
-        // Surface the real server error (e.g. "… requires an API key", a 401,
-        // or an unreachable host) instead of always blaming Ollama — model
-        // discovery now covers OpenAI/Anthropic/OpenAI-compatible too.
-        const message = err instanceof Error && err.message ? err.message : t('settings.ollama.load_error');
-        setOllamaModels((current) => ({
-          ...current,
-          [index]: {
-            loading: false,
-            loaded: true,
-            models: current[index]?.models ?? [],
-            error: message
-          }
-        }));
-      });
-  };
-
-  const refreshInstalledOllamaModels = (nextSettings: RuntimeSettings) => {
-    const targets = nextSettings.ai.providers
-      .map((provider, index) => ({ provider, index }))
-      .filter(
-        ({ provider }) => provider.kind === 'ollama' && !isOllamaCloudProvider(provider) && Boolean(provider.name)
-      );
-    void Promise.allSettled(targets.map(({ provider, index }) => loadOllamaModels(index, provider.name)));
-  };
-
   const initial = useResource((signal) => api.settings({ signal }), [], {
     onSuccess: (data) => {
       const nextSettings = withModelDefaults(data);
-      setProviderBuiltIns(nextSettings.ai.providers.map((provider) => isBuiltInProviderName(provider.name)));
+      providerModels.saved(data, nextSettings);
       setSettings(nextSettings);
       setSavedSettings(nextSettings);
-      refreshInstalledOllamaModels(nextSettings);
     }
   });
 
@@ -295,6 +319,13 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
   // keystroke. Keys grow with the list and shift on removal like the other
   // index-addressed provider state. #416
   const providerKeyState = useRef({ next: 0, keys: [] as string[] });
+  const pendingNames = useRef(new Map<string, string>());
+  const modelSection = useRef<HTMLDivElement>(null);
+  const catalogEditor = useRef<CatalogHandle>(null);
+  const catalogErrors = useMemo(
+    () => validateCatalog(settings?.ai.model_catalog ?? [], t),
+    [settings?.ai.model_catalog, t]
+  );
 
   if (!settings) {
     return (
@@ -320,7 +351,13 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
   const updatePaperless = (patch: Partial<RuntimeSettings['paperless']>) =>
     update((s) => ({ ...s, paperless: { ...s.paperless, ...patch } }));
   const updateAi = (patch: Partial<RuntimeSettings['ai']>) =>
-    update((s) => ({ ...s, ai: { ...s.ai, ...patch } }));
+    update((s) => {
+      const ai = { ...s.ai, ...patch };
+      if (patch.ollama_base_url !== undefined) {
+        ai.providers = ai.providers.map((entry) => runtimeProvider(ai, entry));
+      }
+      return { ...s, ai };
+    });
   const updateWorkflow = (patch: Partial<RuntimeSettings['workflow']>) =>
     update((s) => ({ ...s, workflow: { ...s.workflow, ...patch } }));
   const updateWorkflowTags = (patch: Record<string, string>) =>
@@ -342,21 +379,36 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
 
   const updateCatalog = (next: ModelCatalogEntry[]) =>
     update((s) => ({ ...s, ai: { ...s.ai, model_catalog: next } }));
-  const updateProvider = (index: number, patch: Partial<RuntimeSettings['ai']['providers'][number]>) =>
+  const providerKeys = syncProviderKeys(providerKeyState.current, settings.ai.providers.length);
+  const updateProvider = (index: number, patch: Partial<RuntimeSettings['ai']['providers'][number]>) => {
+    // A name can be empty or temporarily match a sibling while it is being
+    // edited. Keep references on the last unambiguous name until it is valid.
+    const key = providerKeys[index];
+    const previous = pendingNames.current.get(key) ?? settings.ai.providers[index].name;
+    const matches = (name: string) => normalizedProviderName(name) === normalizedProviderName(previous);
+    const next = patch.name;
+    const normalized = normalizedProviderName(next ?? '');
+    const rename = next !== undefined && normalized !== '' && !settings.ai.providers.some(
+      (provider, other) => other !== index && normalizedProviderName(provider.name) === normalized
+    );
+    if (rename) pendingNames.current.delete(key);
+    else if (next !== undefined) pendingNames.current.set(key, previous);
     update((s) => {
       const providers = [...s.ai.providers];
       const current = providers[index];
       providers[index] = { ...current, ...patch };
-      const defaultProviderName =
-        patch.name !== undefined && s.ai.default_provider === current.name
-          ? patch.name
-          : s.ai.default_provider;
-      const activeDefaultProvider = s.ai.default_provider === current.name;
+      const activeDefaultProvider = matches(s.ai.default_provider);
       return {
         ...s,
         ai: {
           ...s.ai,
-          default_provider: defaultProviderName,
+          default_provider: rename && activeDefaultProvider ? next : s.ai.default_provider,
+          ollama_base_url: normalizedProviderName(previous) === 'ollama' && patch.base_url !== undefined
+            ? patch.base_url
+            : s.ai.ollama_base_url,
+          stage_models: rename
+            ? s.ai.stage_models.map((entry) => matches(entry.provider) ? { ...entry, provider: next } : entry)
+            : s.ai.stage_models,
           default_text_model:
             activeDefaultProvider && typeof patch.default_text_model === 'string'
               ? patch.default_text_model
@@ -369,6 +421,7 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
         }
       };
     });
+  };
   const updateProviderTuning = (index: number, patch: Partial<ProviderTuning>) =>
     update((s) => {
       const providers = [...s.ai.providers];
@@ -410,7 +463,6 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
     });
   const openAiCompatibleDefaults = providerDefaults('openai_compatible');
   const addProvider = () => {
-    setProviderBuiltIns((current) => [...current, false]);
     update((s) => ({
       ...s,
       ai: {
@@ -434,11 +486,9 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
     }));
   };
 
-  const providerKeys = syncProviderKeys(providerKeyState.current, settings.ai.providers.length);
-
   const removeProvider = async (index: number) => {
     const provider = settings.ai.providers[index];
-    if (!provider || providerBuiltIns[index]) return;
+    if (!provider || providerModels.builtIn(index)) return;
     const references: string[] = [];
     if (settings.ai.default_provider.trim().toLowerCase() === provider.name.trim().toLowerCase()) {
       references.push(t('settings.provider.reference_default'));
@@ -468,23 +518,12 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
     });
     if (!confirmed) return;
 
-    const interruptedLoads = settings.ai.providers.flatMap((entry, providerIndex) =>
-      providerIndex !== index && ollamaModels[providerIndex]?.loading
-        ? [
-            {
-              index: providerIndex > index ? providerIndex - 1 : providerIndex,
-              providerName: entry.name
-            }
-          ]
-        : []
-    );
-    providerStateGeneration.current += 1;
+    providerModels.remove(index);
+    pendingNames.current.delete(providerKeys[index]);
     providerKeyState.current.keys.splice(index, 1);
-    setProviderBuiltIns((current) => current.filter((_, providerIndex) => providerIndex !== index));
     setProviderSecrets((current) => shiftIndexedProviderState(current, index));
-    setOllamaModels((current) => shiftIndexedProviderState(current, index));
+    setRates((current) => shiftIndexedProviderState(current, index));
     setProviderRemovalErrors((current) => shiftIndexedProviderState(current, index));
-    setProviderTest(null);
     update((current) => ({
       ...current,
       ai: {
@@ -492,28 +531,42 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
         providers: current.ai.providers.filter((_, providerIndex) => providerIndex !== index)
       }
     }));
-    interruptedLoads.forEach(({ index: nextIndex, providerName }) => {
-      void loadOllamaModels(nextIndex, providerName);
-    });
   };
 
   const selectedDefaultProvider = defaultProvider(settings);
   const selectedDefaultProviderIndex = settings.ai.providers.findIndex(
-    (provider) => provider.name === settings.ai.default_provider
+    (provider) => normalizedProviderName(provider.name) === normalizedProviderName(settings.ai.default_provider)
   );
   const selectedProviderDraft =
     selectedDefaultProviderIndex >= 0 ? settings.ai.providers[selectedDefaultProviderIndex] : null;
   const selectedProviderModel =
     selectedProviderDraft?.kind === 'mineru'
       ? 'mineru'
-      : selectedProviderDraft?.default_text_model?.trim() ||
-        settings.ai.default_text_model.trim() ||
-        recommendedModel(selectedDefaultProvider, 'text');
+      : selectedProviderDraft ? defaultModelForProvider(settings.ai, selectedProviderDraft, 'text') : '';
   const selectedProviderSecret =
     selectedDefaultProviderIndex >= 0 ? providerSecrets[selectedDefaultProviderIndex] : undefined;
-  const providerValidation = validateProviderConfiguration(settings, t);
+  const providerValidation = validateProviderConfiguration(settings, t, rates);
+  const catalogError = catalogErrors.keys().next().value;
+  const modelErrors = providerValidation.hasErrors || catalogError != null;
+  const saveBlocked = modelErrors || Boolean(limits.firstError) || fieldMappings.invalid || invalidBudget;
+  const invalidGroup = limits.firstError ? 'processing' : fieldMappings.invalid ? 'documents' : modelErrors ? 'models' : 'system';
+  const checkCatalog = invalidGroup === 'models' && !providerValidation.hasErrors && catalogError != null;
+  const focusFirstError = () => {
+    if (group !== 'all') setGroup(invalidGroup);
+    if (invalidGroup === 'documents') return fieldMappings.focusError();
+    if (checkCatalog) return catalogEditor.current?.reveal(catalogError);
+    requestAnimationFrame(() => {
+      const field = invalidGroup === 'system' ? document.getElementById('ui-cost-budget') : limits.firstError
+        ? limits.firstErrorRef.current
+        : modelSection.current?.querySelector<HTMLElement>('[aria-invalid=true]:not(:disabled)') ??
+          modelSection.current?.querySelector<HTMLElement>('.settings-validation-summary');
+      field?.focus();
+      (field?.closest('.form-field') ?? field)?.scrollIntoView?.({ block: 'center' });
+    });
+  };
 
   const runPaperlessTest = () => {
+    const setPaperlessTest = beginPaperlessTest();
     if (savedSettings && paperlessSettingsChanged(settings, savedSettings, token)) {
       setPaperlessTest(paperlessUnsavedSettingsFeedback(settings, savedSettings, token, t));
       return;
@@ -539,6 +592,8 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
       });
   };
   const runProviderTest = () => {
+    if (!selectedProviderDraft || providerValidation.defaultProvider) return;
+    const setProviderTest = beginProviderTest();
     setProviderTest({
       status: 'running',
       title: t('settings.provider.test_running.title'),
@@ -573,6 +628,7 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
       });
   };
   const runNotificationTest = () => {
+    const setNotificationTest = beginNotificationTest();
     setNotificationTest({
       status: 'running',
       title: t('settings.notifications.test_running.title'),
@@ -619,9 +675,25 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
   };
 
   const firstRunSteps = firstRunWizardSteps(settings, savedSettings, selectedDefaultProvider, t);
+  const changedArchive = Boolean(savedSettings &&
+    activePaperless(settings.paperless).base_url !== activePaperless(savedSettings.paperless).base_url);
+  const requestSave = () => {
+    if (saveBlocked) return;
+    const previous = savedSettings?.workflow;
+    const next = settings.workflow;
+    const stepsChanged = workflowStages(previous?.enabled_stages).join() !== workflowStages(next.enabled_stages).join();
+    if (next.mode === 'full_auto' && (
+      previous?.mode !== 'full_auto' ||
+      (!next.dry_run && (previous.dry_run || (previous.paused && !next.paused) || changedArchive || stepsChanged))
+    )) {
+      setConfirmWorkflow(true);
+      return;
+    }
+    return saveSettings();
+  };
 
   const saveSettings = () => {
-    if (providerValidation.hasErrors) return;
+    if (saveBlocked) return;
     return run(
       setBusy,
       setError,
@@ -630,22 +702,23 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
           .saveSettings(settings, token, providerSecretsByName(settings, providerSecrets), notificationWebhook)
           .then((saved) => {
             const nextSettings = withModelDefaults(saved);
-            setProviderBuiltIns(
-              nextSettings.ai.providers.map((provider) => isBuiltInProviderName(provider.name))
-            );
+            providerModels.saved(saved, nextSettings);
             setSettings(nextSettings);
             setSavedSettings(nextSettings);
+            fieldMappings.setActive(null);
+            fieldMappings.setRaw('');
             setToken('');
             setProviderSecrets({});
+            setRates({});
+            setBudgetDraft(undefined);
             setNotificationWebhook('');
             setResult(t('generic.saved'));
-            refreshInstalledOllamaModels(nextSettings);
           }),
       t
     );
   };
 
-  return (
+  const page = (
     <section className="page settings-page">
       <PageHeader title={t('settings.title')}>
         <LanguageSelector compact />
@@ -661,7 +734,8 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
           >
             <Icon size={16} aria-hidden="true" />
             {t(label)}
-            {key === 'models' && providerValidation.hasErrors && <span className="form-error">!</span>}
+            {key === 'models' && modelErrors && <span className="form-error">!</span>}
+            {key === 'system' && invalidBudget && <span className="form-error">!</span>}
           </button>
         ))}
       </div>
@@ -682,29 +756,52 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
             <CompletionTagsSection value={settings.workflow.tags} onChange={updateWorkflowTags} />
           </div>
           <div className="settings-column">
-            <WorkflowProcessingSection value={settings.workflow} onChange={updateWorkflow} />
+            <WorkflowProcessingSection
+              value={settings.workflow}
+              provider={selectedProviderDraft ?? settings.ai.providers.find((provider) => provider.enabled)}
+              limits={limits}
+              onChange={updateWorkflow}
+            />
             <OcrSection value={settings.ocr} onChange={updateOcr} />
           </div>
         </div>
         <div className="settings-grid" hidden={!show('documents')}>
           <TaggingSection value={settings.tagging} onChange={updateTagging} />
-          <FieldsSection value={settings.fields} onChange={updateFields} />
+          <FieldsSection value={settings.fields} editor={fieldMappings} onChange={updateFields} />
           <MetadataSection value={settings.metadata} onChange={updateMetadata} />
         </div>
-        <div className="settings-column" hidden={!show('models')}>
+        <div className="settings-column" ref={modelSection} hidden={!show('models')}>
+          {providerValidation.hasErrors && (
+            <div className="settings-validation-summary" role="alert" tabIndex={-1}>
+              <span>{t('settings.provider.validation.save_blocked')}</span>
+              {providerValidation.referenceErrors.length > 0 && (
+                <ul>
+                  {providerValidation.referenceErrors.map((error, index) => (
+                    <li key={`${error}-${index}`}>{error}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
           <AiDefaultsSection
             ai={settings.ai}
             onChange={updateAi}
             selectedProvider={selectedDefaultProvider}
-            ollamaState={ollamaModels[selectedDefaultProviderIndex]}
+            ollamaState={providerModels.visible[selectedDefaultProviderIndex]}
             onSelectDefaultProvider={selectDefaultProvider}
-            onRefreshModels={() => loadOllamaModels(selectedDefaultProviderIndex, selectedDefaultProvider.name)}
+            onRefreshModels={() => providerModels.refresh(selectedDefaultProviderIndex)}
             test={providerTest}
             onTest={runProviderTest}
             errors={{
               defaultProvider: providerValidation.defaultProvider,
               ollamaBaseUrl: providerValidation.ollamaBaseUrl
             }}
+          />
+          <StageModelsSection
+            ai={settings.ai}
+            enabledStages={settings.workflow.enabled_stages}
+            models={providerModels.visible}
+            onChange={(stage_models) => updateAi({ stage_models })}
           />
           <header className="page-header">
             <h3>{t('settings.providers')}</h3>
@@ -716,27 +813,34 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
             {settings.ai.providers.map((provider, index) => (
               <ProviderCard
                 key={providerKeys[index]}
-                provider={provider}
+                provider={runtimeProvider(settings.ai, provider)}
                 catalog={settings.ai.model_catalog}
                 globals={settings}
-                ollamaState={ollamaModels[index]}
+                ollamaState={providerModels.visible[index]}
+                savedConnectionName={providerModels.savedConnectionName(index)}
                 secret={providerSecrets[index] ?? ''}
                 onSecretChange={(value) => {
                   setResult(null);
                   setProviderSecrets((current) => ({ ...current, [index]: value }));
                 }}
                 onChangeProvider={(patch) => updateProvider(index, patch)}
+                rates={rates[index]}
+                onRateChange={(key, raw) => {
+                  setRates((current) => ({ ...current, [index]: { ...current[index], [key]: raw } }));
+                  const price = parseCost(raw);
+                  if (price !== undefined) updateProvider(index, { [key]: price });
+                }}
                 onChangeTuning={(patch) => updateProviderTuning(index, patch)}
                 onResetTuningBlock={(fields) => resetProviderTuningBlock(index, fields)}
-                onRefreshModels={() => loadOllamaModels(index, provider.name)}
+                onRefreshModels={() => providerModels.refresh(index)}
                 errors={providerValidation.providerErrors[index]}
-                builtIn={providerBuiltIns[index] ?? false}
+                builtIn={providerModels.builtIn(index)}
                 removalError={providerRemovalErrors[index]}
                 onRemove={() => void removeProvider(index)}
               />
             ))}
           </div>
-          <ModelCatalogEditor catalog={settings.ai.model_catalog} onChange={updateCatalog} />
+          <ModelCatalogEditor ref={catalogEditor} catalog={settings.ai.model_catalog} errors={catalogErrors} onChange={updateCatalog} />
         </div>
         <div className="settings-grid" hidden={!show('system')}>
           <NotificationsSection
@@ -751,7 +855,17 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
             onTest={runNotificationTest}
           />
           <SecuritySection value={settings.security} onChange={updateSecurity} />
-          <UiSection value={settings.ui} onChange={updateUi} />
+          <UiSection
+            value={settings.ui}
+            onChange={updateUi}
+            budget={budget}
+            budgetError={invalidBudget ? t('settings.ui.budget_error') : undefined}
+            onBudgetChange={(raw) => {
+              setBudgetDraft(raw);
+              const price = parseCost(raw, true);
+              if (price !== undefined) updateUi({ monthly_cost_budget_usd: price });
+            }}
+          />
         </div>
       </fieldset>
       {/* #423: sticky save bar so Save is always reachable on this long page,
@@ -760,35 +874,38 @@ export function SettingsPage({ setError }: { setError: (error: string | null) =>
         <span className="settings-save-state" role="status" aria-live="polite">
           {dirty ? (
             <span className="dirty-pill">{t('settings.unsaved_changes')}</span>
+          ) : saveBlocked ? (
+            <span className="form-error">{t('settings.needs_correction')}</span>
           ) : result ? (
             <span className="result">{result}</span>
           ) : (
             <span className="field-hint">{t('settings.all_saved')}</span>
           )}
         </span>
-        <ActionButton
-          icon={<Save />}
-          label={t('generic.save')}
-          busy={busy}
-          disabled={providerValidation.hasErrors}
-          onClick={saveSettings}
-        />
-        {providerValidation.hasErrors && (
-          <div className="settings-validation-summary" role="alert">
-            <span>{t('settings.provider.validation.save_blocked')}</span>
-            {providerValidation.referenceErrors.length > 0 && (
-              <ul>
-                {providerValidation.referenceErrors.map((error, index) => (
-                  <li key={`${error}-${index}`}>{error}</li>
-                ))}
-              </ul>
-            )}
-          </div>
+        {saveBlocked && (
+          <button type="button" className="check-settings" onClick={focusFirstError}>
+            {t(invalidGroup === 'processing' ? 'settings.workflow.check_limits'
+              : invalidGroup === 'documents' ? 'settings.mappings.check'
+              : invalidGroup === 'system' ? 'settings.ui.budget_check'
+              : checkCatalog ? 'settings.catalog.check' : 'settings.provider.check')}
+          </button>
         )}
+        <SettingsSaveButton busy={busy} disabled={saveBlocked} drafts={drafts} onSave={requestSave} />
       </div>
       {confirmDialog}
+      {confirmWorkflow && (
+        <WorkflowConfirmation
+          action="save"
+          current={settings.workflow}
+          revision={savedSettings?.revision}
+          changedArchive={changedArchive}
+          onConfirm={() => { setConfirmWorkflow(false); void saveSettings(); }}
+          onCancel={() => setConfirmWorkflow(false)}
+        />
+      )}
     </section>
   );
+  return <FieldDrafts value={drafts.register}>{page}</FieldDrafts>;
 }
 
 function syncProviderKeys(state: { next: number; keys: string[] }, count: number): string[] {

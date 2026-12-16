@@ -392,6 +392,23 @@
 .statistics-filters .range-tabs button:not(.active) { background: transparent; white-space: normal; }
 .statistics-filters .range-tabs .active { background: var(--accent-bg); color: var(--on-accent); }
 .statistics-filters input { height: 39px; }
+.usage-cost-note {
+  padding: 10px 12px;
+  margin: 0;
+  background: var(--info-soft);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius-md);
+}
+.usage-cost-caption {
+  display: block;
+  margin-block-start: 3px;
+  color: var(--muted);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .statistics-summary {
   grid-column: 1 / -1;
   margin: 0;

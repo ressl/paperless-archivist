@@ -1,6 +1,7 @@
 //! Dashboard, statistics, provider usage/costs and metric counters.
 
 use super::*;
+use archivist_core::{NeedsAttentionDetails, QuotaWindow};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
@@ -171,6 +172,7 @@ pub async fn get_dashboard_live_status(
     let latest_paperless_event = latest_paperless_audit_event(pool).await?;
     let workflow_safety = get_workflow_safety_status(pool, settings).await?;
     let selector_ready = settings.workflow.mode.auto_select_documents()
+        && !settings.workflow.enabled_stages.is_empty()
         && !workflow_safety.paused
         && workflow_safety
             .hourly_remaining
@@ -182,7 +184,9 @@ pub async fn get_dashboard_live_status(
 
     Ok(DashboardLiveStatus {
         generated_at: now,
+        workflow_revision: settings.revision,
         workflow_mode: settings.workflow.mode,
+        enabled_stages: settings.workflow.enabled_stages.clone(),
         autopilot_enabled: selector_ready,
         workflow_safety: workflow_safety.clone(),
         selector: selector_processing_status(settings, &workflow_safety),
@@ -247,6 +251,15 @@ fn selector_processing_status(
     settings: &RuntimeSettings,
     safety: &WorkflowSafetyStatus,
 ) -> ServiceProcessingStatus {
+    if settings.workflow.enabled_stages.is_empty() {
+        return ServiceProcessingStatus {
+            state: "disabled".to_owned(),
+            title: "No workflow steps enabled".to_owned(),
+            description: "Enable OCR or metadata in processing settings to select documents."
+                .to_owned(),
+            last_event_at: None,
+        };
+    }
     if safety.paused {
         return ServiceProcessingStatus {
             state: "paused".to_owned(),
@@ -772,7 +785,8 @@ pub struct StatisticsUsageRow {
     pub request_count: i64,
     pub input_tokens: i64,
     pub output_tokens: i64,
-    pub avg_duration_ms: Option<f64>,
+    pub duration_sum_ms: i64,
+    pub duration_count: i64,
 }
 
 /// AI-usage cells over a custom `[from, to)` range, bucketed by `trunc`
@@ -795,7 +809,8 @@ pub async fn statistics_usage_rows(
           count(*)::bigint as request_count,
           coalesce(sum(ai.input_tokens), 0)::bigint as input_tokens,
           coalesce(sum(ai.output_tokens), 0)::bigint as output_tokens,
-          avg(duration_ms)::double precision as avg_duration_ms
+          coalesce(sum(ai.duration_ms), 0)::bigint as duration_sum_ms,
+          count(ai.duration_ms)::bigint as duration_count
         from pipeline_ai_usage ai
         where ai.created_at >= $1
           and ai.created_at < $2
@@ -820,7 +835,8 @@ pub async fn statistics_usage_rows(
                 request_count: row.try_get("request_count")?,
                 input_tokens: row.try_get("input_tokens")?,
                 output_tokens: row.try_get("output_tokens")?,
-                avg_duration_ms: row.try_get("avg_duration_ms")?,
+                duration_sum_ms: row.try_get("duration_sum_ms")?,
+                duration_count: row.try_get("duration_count")?,
             })
         })
         .collect()
@@ -1478,29 +1494,12 @@ async fn needs_attention_items(
     // Pull the pool-dependent counts first; the rest of the composition
     // is pure and lives in `compose_needs_attention_items` so it can be
     // unit-tested without a database. See the tests module.
-    let stuck_runs: i64 = sqlx::query_scalar(
-        r#"
-        select count(*)::bigint
-          from pipeline_runs
-         where status = 'running'
-           and updated_at < now() - interval '10 minutes'
-        "#,
-    )
-    .fetch_one(pool)
-    .await
-    .context("count stuck runs")?;
-    let stale_leases: i64 = sqlx::query_scalar(
-        r#"
-        select count(*)::bigint
-          from jobs
-         where status = 'running'
-           and lease_until is not null
-           and lease_until < now()
-        "#,
-    )
-    .fetch_one(pool)
-    .await
-    .context("count stale leases")?;
+    let RecoveryCounts {
+        stale_leases,
+        stuck_runs,
+    } = jobs::recovery_counts(pool, DEFAULT_RECOVERY_WINDOW_SECONDS)
+        .await
+        .context("count recoverable jobs and runs")?;
     let blocked = count_blocked_queued_jobs(pool).await?;
     let active_cooldowns = list_active_provider_cooldowns(pool).await?;
 
@@ -1532,9 +1531,11 @@ pub(crate) fn compose_needs_attention_items(
             kind: "stuck_runs".to_owned(),
             severity: "critical".to_owned(),
             title: format!("{stuck_runs} stuck run(s)"),
-            description: "Pipeline runs have not progressed in the last 10 minutes.".to_owned(),
+            description: "These runs have no active jobs and have not progressed in ten minutes."
+                .to_owned(),
             action_key: Some("dashboard.alerts.action.recover_runs".to_owned()),
             count: Some(stuck_runs),
+            details: None,
         });
     }
 
@@ -1548,6 +1549,7 @@ pub(crate) fn compose_needs_attention_items(
                     .to_owned(),
             action_key: Some("dashboard.alerts.action.requeue_leases".to_owned()),
             count: Some(stale_leases),
+            details: None,
         });
     }
 
@@ -1557,21 +1559,28 @@ pub(crate) fn compose_needs_attention_items(
     // re-queues failed predecessors with attempts=0 so subsequent ticks
     // can pick them up again.
     if blocked.total > 0 {
+        let needs_review = blocked.blocked_by_failed == 0;
         items.push(NeedsAttentionItem {
             kind: "blocked_jobs".to_owned(),
-            severity: if blocked.blocked_by_failed > 0 {
-                "critical".to_owned()
-            } else {
-                "warning".to_owned()
-            },
-            title: format!("{} blockierte Job(s)", blocked.total),
+            severity: if needs_review { "info" } else { "critical" }.to_owned(),
+            title: format!("{} blocked job(s)", blocked.total),
             description: format!(
-                "{} durch fehlgeschlagene Vorgänger-Stages, {} durch laufende Reviews. \
-                 Entsperren stellt die Vorgänger zurück in die Queue, ohne den Run zu verwerfen.",
+                "{} waiting for a failed step and {} waiting for review.",
                 blocked.blocked_by_failed, blocked.blocked_by_review
             ),
-            action_key: Some("dashboard.alerts.action.unblock_jobs".to_owned()),
+            action_key: Some(
+                if needs_review {
+                    "dashboard.alerts.action.open_reviews"
+                } else {
+                    "dashboard.alerts.action.unblock_jobs"
+                }
+                .to_owned(),
+            ),
             count: Some(blocked.total),
+            details: Some(NeedsAttentionDetails::BlockedJobs {
+                blocked_by_failed: blocked.blocked_by_failed,
+                blocked_by_review: blocked.blocked_by_review,
+            }),
         });
     }
 
@@ -1596,6 +1605,12 @@ pub(crate) fn compose_needs_attention_items(
             ),
             action_key: Some("dashboard.alerts.action.clear_provider_cooldown".to_owned()),
             count: Some(active_cooldowns.len() as i64),
+            details: Some(NeedsAttentionDetails::ProviderCooldown {
+                providers: active_cooldowns
+                    .iter()
+                    .map(|c| c.provider_name.clone())
+                    .collect(),
+            }),
         });
     }
 
@@ -1608,6 +1623,9 @@ pub(crate) fn compose_needs_attention_items(
                 .to_owned(),
             action_key: Some("dashboard.alerts.action.adjust_limits".to_owned()),
             count: safety.hourly_remaining,
+            details: Some(NeedsAttentionDetails::Quota {
+                window: QuotaWindow::Hourly,
+            }),
         });
     }
     if quota_below_threshold(safety.daily_remaining, safety.daily_document_limit) {
@@ -1619,6 +1637,9 @@ pub(crate) fn compose_needs_attention_items(
                 .to_owned(),
             action_key: Some("dashboard.alerts.action.adjust_limits".to_owned()),
             count: safety.daily_remaining,
+            details: Some(NeedsAttentionDetails::Quota {
+                window: QuotaWindow::Daily,
+            }),
         });
     }
 
@@ -1632,6 +1653,7 @@ pub(crate) fn compose_needs_attention_items(
                     .to_owned(),
             action_key: Some("dashboard.alerts.action.inspect_failures".to_owned()),
             count: Some(hard_failure_count),
+            details: None,
         });
     }
 
@@ -1645,6 +1667,7 @@ pub(crate) fn compose_needs_attention_items(
                     .to_owned(),
             action_key: Some("dashboard.alerts.action.disable_dry_run".to_owned()),
             count: None,
+            details: None,
         });
     }
 

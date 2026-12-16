@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 
 export type SearchableOption = { id: number; name: string };
 
@@ -11,8 +11,8 @@ const MAX_VISIBLE_OPTIONS = 50;
  * for the highlighted option). Shows names, reports the numeric id.
  *
  * Keyboard: typing filters, ArrowDown/ArrowUp move (and open the list),
- * Enter picks the highlighted option, Escape closes (a second Escape clears
- * the search). `value` is the selected id, or `null` for "none".
+ * Enter picks the highlighted option, Escape restores the current value.
+ * `value` is the selected id, or `null` for "none".
  */
 export function SearchableSelect({
   label,
@@ -29,8 +29,8 @@ export function SearchableSelect({
   options: SearchableOption[];
   value: number | null;
   onChange: (value: number | null) => void;
-  /** Label of the "no value" option. */
-  noneLabel: string;
+  /** Omit for an add-only picker, which has no "clear selection" action. */
+  noneLabel?: string;
   noMatchesLabel: string;
   /** Hint shown when more matches exist than are rendered; receives the hidden count. */
   moreLabel: (hidden: number) => string;
@@ -39,7 +39,7 @@ export function SearchableSelect({
 }) {
   const baseId = useId();
   const listId = `${baseId}-list`;
-  const inputRef = useRef<HTMLInputElement>(null);
+  const activeOption = useRef<HTMLLIElement>(null);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState<string | null>(null);
   const [highlight, setHighlight] = useState(0);
@@ -49,59 +49,71 @@ export function SearchableSelect({
   // visible as "#id" instead of silently disappearing.
   const selectedText = value === null ? '' : selected ? selected.name : `#${value}`;
 
+  const needle = (query ?? '').trim().toLocaleLowerCase();
   const matches = useMemo(() => {
-    const needle = (query ?? '').trim().toLocaleLowerCase();
     if (!needle) return options;
     return options.filter(
       (option) => option.name.toLocaleLowerCase().includes(needle) || String(option.id) === needle
     );
-  }, [options, query]);
+  }, [options, needle]);
   const visible = matches.slice(0, MAX_VISIBLE_OPTIONS);
-  // Entry 0 is always the "none" option.
-  const entries: Array<SearchableOption | null> = [null, ...visible];
-  const activeIndex = Math.min(highlight, entries.length - 1);
+  if (!needle && selected && !visible.includes(selected)) {
+    visible.pop();
+    visible.unshift(selected);
+  }
+  // Only offer "none" in the unfiltered list. No matches and missing
+  // catalog IDs must never turn a press of Enter into a field deletion.
+  const entries: Array<SearchableOption | null> = needle || !noneLabel ? visible : [null, ...visible];
+  const activeIndex = highlight < entries.length ? highlight : -1;
+
+  useLayoutEffect(() => {
+    if (open) activeOption.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [open, activeIndex, needle]);
 
   const optionId = (index: number) => `${baseId}-opt-${index}`;
 
   const openList = () => {
     if (disabled) return;
     setOpen(true);
-    const currentIndex = entries.findIndex((entry) => (entry?.id ?? null) === value);
-    setHighlight(currentIndex >= 0 ? currentIndex : 0);
+    const current = entries.findIndex((entry) => (entry?.id ?? null) === value);
+    setHighlight(!noneLabel && value === null && entries.length ? 0 : current);
   };
 
-  const commit = (entry: SearchableOption | null) => {
-    onChange(entry ? entry.id : null);
+  const closeList = () => {
     setQuery(null);
     setOpen(false);
   };
 
+  const commit = (entry: SearchableOption | null) => {
+    if (disabled) return;
+    onChange(entry ? entry.id : null);
+    closeList();
+  };
+
   const onKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
     switch (event.key) {
       case 'ArrowDown':
         event.preventDefault();
         if (!open) openList();
-        else setHighlight((index) => Math.min(index + 1, entries.length - 1));
+        else setHighlight(Math.min(activeIndex + 1, entries.length - 1));
         break;
       case 'ArrowUp':
         event.preventDefault();
         if (!open) openList();
-        else setHighlight((index) => Math.max(index - 1, 0));
+        else if (entries.length) setHighlight(Math.max(activeIndex - 1, 0));
         break;
       case 'Enter':
         if (open) {
           event.preventDefault();
-          commit(entries[activeIndex] ?? null);
+          if (activeIndex >= 0) commit(entries[activeIndex]);
         }
         break;
       case 'Escape':
         if (open) {
           event.preventDefault();
           event.stopPropagation();
-          setOpen(false);
-        } else if (query !== null) {
-          event.preventDefault();
-          setQuery(null);
+          closeList();
         }
         break;
       default:
@@ -114,49 +126,44 @@ export function SearchableSelect({
       <label htmlFor={`${baseId}-input`}>{label}</label>
       <input
         id={`${baseId}-input`}
-        ref={inputRef}
         type="text"
         role="combobox"
         autoComplete="off"
         aria-autocomplete="list"
         aria-expanded={open}
         aria-controls={listId}
-        aria-activedescendant={open ? optionId(activeIndex) : undefined}
+        aria-activedescendant={open && activeIndex >= 0 ? optionId(activeIndex) : undefined}
         value={query ?? selectedText}
         placeholder={placeholder}
         disabled={disabled}
         onChange={(event) => {
           setQuery(event.target.value);
-          setHighlight(event.target.value.trim() ? 1 : 0);
+          setHighlight(event.target.value.trim() ? 0 : -1);
           setOpen(true);
         }}
         onFocus={(event) => event.target.select()}
-        onClick={() => (open ? setOpen(false) : openList())}
+        onClick={() => (open ? closeList() : openList())}
         onKeyDown={onKeyDown}
-        onBlur={() => {
-          setOpen(false);
-          setQuery(null);
-        }}
+        onBlur={closeList}
       />
       <ul id={listId} role="listbox" aria-label={label} className="searchable-select-list" hidden={!open}>
         {entries.map((entry, index) => (
           <li
             key={entry ? entry.id : 'none'}
             id={optionId(index)}
+            ref={index === activeIndex ? activeOption : null}
             role="option"
             aria-selected={(entry?.id ?? null) === value}
             className={index === activeIndex ? 'active' : undefined}
-            // mousedown (not click) so the pick lands before the input blurs.
-            onMouseDown={(event) => {
-              event.preventDefault();
-              commit(entry);
-            }}
+            // Retain input focus until click, including assistive activation.
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => commit(entry)}
           >
             {entry ? entry.name : noneLabel}
           </li>
         ))}
-        {visible.length === 0 && (
-          <li role="presentation" className="searchable-select-empty">
+        {entries.length === 0 && (
+          <li role="option" aria-disabled="true" aria-selected="false" className="searchable-select-empty">
             {noMatchesLabel}
           </li>
         )}

@@ -250,6 +250,11 @@ fn needs_attention_items_emit_one_entry_per_kind() {
     assert!(kinds.contains(&"stuck_runs"));
     assert!(kinds.contains(&"stale_leases"));
     assert!(kinds.contains(&"quota_low"));
+    let quota = items.iter().find(|item| item.kind == "quota_low").unwrap();
+    assert_eq!(
+        serde_json::to_value(quota).unwrap()["details"]["window"],
+        "hourly"
+    );
     assert!(kinds.contains(&"provider_error"));
     assert!(kinds.contains(&"dry_run_active"));
 }
@@ -311,6 +316,28 @@ fn needs_attention_items_skips_provider_error_when_failures_are_below_threshold(
 }
 
 #[test]
+fn needs_attention_review_dependencies_open_reviews_instead_of_resetting_jobs() {
+    let items = compose_needs_attention_items(
+        0,
+        0,
+        &unrestricted_safety(false),
+        0,
+        &BlockedQueuedCounts {
+            blocked_by_failed: 0,
+            blocked_by_review: 3,
+            total: 3,
+        },
+        &[],
+    );
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0].action_key.as_deref(),
+        Some("dashboard.alerts.action.open_reviews")
+    );
+    assert_eq!(items[0].severity, "info");
+}
+
+#[test]
 fn needs_attention_items_emit_blocked_jobs_when_present() {
     let items = compose_needs_attention_items(
         0,
@@ -330,6 +357,10 @@ fn needs_attention_items_emit_blocked_jobs_when_present() {
         .expect("expected a blocked_jobs alert when total > 0");
     assert_eq!(blocked.severity, "critical"); // any failed predecessor → critical
     assert_eq!(blocked.count, Some(93));
+    assert_eq!(
+        serde_json::to_value(blocked).unwrap()["details"],
+        serde_json::json!({"blocked_by_failed":69, "blocked_by_review":24})
+    );
     assert_eq!(
         blocked.action_key.as_deref(),
         Some("dashboard.alerts.action.unblock_jobs"),
@@ -358,6 +389,10 @@ fn needs_attention_items_emit_provider_cooldown_when_active() {
         .expect("expected provider_cooldown alert");
     assert_eq!(item.severity, "critical");
     assert!(item.description.contains("ollama"));
+    assert_eq!(
+        serde_json::to_value(item).unwrap()["details"]["providers"],
+        serde_json::json!(["ollama"])
+    );
 }
 
 #[test]
@@ -443,6 +478,42 @@ fn ai_artifact_metadata_only_keeps_usage_without_raw_content() {
     assert!(!serialized.contains("private model text"));
     assert!(serialized.contains("metadata_only"));
     assert_eq!(stored["usage"]["completion_tokens"], 4);
+}
+
+#[test]
+fn token_aliases_are_alternatives_for_each_counter() {
+    let mirrored = json!({
+        "usage": { "prompt_tokens": 243, "input_tokens": 243, "completion_tokens": 92, "output_tokens": 92 },
+        "prompt_eval_count": 243, "eval_count": 92
+    });
+    assert_eq!(ai_response_token_usage(Some(&mirrored)), (243, 92));
+    assert_eq!(
+        ai_response_token_usage(Some(&json!({
+            "prompt_eval_count": "243", "eval_count": "92"
+        }))),
+        (243, 92)
+    );
+    // Prefer a reported zero and fall back independently for the other direction.
+    assert_eq!(
+        ai_response_token_usage(Some(&json!({
+            "usage": { "prompt_tokens": 0, "input_tokens": 9, "completion_tokens": -1, "output_tokens": "5" },
+            "prompt_eval_count": 1, "eval_count": 3
+        }))),
+        (0, 5)
+    );
+    assert_eq!(
+        ai_response_token_usage(Some(&json!({
+            "usage": { "prompt_tokens": "10.0", "input_tokens": "-2", "completion_tokens": "4e3" }
+        }))),
+        (0, 0)
+    );
+    assert_eq!(
+        ai_response_token_usage(Some(&json!({
+            "usage": { "prompt_tokens": 10 },
+            "pages": [mirrored, { "eval_count": 8 }]
+        }))),
+        (10, 100)
+    );
 }
 
 #[test]
@@ -621,7 +692,7 @@ fn missing_pipeline_stages_skip_completed_documents_and_stage_tags() {
     // completion tag but no metadata yet should yield Metadata only.
     let stages = missing_pipeline_stages_for_inventory(
         &Stage::all_business_stages(),
-        InventoryStageState {
+        &InventoryStageState {
             ocr_status: "unknown".to_owned(),
             metadata_status: "unknown".to_owned(),
             has_ocr_completion_tag: true,
@@ -637,7 +708,7 @@ fn missing_pipeline_stages_skip_completed_documents_and_stage_tags() {
 
     let completed = missing_pipeline_stages_for_inventory(
         &Stage::all_business_stages(),
-        InventoryStageState {
+        &InventoryStageState {
             ocr_status: "unknown".to_owned(),
             metadata_status: "unknown".to_owned(),
             has_ocr_completion_tag: false,
@@ -657,7 +728,7 @@ fn missing_pipeline_stages_skip_documents_with_succeeded_metadata() {
     // was already 'succeeded'. Only the consolidated column decides now.
     let stages = missing_pipeline_stages_for_inventory(
         &Stage::all_business_stages(),
-        InventoryStageState {
+        &InventoryStageState {
             ocr_status: "succeeded".to_owned(),
             metadata_status: "succeeded".to_owned(),
             has_ocr_completion_tag: true,
@@ -669,7 +740,7 @@ fn missing_pipeline_stages_skip_documents_with_succeeded_metadata() {
 
     let needs_metadata = missing_pipeline_stages_for_inventory(
         &Stage::all_business_stages(),
-        InventoryStageState {
+        &InventoryStageState {
             ocr_status: "succeeded".to_owned(),
             metadata_status: "failed".to_owned(),
             has_ocr_completion_tag: true,
@@ -684,7 +755,7 @@ fn missing_pipeline_stages_skip_documents_with_succeeded_metadata() {
 fn missing_pipeline_stages_skip_rejected_terminal_stage() {
     let stages = missing_pipeline_stages_for_inventory(
         &[Stage::Metadata],
-        InventoryStageState {
+        &InventoryStageState {
             ocr_status: "succeeded".to_owned(),
             metadata_status: "rejected".to_owned(),
             has_ocr_completion_tag: true,

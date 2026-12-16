@@ -33,6 +33,100 @@ async fn fresh_pool() -> Option<DbPool> {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn archive_filter_precedes_drain_limit_and_matches_the_preview() {
+    let Some(pool) = fresh_pool().await else {
+        return;
+    };
+    pool.execute(
+        r#"insert into review_items
+           (paperless_document_id, stage, status, suggested_patch, baseline, validation_warnings, created_at)
+           values
+           (90, 'metadata', 'pending', '{}', '{"archive_identity":"previous"}', '[]', now() - interval '5 days'),
+           (91, 'metadata', 'pending', '{}', '{}', '[]', now() - interval '4 days'),
+           (92, 'metadata', 'pending', '{}', '{"archive_identity":"current"}', '["InvalidTitle"]', now() - interval '3 days'),
+           (93, 'metadata', 'pending', '{}', '{"archive_identity":"current"}', '[]', now() - interval '2 days'),
+           (93, 'metadata', 'pending', '{}', '{"archive_identity":"current"}', '[]', now() - interval '1 day'),
+           (94, 'ocr', 'pending', '{}', '{"archive_identity":"current"}', '[]', now())"#,
+    ).await.unwrap();
+    let stages = Stage::all_business_stages();
+    let ocr_only =
+        list_pending_review_items_for_autopilot_drain(&pool, "current", &[Stage::Ocr], 1)
+            .await
+            .unwrap();
+    assert_eq!(ocr_only.len(), 1);
+    assert_eq!(ocr_only[0].paperless_document_id, 94);
+    assert_eq!(
+        archivist_db::autopilot_review_counts(&pool, "current", &[Stage::Metadata])
+            .await
+            .unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        archivist_db::autopilot_review_counts(&pool, "current", &[])
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    let oldest = list_pending_review_items_for_autopilot_drain(&pool, "current", &stages, 1)
+        .await
+        .unwrap();
+    assert_eq!(oldest.len(), 1);
+    assert_eq!(oldest[0].paperless_document_id, 93);
+    // The operator disables metadata after the list was fetched. An earlier
+    // candidate must stay pending until it can be reviewed or re-enabled.
+    let mut live = archivist_core::RuntimeSettings::default();
+    live.workflow.enabled_stages = vec![Stage::Ocr];
+    sqlx::query(
+        "insert into settings (key,value) values ('runtime',$1)
+                 on conflict (key) do update set value=excluded.value",
+    )
+    .bind(json!(live))
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        archivist_db::claim_pending_review_for_autopilot_drain(&pool, "current", oldest[0].id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    pool.execute("delete from settings where key='runtime'")
+        .await
+        .unwrap();
+    assert_eq!(
+        archivist_db::autopilot_review_counts(&pool, "current", &stages)
+            .await
+            .unwrap(),
+        (3, 2)
+    );
+    assert!(
+        archivist_db::claim_pending_review_for_autopilot_drain(&pool, "previous", oldest[0].id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let claimed =
+        archivist_db::claim_pending_review_for_autopilot_drain(&pool, "current", oldest[0].id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(claimed.id, oldest[0].id);
+    assert_eq!(
+        archivist_db::autopilot_review_counts(&pool, "current", &stages)
+            .await
+            .unwrap(),
+        (2, 2)
+    );
+    assert_eq!(
+        archivist_db::autopilot_review_counts(&pool, "previous", &stages)
+            .await
+            .unwrap(),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn autopilot_drain_skips_review_items_with_validation_errors() {
     let Some(pool) = fresh_pool().await else {
         return;
@@ -56,7 +150,7 @@ async fn autopilot_drain_skips_review_items_with_validation_errors() {
     .expect("create run");
     let jobs = claim_jobs(&pool, 1, "worker-a", 300).await.expect("claim");
     let job = &jobs[0];
-    let baseline = json!({"tags": [1]});
+    let baseline = json!({"tags": [1], "archive_identity": "test"});
     let cases = [
         ("clean", json!([])),
         (
@@ -71,8 +165,9 @@ async fn autopilot_drain_skips_review_items_with_validation_errors() {
         ("empty", json!(["EmptyOutput"])),
         ("not_array", json!({"LowConfidence": {}})),
     ];
+    let mut labels = std::collections::HashMap::new();
     for (name, warnings) in cases {
-        create_review_item(
+        let id = create_review_item(
             &pool,
             job,
             json!({"tags": [1], "case": name}),
@@ -83,17 +178,20 @@ async fn autopilot_drain_skips_review_items_with_validation_errors() {
         .await
         .expect("create review item")
         .expect("lease owned");
+        labels.insert(id, name);
     }
 
-    let drained = list_pending_review_items_for_autopilot_drain(&pool, 100)
-        .await
-        .expect("drain list");
-    let mut names: Vec<String> = drained
-        .iter()
-        .map(|item| item.suggested_patch["case"].as_str().unwrap().to_owned())
-        .collect();
+    let drained = list_pending_review_items_for_autopilot_drain(
+        &pool,
+        "test",
+        &Stage::all_business_stages(),
+        100,
+    )
+    .await
+    .expect("drain list");
+    let mut names: Vec<_> = drained.iter().map(|item| labels[&item.id]).collect();
     names.sort();
-    assert_eq!(names, vec!["clean".to_owned(), "soft".to_owned()]);
+    assert_eq!(names, vec!["clean", "soft"]);
 }
 
 #[tokio::test]
@@ -116,6 +214,9 @@ async fn a_removed_trigger_cancels_a_deferred_request() {
             stages: vec![Stage::Ocr],
             trigger_tag: "paperless-trigger".to_owned(),
         }],
+        &trigger_cursor(&pool, &archive, &settings, &[])
+            .await
+            .unwrap(),
     )
     .await
     .unwrap();
@@ -142,6 +243,115 @@ async fn a_removed_trigger_cancels_a_deferred_request() {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn disabled_trigger_is_reconsidered_after_reactivation_without_a_document_edit()
+-> anyhow::Result<()> {
+    let pool = fresh_pool().await.expect("disposable database");
+    let archive = uuid::Uuid::now_v7().to_string();
+    let start = archivist_core::Timestamp::now();
+    let previous: Option<serde_json::Value> =
+        sqlx::query_scalar("select value from settings where key = 'runtime'")
+            .fetch_optional(&pool)
+            .await?;
+    let mut settings = archivist_core::RuntimeSettings::default().normalized();
+    settings.workflow.enabled_stages = vec![Stage::Metadata];
+    settings.revision = Some(uuid::Uuid::now_v7());
+    sqlx::query(
+        "insert into settings (key, value) values ('runtime', $1)
+                 on conflict (key) do update set value=excluded.value",
+    )
+    .bind(serde_json::to_value(&settings)?)
+    .execute(&pool)
+    .await?;
+    pool.execute(
+        "insert into document_inventory (paperless_document_id, current_tags)
+         values (11,'{ai-ocr}'), (12,'{ai-process}')",
+    )
+    .await?;
+    let prior = create_run_with_jobs_with_priority(
+        &pool,
+        11,
+        &[Stage::Ocr],
+        settings.workflow.mode,
+        "paperless-trigger",
+        "worker",
+        None,
+    )
+    .await?;
+    sqlx::query("update jobs set status='succeeded', result=$2 where run_id=$1")
+        .bind(prior)
+        .bind(json!({"skip_reason":archivist_db::STAGE_DISABLED_REASON}))
+        .execute(&pool)
+        .await?;
+    sqlx::query("update pipeline_runs set status='succeeded', finished_at=now() where id=$1")
+        .bind(prior)
+        .execute(&pool)
+        .await?;
+    let requests = [
+        PaperlessTrigger {
+            document_id: 11,
+            modified_at: Some(start),
+            stages: vec![Stage::Ocr],
+            trigger_tag: "paperless-trigger".into(),
+        },
+        PaperlessTrigger {
+            document_id: 12,
+            modified_at: Some(start),
+            stages: vec![Stage::Ocr, Stage::Metadata],
+            trigger_tag: "ai-process".into(),
+        },
+    ];
+    let cursor = trigger_cursor(&pool, &archive, &settings, &[]).await?;
+    publish_trigger_scan(&pool, &archive, start, &requests, &cursor).await?;
+    let first = schedule_pending_triggers(&pool, &archive, &settings).await?;
+    let active: Vec<(i32, String, bool)> = sqlx::query_as(
+        "select paperless_document_id, stage, (payload->>'workflow_managed')::boolean
+           from jobs where status='queued'",
+    )
+    .fetch_all(&pool)
+    .await?;
+
+    settings.workflow.enabled_stages = vec![Stage::Ocr, Stage::Metadata];
+    settings.revision = Some(uuid::Uuid::now_v7());
+    sqlx::query("update settings set value=$1 where key='runtime'")
+        .bind(serde_json::to_value(&settings)?)
+        .execute(&pool)
+        .await?;
+    let cursor = trigger_cursor(&pool, &archive, &settings, &[]).await?;
+    publish_trigger_scan(
+        &pool,
+        &archive,
+        start + time::Duration::minutes(1),
+        &requests[..1],
+        &cursor,
+    )
+    .await?;
+    let second = schedule_pending_triggers(&pool, &archive, &settings).await?;
+    if let Some(value) = previous {
+        sqlx::query("update settings set value=$1 where key='runtime'")
+            .bind(value)
+            .execute(&pool)
+            .await?;
+    } else {
+        pool.execute("delete from settings where key='runtime'")
+            .await?;
+    }
+    assert_eq!(first, 1);
+    assert_eq!(active, [(12, "metadata".to_owned(), true)]);
+    assert!(cursor.since.is_none());
+    assert_eq!(second, 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "select paperless_document_id from jobs where stage='ocr' and status='queued'"
+        )
+        .fetch_all(&pool)
+        .await?,
+        [11]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
     let Some(pool) = fresh_pool().await else {
         return;
@@ -162,14 +372,17 @@ async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
     )
     .await
     .unwrap();
-    assert!(trigger_cursor(&pool, &archive).await.unwrap().is_none());
+    let cursor = trigger_cursor(&pool, &archive, &settings, &[])
+        .await
+        .unwrap();
+    assert!(cursor.since.is_none());
     let requests = [PaperlessTrigger {
         document_id: 12,
         modified_at: Some(start - time::Duration::minutes(10)),
         stages: vec![Stage::Ocr],
         trigger_tag: "paperless-trigger".to_owned(),
     }];
-    publish_trigger_scan(&pool, &archive, start, &requests)
+    publish_trigger_scan(&pool, &archive, start, &requests, &cursor)
         .await
         .unwrap();
     assert_eq!(
@@ -188,9 +401,15 @@ async fn a_pending_trigger_survives_an_unrelated_run_and_empty_delta() {
         .execute(&pool)
         .await
         .unwrap();
-    publish_trigger_scan(&pool, &archive, start + time::Duration::minutes(1), &[])
-        .await
-        .unwrap();
+    publish_trigger_scan(
+        &pool,
+        &archive,
+        start + time::Duration::minutes(1),
+        &[],
+        &cursor,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         schedule_pending_triggers(&pool, &archive, &settings)
             .await

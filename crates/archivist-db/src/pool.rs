@@ -11,14 +11,22 @@ pub async fn connect(database_url: &str, max_connections: u32) -> Result<DbPool>
         .context("connect to PostgreSQL")
 }
 
-/// The settings row can already exist while the API is upgrading an old DB.
-/// Migration 0062 installs the usage view last, after the claim, prompt and
-/// trigger changes needed by this worker. Wait before any startup repair.
+/// Settings and the usage view are already present on 0062. The worker
+/// also needs catalog publication (0063) and both cursor changes (0064).
+/// Probe the actual relations so a worker needs no access to SQLx's ledger.
 pub async fn require_worker_schema(pool: &DbPool) -> Result<()> {
-    let ready: bool = sqlx::query_scalar("select to_regclass('pipeline_ai_usage') is not null")
-        .fetch_one(pool)
-        .await?;
-    anyhow::ensure!(ready, "waiting for database migration 0062");
+    let ready: bool = sqlx::query_scalar(
+        "select to_regclass('pipeline_ai_usage') is not null
+            and to_regclass('paperless_catalog_sync') is not null
+            and (select count(*) = 4 from pg_catalog.pg_attribute
+                  where attrelid in (to_regclass('paperless_sync_state'),
+                                     to_regclass('paperless_trigger_progress'))
+                    and attname in ('tag_binding_hash', 'highest_tag_id')
+                    and not attisdropped)",
+    )
+    .fetch_one(pool)
+    .await?;
+    anyhow::ensure!(ready, "waiting for database migration 0064");
     Ok(())
 }
 

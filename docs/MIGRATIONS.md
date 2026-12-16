@@ -1,7 +1,5 @@
 # Migration And Rollback Guide
 
-Status: v1.0 GA readiness
-
 The API service owns database migrations. Workers must start after the API has
 applied migrations and must not run migrations themselves.
 
@@ -13,8 +11,10 @@ Run the smoke test against an isolated PostgreSQL 18 container:
 scripts/verify/migration_smoke.sh
 ```
 
-The test applies all migrations through the Rust migrator and verifies the
-required GA tables.
+The test applies all migrations through the Rust migrator and runs the
+database integration suite. When `DATABASE_URL` is set, it uses that
+database directly. **Use a disposable database only.** Tests truncate
+tables and replace settings.
 
 ## Upgrade Procedure
 
@@ -27,6 +27,31 @@ required GA tables.
 7. Start workers.
 8. Open the dashboard and confirm live status, backlog counts, and audit access.
 9. Run Paperless consistency check after major upgrades.
+
+### Upgrading From Schema 62
+
+Migration `0063` adds the catalog publication counter. Migration `0064`
+adds nullable tag binding information to inventory and trigger cursors.
+The first successful scan by each consumer initializes its new values.
+Existing cursors remain in place. The worker waits for the catalog table
+and the new columns on both cursors before running repairs or claiming jobs.
+A fresh installation can have an empty
+catalog counter table until the first sync.
+
+Check both migrations on the target database after API startup.
+
+```sql
+SELECT version, success
+FROM _sqlx_migrations
+WHERE version IN (63, 64)
+ORDER BY version;
+```
+
+Both rows should be present with `success = true`. After the workers start,
+check [sync progress](OPERATIONS.md#paperless-sync-and-maintenance) and
+the [local OCR index repair](OPERATIONS.md#production-deployment-boundary).
+Older queued OCR jobs do not carry `workflow_managed`. They can run as
+explicit requests even if OCR is currently disabled for automatic processing.
 
 ## Backup Checklist
 

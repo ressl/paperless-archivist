@@ -30,6 +30,7 @@
 /* Shared form-field primitive (label + control + optional help). */
 .form-field {
   display: grid;
+  min-width: 0;
   gap: var(--space-1);
 }
 .form-field-label {

@@ -95,6 +95,7 @@ describe('<DocumentChat> live transcript (#428)', () => {
 
     const log = screen.getByRole('log', { name: 'Chat transcript' });
     expect(log).toHaveAttribute('aria-live', 'polite');
+    expect(log).toHaveAttribute('tabindex', '0');
 
     fireEvent.change(screen.getByRole('textbox', { name: 'Question' }), { target: { value: 'What is due?' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
@@ -121,6 +122,53 @@ describe('<DocumentChat> live transcript (#428)', () => {
     await waitFor(() => expect(setError).toHaveBeenCalledWith(expect.stringMatching(/provider down/)));
     expect(screen.getByRole('textbox', { name: 'Question' })).toHaveValue('Will this fail?');
     expect(screen.queryByText('Archivist is thinking…')).not.toBeInTheDocument();
+  });
+
+  it('keeps both questions and their separate filters if the first one fails while typing the next', async () => {
+    const post = deferred<PostResult>();
+    vi.mocked(api.chatMessages).mockResolvedValue({ items: [] });
+    vi.mocked(api.streamChatMessage).mockReturnValue(post.promise);
+    await renderChat();
+    const question = screen.getByRole('textbox', { name: 'Question' });
+    const filter = screen.getByRole('textbox', { name: 'Document IDs' });
+    fireEvent.change(question, { target: { value: 'First question?' } });
+    fireEvent.change(filter, { target: { value: '42' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    fireEvent.change(question, { target: { value: 'My follow-up' } });
+    fireEvent.change(filter, { target: { value: '11, 72' } });
+    await act(async () => post.reject(new Error('provider unavailable')));
+    expect(question).toHaveValue('My follow-up');
+    expect(filter).toHaveValue('11, 72');
+    const log = within(screen.getByRole('log'));
+    expect(log.getByText('First question?')).toBeVisible();
+    fireEvent.click(log.getByRole('button', { name: 'Use draft' }));
+    expect(question).toHaveValue('First question?');
+    expect(filter).toHaveValue('42');
+    expect(log.getByText('My follow-up')).toBeVisible();
+    fireEvent.click(log.getByRole('button', { name: 'Use draft' }));
+    expect(question).toHaveValue('My follow-up');
+    expect(filter).toHaveValue('11, 72');
+    fireEvent.click(log.getByRole('button', { name: 'Discard draft' }));
+    expect(log.queryByText('First question?')).toBeNull();
+    expect(api.streamChatMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a confirmed answer visible when refreshing the transcript fails', async () => {
+    vi.mocked(api.chatMessages).mockResolvedValueOnce({ items: [] })
+      .mockRejectedValueOnce(new Error('Cannot reload history'))
+      .mockResolvedValue({ items: answered });
+    vi.mocked(api.streamChatMessage).mockResolvedValue(postResult);
+    await renderChat();
+    const log = screen.getByRole('log');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Question' }), { target: { value: 'What is due?' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    await within(log).findByText(/Cannot reload history/);
+    expect(within(log).getByText('What is due?')).toBeInTheDocument();
+    expect(within(log).getByText('Invoice 42 is due Friday.')).toBeInTheDocument();
+    fireEvent.click(within(log).getByRole('button', { name: /Retry/i }));
+    await waitFor(() => expect(within(log).queryByText(/Cannot reload history/)).toBeNull());
+    expect(within(log).getAllByText('Invoice 42 is due Friday.')).toHaveLength(1);
+    expect(api.streamChatMessage).toHaveBeenCalledTimes(1);
   });
 
   it('auto-scrolls to new messages unless the reader scrolled up', async () => {

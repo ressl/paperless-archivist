@@ -4,9 +4,15 @@ import { FormField, NumberField, Section } from '../../lib/ui';
 
 export function UiSection({
   value,
+  budget,
+  budgetError,
+  onBudgetChange,
   onChange
 }: {
   value: RuntimeSettings['ui'] | undefined;
+  budget: string;
+  budgetError?: string;
+  onBudgetChange: (value: string) => void;
   onChange: (patch: Partial<NonNullable<RuntimeSettings['ui']>>) => void;
 }) {
   const { t } = useI18n();
@@ -22,15 +28,18 @@ export function UiSection({
       </label>
       <small className="field-hint">{t('settings.ui.debug_console_enabled_hint')}</small>
       {/* #450: informational budget alert on the dashboard; nothing is throttled. */}
-      <FormField label={t('settings.ui.cost_budget')} help={t('settings.ui.cost_budget_hint')} htmlFor="ui-cost-budget">
-        <NumberField
+      <FormField
+        label={t('settings.ui.cost_budget')}
+        help={t('settings.ui.cost_budget_hint')}
+        error={budgetError}
+        htmlFor="ui-cost-budget"
+      >
+        <input
           id="ui-cost-budget"
-          nullable
-          integer={false}
-          min={0}
-          step={1}
-          value={value?.monthly_cost_budget_usd ?? null}
-          onCommit={(budget) => onChange({ monthly_cost_budget_usd: budget && budget > 0 ? budget : null })}
+          type="text"
+          inputMode="decimal"
+          value={budget}
+          onChange={(event) => onBudgetChange(event.target.value)}
         />
       </FormField>
       <FormField label={t('settings.ui.cost_budget_warning_percent')} htmlFor="ui-cost-budget-warning">

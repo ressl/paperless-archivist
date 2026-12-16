@@ -1,8 +1,11 @@
 theme: jekyll-theme-minimal
-plugins:
-  - jekyll-readme-index
+title: Paperless Archivist
+tagline: AI OCR and document review for Paperless-ngx
+description: Self-hosted AI for Paperless-ngx. Review OCR, tags and metadata, automate your backlog and ask questions with citations from your documents.
 defaults:
   - scope:
       path: ""
     values:
       image: /docs/social-preview.png
+plugins:
+  - jekyll-readme-index

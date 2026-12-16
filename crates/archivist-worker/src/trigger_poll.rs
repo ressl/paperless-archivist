@@ -42,7 +42,10 @@ pub(crate) async fn poll_paperless_triggers(pool: &DbPool, config: &AppConfig) -
         return Ok(());
     }
     let paperless = paperless_client(pool, config, &settings).await?;
-    let snapshot = sync_metadata(pool, &paperless, &settings).await?;
+    let Some(snapshot) = sync_metadata(pool, &paperless, &settings).await? else {
+        info!("another sync or settings update superseded this trigger scan");
+        return Ok(());
+    };
 
     let tags_by_id: HashMap<i32, &PaperlessTag> =
         snapshot.tags.iter().map(|tag| (tag.id, tag)).collect();
@@ -54,7 +57,7 @@ pub(crate) async fn poll_paperless_triggers(pool: &DbPool, config: &AppConfig) -
             .filter_map(|id| tags_by_id.get(id))
             .map(|tag| tag.name.clone())
             .collect::<Vec<_>>();
-        let stages = settings.workflow.tags.stages_requested_by_tags(&tag_names);
+        let stages = settings.workflow.stages_for_paperless_tags(&tag_names);
         if stages.is_empty() {
             continue;
         }
@@ -78,8 +81,14 @@ pub(crate) async fn poll_paperless_triggers(pool: &DbPool, config: &AppConfig) -
     if live.revision != settings.revision || live.workflow.paused {
         return Ok(());
     }
-    archivist_db::publish_trigger_scan(pool, &snapshot.archive, snapshot.started_at, &requests)
-        .await?;
+    archivist_db::publish_trigger_scan(
+        pool,
+        &snapshot.archive,
+        snapshot.started_at,
+        &requests,
+        &snapshot.binding,
+    )
+    .await?;
     let created =
         archivist_db::schedule_pending_triggers(pool, &snapshot.archive, &settings).await?;
     info!(

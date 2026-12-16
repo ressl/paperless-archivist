@@ -1,13 +1,13 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Info, RotateCcw } from 'lucide-react';
 import {
   api,
-  AiRuntimeHints,
   ProviderTuning,
   RuntimeSettings
 } from '../../api/client';
 import { useI18n } from '../../i18n/I18nProvider';
 import { NumberField, errorToString } from '../../lib/ui';
+import { useResource } from '../../lib/useResource';
 import {
   isSglangMinimaxM3Provider,
   SGLANG_MINIMAX_M3_TUNING
@@ -235,26 +235,32 @@ export type TuningField = keyof ProviderTuning;
 export function TuningDisclosure({
   provider,
   globals,
+  savedConnectionName,
   onChangeTuning,
   onResetBlock
 }: {
   provider: RuntimeSettings['ai']['providers'][number];
   globals: RuntimeSettings;
+  savedConnectionName?: string;
   onChangeTuning: (patch: Partial<ProviderTuning>) => void;
   onResetBlock: (fields: readonly TuningField[]) => void;
 }) {
   const { t } = useI18n();
   const tuning = provider.tuning ?? {};
   const isOllama = provider.kind === 'ollama';
+  // Mount on first use, then keep uncommitted numeric edits and nested sections.
+  const [expanded, setExpanded] = useState<boolean>();
   return (
-    <details className="provider-tuning">
+    <details className="provider-tuning" onToggle={(event) => {
+      if (event.currentTarget === event.target) setExpanded(event.currentTarget.open);
+    }}>
       <summary>{t('settings.tuning.title')}</summary>
-      <div className="provider-tuning-body">
+      {expanded !== undefined && <div className="provider-tuning-body">
         <TuningSection titleKey="settings.tuning.section.performance" onReset={() => onResetBlock(PERFORMANCE_FIELDS)}>
           <TuningNumberField
             field="worker_concurrency"
             value={tuning.worker_concurrency}
-            defaultValue={globals.workflow.mode ? null : null /* env-only fallback */}
+            defaultValue={null /* env-only fallback */}
             defaultLabel={t('settings.tuning.default.worker_concurrency_env')}
             min={1}
             step={1}
@@ -441,8 +447,10 @@ export function TuningDisclosure({
             onChange={(value) => onChangeTuning({ allowed_list_max: value })}
           />
         </TuningSection>
-        {isOllama && <OllamaServerHints providerName={provider.name} />}
-      </div>
+        {expanded && isOllama && provider.enabled && !isOllamaCloudProvider(provider) && savedConnectionName && (
+          <OllamaServerHints key={savedConnectionName} providerName={savedConnectionName} />
+        )}
+      </div>}
     </details>
   );
 }
@@ -612,45 +620,16 @@ const STRUCTURED_OUTPUT_OPTIONS = [
   { value: 'off', labelKey: 'settings.tuning.structured_output.off' }
 ] as const;
 
-const OLLAMA_HINTS_DEBOUNCE_MS = 400;
-
 function OllamaServerHints({ providerName }: { providerName: string }) {
   const { t } = useI18n();
-  const [hints, setHints] = useState<AiRuntimeHints | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    // Debounced: the name is edited in place, and each keystroke would
-    // otherwise probe the runtime-hints endpoint with a partial name. #416
-    const timer = window.setTimeout(() => {
-      api
-        .aiRuntimeHints(providerName)
-        .then((data) => {
-          if (!cancelled) {
-            setHints(data);
-            setLoading(false);
-          }
-        })
-        .catch((err: unknown) => {
-          if (!cancelled) {
-            setError(errorToString(err));
-            setLoading(false);
-          }
-        });
-    }, OLLAMA_HINTS_DEBOUNCE_MS);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [providerName]);
+  const request = useResource((signal) => api.aiRuntimeHints(providerName, { signal }), [providerName]);
+  const { data: hints, loading } = request;
+  const error = request.error ? errorToString(request.error) : null;
   const reachable = Boolean(hints?.reachable);
   return (
     <details className="provider-tuning-section ollama-hints" open>
       <summary>
-        <span className={`status-dot ${reachable ? 'ok' : 'down'}`} aria-hidden="true" />
+        {!loading && <span className={`status-dot ${reachable ? 'ok' : 'down'}`} aria-hidden="true" />}
         {t('settings.tuning.section.ollama_hints')}
       </summary>
       <div className="provider-tuning-fields">

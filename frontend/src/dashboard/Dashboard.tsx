@@ -3,16 +3,20 @@ import { useDashboardLive, useDashboardStats, useMediaQuery } from './hooks';
 import { RefreshCw, Settings, WifiOff } from 'lucide-react';
 import {
   api,
+  ApiError,
   CompletionTagReconcileResult,
   DashboardRange,
   NeedsAttentionItem,
   PaperlessConsistencyResult,
-  ProcessingMode
+  ProcessingMode,
+  type RuntimeSettings
 } from '../api/client';
 import { useI18n } from '../i18n/I18nProvider';
 import { Button, PageHeader, run } from '../lib/ui';
 import { useConfirm } from '../lib/ConfirmDialog';
-import { workflowModeLabel } from '../lib/workflow';
+import { WorkflowConfirmation } from '../lib/WorkflowConfirmation';
+import { workflowModeLabel, workflowStages } from '../lib/workflow';
+import { BatchConfirmation, type BatchAction } from './BatchConfirmation';
 import { ErrorBoundary } from '../lib/ErrorBoundary';
 import { defaultDashboardRanges, computeHealthScore } from './helpers';
 import { AlertsBar } from './AlertsBar';
@@ -77,8 +81,11 @@ export function Dashboard({
   }, [range]);
   const [busy, setBusy] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
+  const [workflowPrompt, setWorkflowPrompt] = useState<'enable' | 'resume' | null>(null);
+  const [batchPrompt, setBatchPrompt] = useState<BatchAction | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [paperlessToolsBusy, setPaperlessToolsBusy] = useState(false);
+  const [fieldsStale, setFieldsStale] = useState(false);
   const [consistency, setConsistency] = useState<PaperlessConsistencyResult | null>(null);
   const [reconcile, setReconcile] = useState<CompletionTagReconcileResult | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(() => {
@@ -95,7 +102,9 @@ export function Dashboard({
   // the old period's figures under the newly selected period.
   const waitingForRange = !lastLoadedAt || (snapshot != null && snapshot.selected_range !== range);
   const stats = waitingForRange ? null : snapshot;
-  const { live, recovery, reload: loadLive, reloadRecovery: loadRecovery, setLive, health: liveHealth } = useDashboardLive(canReadRuns);
+  const {
+    live, recovery, reload: loadLive, reloadRecovery: loadRecovery, setLive, health: liveHealth, recoveryHealth
+  } = useDashboardLive(canReadRuns);
   // #427: background polls report failures here (inline indicator), not via
   // the global error banner.
   const pollStale = liveHealth.stale || statsHealth.stale;
@@ -129,83 +138,97 @@ export function Dashboard({
     tabRefs.current[nextTab]?.focus();
   };
 
-  const updateDashboardWorkflowMode = async (nextMode: ProcessingMode) => {
-    const settings = await api.updateWorkflowMode(nextMode);
-    setLive((current) =>
-      current
-        ? {
-            ...current,
-            workflow_mode: settings.workflow.mode,
-            autopilot_enabled: settings.workflow.mode !== 'manual_review' && !settings.workflow.paused,
-            workflow_safety: {
-              ...current.workflow_safety,
-              paused: settings.workflow.paused,
-              dry_run: settings.workflow.dry_run,
-              hourly_document_limit: settings.workflow.hourly_document_limit,
-              daily_document_limit: settings.workflow.daily_document_limit
-            }
+  const changeWorkflow = (save: () => Promise<RuntimeSettings>) => {
+    void run(setModeBusy, setError, async () => {
+      try {
+        const { revision, workflow } = await save();
+        const stages = workflowStages(workflow.enabled_stages);
+        setLive((current) => current && {
+          ...current,
+          workflow_revision: revision,
+          workflow_mode: workflow.mode,
+          enabled_stages: stages,
+          autopilot_enabled: stages.length > 0 && workflow.mode !== 'manual_review' && !workflow.paused &&
+            (current.workflow_safety.hourly_remaining ?? 1) > 0 &&
+            (current.workflow_safety.daily_remaining ?? 1) > 0,
+          workflow_safety: {
+            ...current.workflow_safety,
+            paused: workflow.paused,
+            dry_run: workflow.dry_run,
+            hourly_document_limit: workflow.hourly_document_limit,
+            daily_document_limit: workflow.daily_document_limit
           }
-        : current
-    );
-    await loadLive();
+        });
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 409)) throw error;
+        setError(t('dashboard.workflow.changed'));
+      }
+      // A failed follow-up poll makes the status stale. It must not present
+      // a committed setting as a failed save or obscure a revision conflict.
+      await loadLive().catch(() => undefined);
+    }, t);
   };
-  const updateDashboardPause = async (paused: boolean) => {
-    const settings = await api.updateWorkflowControls({ paused });
-    setLive((current) =>
-      current
-        ? {
-            ...current,
-            autopilot_enabled: settings.workflow.mode !== 'manual_review' && !settings.workflow.paused,
-            workflow_safety: {
-              ...current.workflow_safety,
-              paused: settings.workflow.paused,
-              dry_run: settings.workflow.dry_run,
-              hourly_document_limit: settings.workflow.hourly_document_limit,
-              daily_document_limit: settings.workflow.daily_document_limit
-            }
-          }
-        : current
-    );
-    await loadLive();
-  };
+  const changeMode = (mode: ProcessingMode, revision = live?.workflow_revision) =>
+    changeWorkflow(() => api.updateWorkflowMode(mode, revision));
+  const changePause = (paused: boolean, revision = live?.workflow_revision) =>
+    changeWorkflow(() => api.updateWorkflowControls({ paused, expected_revision: revision }));
   const recoverStaleLeases = async () => {
-    await api.recoverStaleLeases(recovery?.older_than_seconds ?? 600);
-    await Promise.all([loadLive(), loadRecovery()]);
+    const { summary } = await api.recoverStaleLeases(recovery?.older_than_seconds ?? 600);
+    setSuccess(t('dashboard.recovery.leases_done', { count: formatNumber(summary.stale_leases_requeued) }));
+    await Promise.allSettled([loadLive(), loadRecovery()]);
   };
   const recoverStuckRuns = async () => {
-    await api.recoverStuckRuns(recovery?.older_than_seconds ?? 600);
-    await Promise.all([load(), loadLive(), loadRecovery()]);
+    const { summary } = await api.recoverStuckRuns(recovery?.older_than_seconds ?? 600);
+    setSuccess(t('dashboard.recovery.runs_done', {
+      completed: formatNumber(summary.stuck_runs_completed), failed: formatNumber(summary.stuck_runs_failed)
+    }));
+    await Promise.allSettled([load(), loadLive(), loadRecovery()]);
   };
   const unblockBlockedJobs = async () => {
-    const summary = await api.unblockJobs({ clear_provider_cooldowns: true });
+    const summary = await api.unblockJobs({ clear_provider_cooldowns: false });
     // Positive outcome: surface via the success banner, not the error banner
     // (issue #228).
     setSuccess(
       t('dashboard.alert.unblock_success', {
-        predecessors: String(summary.predecessors_requeued),
-        runs: String(summary.runs_unblocked),
-        cooldowns: String(summary.cooldowns_cleared),
+        predecessors: formatNumber(summary.predecessors_requeued),
+        runs: formatNumber(summary.runs_unblocked),
       })
     );
-    await Promise.all([load(), loadLive()]);
+    await Promise.allSettled([load(), loadLive()]);
   };
   const clearProviderCooldowns = async () => {
     const result = await api.clearProviderCooldown();
     setSuccess(
-      t('dashboard.alert.cooldown_cleared', { count: String(result.cleared) })
+      t('dashboard.alert.cooldown_cleared', {
+        count: formatNumber(result.cleared),
+        released: formatNumber(result.released)
+      })
     );
-    await loadLive();
+    await loadLive().catch(() => undefined);
   };
   const releaseScheduledRetries = async () => {
     const result = await api.releaseScheduledRetries();
     setSuccess(
-      t('dashboard.alert.scheduled_released', { count: String(result.released) })
+      t('dashboard.alert.scheduled_released', { count: formatNumber(result.released) })
     );
-    await Promise.all([load(), loadLive()]);
+    await Promise.allSettled([load(), loadLive()]);
   };
   const checkPaperlessConsistency = async () => {
     const result = await api.paperlessConsistency();
     setConsistency(result);
+  };
+  const syncPaperless = async () => {
+    const result = await api.syncPaperless();
+    setConsistency(null);
+    setReconcile(null);
+    setFieldsStale(result.custom_fields_synced === false);
+    const message = typeof result.documents === 'number'
+      ? t('dashboard.sync.done', { count: formatNumber(result.documents) }) : '';
+    if (result.custom_fields_synced === false) {
+      setError([message, t('dashboard.sync.partial')].filter(Boolean).join(' '));
+    } else if (message) {
+      setSuccess(message);
+    }
   };
   const reconcileCompletionTags = async (dryRun: boolean) => {
     const documentIds = !dryRun && reconcile?.dry_run
@@ -216,7 +239,7 @@ export function Dashboard({
       document_ids: documentIds
     });
     setReconcile(result);
-    await Promise.all([load(), loadLive()]);
+    await Promise.allSettled([load(), loadLive()]);
   };
 
   // Wire the stage-matrix stage names to cross-tab navigation. When no
@@ -246,11 +269,35 @@ export function Dashboard({
   // to the autopilot ask first, stating count and scope.
   // Background refresh after a queue action: a failure only marks the stats stale.
   const refreshStatsQuietly = () => load().catch(() => undefined);
+  const queueBatch = (revision: string) => {
+    if (!batchPrompt) return;
+    setBatchPrompt(null);
+    void run(setBusy, setError, async () => {
+      try {
+        if (batchPrompt === 'failed') {
+          const { created, reused } = await api.rerunFailed(revision);
+          setSuccess(t('inventory.rerun_done', { count: formatNumber(created), reused: formatNumber(reused) }));
+        } else {
+          const queue = batchPrompt === 'missing_ocr' ? api.queueOcr : api.queueFull;
+          const { queued } = await queue(revision);
+          setSuccess(t('dashboard.action.queued', { count: formatNumber(queued) }));
+        }
+      } catch (error) {
+        if (!(error instanceof ApiError && error.status === 409)) throw error;
+        setError(t('dashboard.workflow.changed'));
+        await loadLive().catch(() => undefined);
+      }
+    }, t).then(refreshStatsQuietly);
+  };
   const confirmThen = async (options: Parameters<typeof confirm>[0], action: () => void) => {
     if (await confirm(options)) action();
   };
   const requestModeChange = (mode: ProcessingMode) => {
-    const apply = () => void run(setModeBusy, setError, () => updateDashboardWorkflowMode(mode), t);
+    if (mode === 'full_auto') {
+      setWorkflowPrompt('enable');
+      return;
+    }
+    const apply = () => changeMode(mode);
     if (mode === 'manual_review') {
       apply();
       return;
@@ -258,46 +305,27 @@ export function Dashboard({
     void confirmThen(
       {
         title: t('dashboard.confirm.mode.title', { mode: workflowModeLabel(mode, t) }),
-        description:
-          mode === 'full_auto'
-            ? t('dashboard.confirm.mode.full_auto_description')
-            : t('dashboard.confirm.mode.auto_select_description'),
+        description: t('dashboard.confirm.mode.auto_select_description'),
         confirmLabel: t('dashboard.confirm.mode.confirm'),
         details: t('dashboard.confirm.mode.backlog', { count: formatNumber(counts.total_documents - counts.complete) })
       },
       apply
     );
   };
-  const requestQueueOcr = () =>
-    void confirmThen(
-      {
-        title: t('dashboard.confirm.queue_ocr.title'),
-        description: t('dashboard.confirm.queue_ocr.description', { count: formatNumber(counts.missing_ocr) }),
-        confirmLabel: t('dashboard.action.queue_ocr'),
-        tone: 'default'
-      },
-      () => void run(setBusy, setError, api.queueOcr, t).then(refreshStatsQuietly)
-    );
-  const requestQueueFull = () =>
-    void confirmThen(
-      {
-        title: t('dashboard.confirm.queue_full.title'),
-        description: t('dashboard.confirm.queue_full.description', { count: formatNumber(counts.never_processed) }),
-        confirmLabel: t('dashboard.action.queue_full'),
-        tone: 'default'
-      },
-      () => void run(setBusy, setError, api.queueFull, t).then(refreshStatsQuietly)
-    );
-  const requestRerunFailed = () =>
-    void confirmThen(
-      {
-        title: t('dashboard.confirm.rerun_failed.title', { count: formatNumber(counts.failed) }),
-        description: t('dashboard.confirm.rerun_failed.description', { count: formatNumber(counts.failed) }),
-        confirmLabel: t('dashboard.action.rerun_failed'),
-        tone: 'default'
-      },
-      () => void run(setBusy, setError, api.rerunFailed, t).then(refreshStatsQuietly)
-    );
+  const requestPauseChange = (paused: boolean) => {
+    if (!paused && live?.workflow_mode === 'full_auto') {
+      setWorkflowPrompt('resume');
+      return;
+    }
+    changePause(paused);
+  };
+  const confirmWorkflow = (revision?: string) => {
+    const action = workflowPrompt;
+    setWorkflowPrompt(null);
+    if (action === 'enable') changeMode('full_auto', revision);
+    if (action === 'resume') changePause(false, revision);
+  };
+
   const requestApplyReconcile = () => {
     const planned = reconcile?.dry_run ? reconcile.planned.length : 0;
     void confirmThen(
@@ -314,6 +342,11 @@ export function Dashboard({
     // Navigation-only alerts: never require WriteRuns, just hop to the
     // relevant tab. Backend kinds come from needs_attention_items in
     // archivist-db (provider_error, dry_run_active, quota_low).
+    if (item.kind === 'blocked_jobs' && item.action_key === 'dashboard.alerts.action.open_reviews') {
+      if (onNavigate) onNavigate('reviews');
+      else setError(t('dashboard.alert.navigate_unavailable'));
+      return;
+    }
     if (item.kind === 'provider_error') {
       if (onNavigate) {
         onNavigate('inventory', '?has_error=true');
@@ -348,7 +381,14 @@ export function Dashboard({
         void run(setRecoveryBusy, setError, unblockBlockedJobs, t);
         break;
       case 'provider_cooldown':
-        void run(setRecoveryBusy, setError, clearProviderCooldowns, t);
+        void confirmThen(
+          {
+            title: t('dashboard.alerts.action.clear_provider_cooldown'),
+            description: t('dashboard.alerts.clear_all'),
+            confirmLabel: t('dashboard.alerts.action.clear_provider_cooldown')
+          },
+          () => void run(setRecoveryBusy, setError, clearProviderCooldowns, t)
+        );
         break;
       default:
         setError(t('dashboard.alert.unknown_kind', { kind: item.kind }));
@@ -418,7 +458,7 @@ export function Dashboard({
 
       <section className="dash-tier">
         <h3 className="sr-only">{t('dashboard.tier.overview')}</h3>
-        <AlertsBar items={live?.needs_attention ?? []} onAction={onAlertAction} />
+        <AlertsBar items={live?.needs_attention ?? []} busy={recoveryBusy} onAction={onAlertAction} />
         <BudgetAlert budget={budget} />
 
         {waitingForRange ? (
@@ -436,7 +476,7 @@ export function Dashboard({
             modeBusy={modeBusy}
             canManageSettings={canManageSettings}
             onModeChange={requestModeChange}
-            onPauseChange={(paused) => void run(setModeBusy, setError, () => updateDashboardPause(paused), t)}
+            onPauseChange={requestPauseChange}
           />
         ) : !waitingForRange && livePlaceholder}
 
@@ -445,22 +485,32 @@ export function Dashboard({
             open={drawerOpen}
             onClose={() => setDrawerOpen(false)}
             recovery={recovery}
+            recoveryStale={recoveryHealth.stale}
             consistency={consistency}
             reconcile={reconcile}
             recoveryBusy={recoveryBusy}
-            maintenanceBusy={paperlessToolsBusy}
+            maintenanceBusy={paperlessToolsBusy || busy}
+            fieldsStale={fieldsStale}
             onRefreshRecovery={() => void run(setRecoveryBusy, setError, loadRecovery, t)}
             onRecoverLeases={() => void run(setRecoveryBusy, setError, recoverStaleLeases, t)}
             onRecoverRuns={() => void run(setRecoveryBusy, setError, recoverStuckRuns, t)}
-            onReleaseScheduled={() => void run(setRecoveryBusy, setError, releaseScheduledRetries, t)}
+            onReleaseScheduled={() => void confirmThen(
+              {
+                title: t('dashboard.recovery.release_scheduled'),
+                description: t('dashboard.alerts.release_all'),
+                confirmLabel: t('dashboard.recovery.release_scheduled')
+              },
+              () => void run(setRecoveryBusy, setError, releaseScheduledRetries, t)
+            )}
             onCheckConsistency={() => void run(setPaperlessToolsBusy, setError, checkPaperlessConsistency, t)}
             onDryRunReconcile={() => void run(setPaperlessToolsBusy, setError, () => reconcileCompletionTags(true), t)}
             onApplyReconcile={requestApplyReconcile}
-            queueBusy={busy}
-            onQueueSync={() => void run(setBusy, setError, api.syncPaperless, t).then(refreshStatsQuietly)}
-            onQueueOcr={requestQueueOcr}
-            onQueueFull={requestQueueFull}
-            onRerunFailed={requestRerunFailed}
+            queueBusy={busy || paperlessToolsBusy}
+            pipelineDisabled={live?.enabled_stages?.length === 0}
+            onQueueSync={() => void run(setBusy, setError, syncPaperless, t).then(refreshStatsQuietly)}
+            onQueueOcr={() => setBatchPrompt('missing_ocr')}
+            onQueueFull={() => setBatchPrompt('full')}
+            onRerunFailed={() => setBatchPrompt('failed')}
           />
         )}
       </section>
@@ -554,6 +604,22 @@ export function Dashboard({
         </section>
       )}
       {confirmDialog}
+      {batchPrompt && (
+        <BatchConfirmation
+          action={batchPrompt}
+          onConfirm={queueBatch}
+          onCancel={() => setBatchPrompt(null)}
+        />
+      )}
+      {workflowPrompt && live && (
+        <WorkflowConfirmation
+          action={workflowPrompt}
+          current={live.workflow_safety}
+          backlog={counts.total_documents - counts.complete}
+          onConfirm={confirmWorkflow}
+          onCancel={() => setWorkflowPrompt(null)}
+        />
+      )}
     </section>
   );
 }

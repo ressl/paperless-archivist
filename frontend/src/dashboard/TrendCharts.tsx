@@ -54,7 +54,7 @@ export const TrendCharts = memo(function TrendCharts({
   // Failures here count jobs in the selected window. The KPI above counts
   // documents currently in an error state, regardless of when they failed.
   const failedJobs = throughputWithRate.reduce((total, point) => total + point.jobs_failed, 0);
-  const failedDelta = range === 'all' ? undefined : stats?.comparison.jobs_failed_delta;
+  const failedDelta = range === 'all' ? undefined : stats?.comparison?.jobs_failed_delta;
   const backlogWithRate = useMemo(() => {
     const series = stats?.backlog_series ?? [];
     return series.map((point) => {

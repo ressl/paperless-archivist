@@ -186,24 +186,25 @@ pub async fn create_runs_counted(
 /// Documents per [`create_runs_for_documents`] transaction. #390
 pub const CREATE_RUNS_CHUNK_SIZE: usize = 250;
 
-/// Document ids the dashboard surfaces as "failed" — a stage (`ocr` or
-/// `metadata`) is in `failed` state — and that are NOT currently being
+/// Document ids with a failed enabled stage (`ocr` or `metadata`) that are not currently being
 /// reprocessed (no active run). Backs the "re-run all failed" maintenance
 /// action so an operator does not have to select them by hand. The active-run
 /// exclusion avoids shadowing an in-flight auto-selected run; `create_runs_for_documents`'
 /// own per-document guard is a second line of defence.
-pub async fn failed_document_ids(pool: &DbPool) -> Result<Vec<i32>> {
+pub async fn failed_document_ids(pool: &DbPool, stages: &[Stage]) -> Result<Vec<i32>> {
     let rows = sqlx::query(concat!(
         r#"
         select paperless_document_id
           from document_inventory
-         where (ocr_status = 'failed' or metadata_status = 'failed')
+         where (($1 and ocr_status = 'failed') or ($2 and metadata_status = 'failed'))
            and coalesce(current_run_status, '') not in ("#,
         sql_active_run_statuses!(),
         r#")
          order by paperless_document_id
         "#
     ))
+    .bind(stages.contains(&Stage::Ocr))
+    .bind(stages.contains(&Stage::Metadata))
     .fetch_all(pool)
     .await?;
     rows.into_iter()
@@ -308,6 +309,9 @@ pub(crate) async fn prepare_run_with_jobs_on_tx(
         .bind(json!({
             "priority": cross_run_priority,
             "stage_priority": ((index as i32) + 1) * 10,
+            // The worker rechecks automatic requests against the enabled
+            // stages at claim time. Manual OCR remains an explicit action.
+            "workflow_managed": matches!(actor, "worker" | "webhook"),
         }))
         .execute(&mut **tx)
         .await?;
@@ -386,6 +390,71 @@ pub(crate) async fn lock_active_run_documents_tx(
     Ok(())
 }
 
+// $1 and $2 are the normalized include/exclude rules. The preview and both
+// missing-work actions must agree even for mixed-case, padded Paperless tags.
+const MISSING_WORK_FILTER: &str = r#"
+    (di.completion_claim_until is null or di.completion_claim_until <= now())
+    and ($1::text[] = '{}' or exists (
+      select 1 from unnest($1::text[]) as r(name), unnest(di.current_tags) as t(name)
+       where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
+    and ($2::text[] = '{}' or not exists (
+      select 1 from unnest($2::text[]) as r(name), unnest(di.current_tags) as t(name)
+       where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
+"#;
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ManualBatchCounts {
+    pub missing_ocr: i64,
+    pub full: i64,
+    pub failed: i64,
+}
+
+/// A single inventory snapshot. Group by decision inputs so even a large
+/// archive sends only the distinct stage states to the API. A failed rerun
+/// uses its own selector and is independent of missing-work tag rules.
+pub async fn manual_batch_counts(
+    pool: &DbPool,
+    stages: &[Stage],
+    rules: &WorkflowRules,
+) -> Result<ManualBatchCounts> {
+    let query = format!(
+        r#"
+        select di.ocr_status, di.metadata_status, di.has_ocr_completion_tag,
+               di.has_tagging_completion_tag, di.has_full_completion_tag,
+               count(*) as documents,
+               count(*) filter (where {MISSING_WORK_FILTER}) as eligible
+          from document_inventory di
+         where coalesce(di.current_run_status, '') not in ({active_runs})
+         group by di.ocr_status, di.metadata_status, di.has_ocr_completion_tag,
+                  di.has_tagging_completion_tag, di.has_full_completion_tag
+        "#,
+        active_runs = sql_active_run_statuses!(),
+    );
+    // Both fragments above are static. Rule values are bound separately.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+        .bind(WorkflowRules::normalized_tags(&rules.include_tags))
+        .bind(WorkflowRules::normalized_tags(&rules.exclude_tags))
+        .fetch_all(pool)
+        .await?;
+    let mut counts = ManualBatchCounts::default();
+    for row in rows {
+        let state = InventoryStageState::from_row(&row)?;
+        let eligible: i64 = row.try_get("eligible")?;
+        if stage_needs_work(&state.ocr_status) {
+            counts.missing_ocr += eligible;
+        }
+        if (stages.contains(&Stage::Ocr) && state.ocr_status == "failed")
+            || (stages.contains(&Stage::Metadata) && state.metadata_status == "failed")
+        {
+            counts.failed += row.try_get::<i64, _>("documents")?;
+        }
+        if !missing_pipeline_stages_for_inventory(stages, &state).is_empty() {
+            counts.full += eligible;
+        }
+    }
+    Ok(counts)
+}
+
 pub async fn queue_missing_stage(
     pool: &DbPool,
     stage: Stage,
@@ -397,7 +466,7 @@ pub async fn queue_missing_stage(
     let column = status_column_for_stage(stage)?;
     let include_tags = WorkflowRules::normalized_tags(&rules.include_tags);
     let exclude_tags = WorkflowRules::normalized_tags(&rules.exclude_tags);
-    // Eligibility is fully expressible in SQL for this function, so push the budget as `limit $3`
+    // Eligibility is fully expressible in SQL for this function, so push the budget as `limit $4`
     // and avoid materialising the entire candidate set in Rust.
     let limit_clause = match max_documents {
         Some(_) => "limit $4",
@@ -408,16 +477,10 @@ pub async fn queue_missing_stage(
     let query = format!(
         r#"
         select paperless_document_id
-          from document_inventory
+          from document_inventory di
          where {column} <> all($3::text[])
-           and (completion_claim_until is null or completion_claim_until <= now())
            and coalesce(current_run_status, '') not in ({active_runs})
-           and ($1::text[] = '{{}}' or exists (
-             select 1 from unnest($1::text[]) as r(name), unnest(current_tags) as t(name)
-              where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
-           and ($2::text[] = '{{}}' or not exists (
-             select 1 from unnest($2::text[]) as r(name), unnest(current_tags) as t(name)
-              where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
+           and {MISSING_WORK_FILTER}
          order by paperless_document_id
          {limit_clause}
         "#,
@@ -692,6 +755,9 @@ struct PipelineSelection<'a> {
 }
 
 async fn queue_pipeline_selection(pool: &DbPool, selection: PipelineSelection<'_>) -> Result<i64> {
+    if selection.enabled_stages.is_empty() {
+        return Ok(0);
+    }
     let PipelineSelection {
         enabled_stages,
         mode,
@@ -758,13 +824,7 @@ async fn queue_pipeline_selection(pool: &DbPool, selection: PipelineSelection<'_
                    di.has_full_completion_tag
               from document_inventory di
              where coalesce(di.current_run_status, '') not in ({active_runs})
-               and (di.completion_claim_until is null or di.completion_claim_until <= now())
-               and ($1::text[] = '{{}}' or exists (
-                 select 1 from unnest($1::text[]) as r(name), unnest(di.current_tags) as t(name)
-                  where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
-               and ($2::text[] = '{{}}' or not exists (
-                 select 1 from unnest($2::text[]) as r(name), unnest(di.current_tags) as t(name)
-                  where lower(r.name collate pg_unicode_fast) = lower(btrim(t.name) collate pg_unicode_fast)))
+               and {MISSING_WORK_FILTER}
                and di.paperless_document_id > $3
                -- #401: failed-run cool-off for the auto-selector only.
                and (not $4 or not exists (
@@ -818,13 +878,7 @@ async fn queue_pipeline_selection(pool: &DbPool, selection: PipelineSelection<'_
             }
             let stages = missing_pipeline_stages_for_inventory(
                 enabled_stages,
-                InventoryStageState {
-                    ocr_status: row.try_get("ocr_status")?,
-                    metadata_status: row.try_get("metadata_status")?,
-                    has_ocr_completion_tag: row.try_get("has_ocr_completion_tag")?,
-                    has_tagging_completion_tag: row.try_get("has_tagging_completion_tag")?,
-                    has_full_completion_tag: row.try_get("has_full_completion_tag")?,
-                },
+                &InventoryStageState::from_row(&row)?,
             );
             if stages.is_empty() {
                 continue;
@@ -881,9 +935,27 @@ pub(crate) struct InventoryStageState {
     pub(crate) has_full_completion_tag: bool,
 }
 
+impl InventoryStageState {
+    pub(crate) fn next_required_stage(&self, stages: &[Stage]) -> Option<String> {
+        missing_pipeline_stages_for_inventory(stages, self)
+            .first()
+            .map(ToString::to_string)
+    }
+
+    pub(crate) fn from_row(row: &PgRow) -> Result<Self> {
+        Ok(Self {
+            ocr_status: row.try_get("ocr_status")?,
+            metadata_status: row.try_get("metadata_status")?,
+            has_ocr_completion_tag: row.try_get("has_ocr_completion_tag")?,
+            has_tagging_completion_tag: row.try_get("has_tagging_completion_tag")?,
+            has_full_completion_tag: row.try_get("has_full_completion_tag")?,
+        })
+    }
+}
+
 pub(crate) fn missing_pipeline_stages_for_inventory(
     enabled_stages: &[Stage],
-    state: InventoryStageState,
+    state: &InventoryStageState,
 ) -> Vec<Stage> {
     if state.has_full_completion_tag {
         return Vec::new();

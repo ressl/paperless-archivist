@@ -54,6 +54,27 @@ describe('streamed chat client (#449)', () => {
     expect((init.headers as Headers).get('x-csrf-token')).toBe('csrf-value');
   });
 
+  it('keeps the event name when a CRLF is split at any network boundary', async () => {
+    const done = { session_id: 's', user_message_id: 'u', assistant_message_id: 'a', answer: 'Grüße!', sources: [] };
+    const text = `event: delta\r\ndata: {"text":"Grüße!"}\r\n\r\nevent: done\r\ndata: ${JSON.stringify(done)}\r\n\r\n`;
+    const bytes = new TextEncoder().encode(text);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(stream, { headers: { 'content-type': 'text/event-stream' } })));
+    const onDelta = vi.fn();
+    await expect(api.streamChatMessage('s', { question: 'Hello?' }, { onDelta })).resolves.toEqual(done);
+    expect(onDelta).toHaveBeenCalledExactlyOnceWith('Grüße!');
+  });
+
+  it('never reports an incomplete final event as a stored exchange', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse(['event: done\ndata: {}\n\n'])));
+    await expect(api.streamChatMessage('s', { question: 'Hello?' })).rejects.toBeInstanceOf(ApiError);
+  });
+
   it('rejects with the server message for an error event', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sseResponse(['event: error\ndata: {"error":"provider down"}\n\n'])));
     const error = await api.streamChatMessage('s', { question: 'Hello?' }).catch((err: unknown) => err);

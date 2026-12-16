@@ -3,11 +3,11 @@ name = "archivist-paperless"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
 archivist-core = { path = "../archivist-core" }
-async-trait.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true

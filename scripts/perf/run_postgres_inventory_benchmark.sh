@@ -1,37 +1,63 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE="${POSTGRES_IMAGE:-postgres:18}"
 NAME="${POSTGRES_CONTAINER_NAME:-paperless-archivist-perf-$$}"
 PASSWORD="${POSTGRES_PASSWORD:-archivist}"
 DATABASE="${POSTGRES_DB:-archivist}"
-USER="${POSTGRES_USER:-archivist}"
+DB_USER="${POSTGRES_USER:-archivist}"
 SIZES="${BENCH_SIZES:-10000 50000 100000}"
 REPORT_DIR="${REPORT_DIR:-target/perf}"
 REPORT_FILE="${REPORT_FILE:-${REPORT_DIR}/postgres-inventory-benchmark.txt}"
 
-mkdir -p "$REPORT_DIR"
-: > "$REPORT_FILE"
+# Split only on whitespace. Reject invalid values before starting Docker.
+read -r -a sizes <<< "${SIZES//$'\n'/ }"
+if [[ -z "${sizes[0]:-}" ]]; then
+  echo "BENCH_SIZES must contain at least one document count" >&2
+  exit 2
+fi
+for size in "${sizes[@]}"; do
+  if [[ ! "$size" =~ ^[1-9][0-9]{0,9}$ ]] || (( size > 2147483647 )); then
+    echo "Invalid document count in BENCH_SIZES: $size" >&2
+    exit 2
+  fi
+done
 
-CONTAINER_ID="$(docker run --pull=missing -d \
-  --name "$NAME" \
-  -e POSTGRES_PASSWORD="$PASSWORD" \
-  -e POSTGRES_USER="$USER" \
-  -e POSTGRES_DB="$DATABASE" \
-  "$IMAGE")"
-[[ -n "$CONTAINER_ID" ]] || exit 1
-
+mkdir -p "$(dirname "$REPORT_FILE")"
+[[ ! -d "$REPORT_FILE" ]] || { echo "Report path is a directory" >&2; exit 2; }
+CONTAINER_ID=""
+report="$(mktemp "${REPORT_FILE}.tmp.XXXXXX")"
 cleanup() {
-  docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
+  rm -f "$report"
+  if [[ -n "$CONTAINER_ID" ]]; then
+    docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
+  fi
 }
 trap cleanup EXIT
 
-until docker exec "$CONTAINER_ID" pg_isready -h 127.0.0.1 -U "$USER" -d "$DATABASE" >/dev/null 2>&1; do
-  sleep 1
-done
+created_id="$(docker run --pull=missing -d \
+  --name "$NAME" \
+  -e POSTGRES_PASSWORD="$PASSWORD" \
+  -e POSTGRES_USER="$DB_USER" \
+  -e POSTGRES_DB="$DATABASE" \
+  "$IMAGE")"
+[[ -n "$created_id" ]] || exit 1
+CONTAINER_ID="$created_id"
 
-until docker exec -e PGPASSWORD="$PASSWORD" "$CONTAINER_ID" \
-  psql -v ON_ERROR_STOP=1 -U "$USER" -d "$DATABASE" -c 'select 1' >/dev/null 2>&1; do
+# TCP becomes available after the image finishes its initialisation server.
+run_psql() {
+  docker exec -e PGPASSWORD="$PASSWORD" -i "$CONTAINER_ID" \
+    psql -X -w -h 127.0.0.1 -v ON_ERROR_STOP=1 -U "$DB_USER" -d "$DATABASE" "$@"
+}
+for attempt in {1..60}; do
+  if run_psql -c 'select 1' </dev/null >/dev/null 2>&1; then
+    break
+  fi
+  if (( attempt == 60 )); then
+    echo "PostgreSQL benchmark container did not become ready" >&2
+    exit 1
+  fi
   sleep 1
 done
 
@@ -41,25 +67,31 @@ done
   echo "Sizes: ${SIZES}"
   echo "Started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   echo
-} | tee -a "$REPORT_FILE"
+} | tee -a "$report"
 
-for migration in migrations/*.sql; do
-  echo "Applying ${migration}" | tee -a "$REPORT_FILE"
-  docker exec -e PGPASSWORD="$PASSWORD" -i "$CONTAINER_ID" \
-    psql -v ON_ERROR_STOP=1 -U "$USER" -d "$DATABASE" < "$migration" >>"$REPORT_FILE"
+for migration in "$ROOT_DIR"/migrations/*.sql; do
+  echo "Applying migrations/${migration##*/}" | tee -a "$report"
+  # Match SQLx's transaction per migration. 0049 holds a lock through its backfill.
+  run_psql --single-transaction -f - < "$migration" >>"$report"
 done
 
-for size in $SIZES; do
+for index in "${!sizes[@]}"; do
+  size="${sizes[index]}"
+  if (( index > 0 )); then
+    # Rollback leaves dead rows and index pages behind. Compact the three
+    # empty tables in our disposable container before measuring another size.
+    run_psql -c 'vacuum (full) document_inventory, pipeline_runs, jobs' </dev/null >>"$report"
+  fi
   {
     echo
     echo "================================================================"
     echo "Benchmark size: ${size} documents"
     echo "================================================================"
-  } | tee -a "$REPORT_FILE"
-  docker exec -e PGPASSWORD="$PASSWORD" -i "$CONTAINER_ID" \
-    psql -v ON_ERROR_STOP=1 -U "$USER" -d "$DATABASE" \
-      -v doc_count="$size" \
-      -f /dev/stdin < scripts/perf/postgres_inventory_benchmark.sql | tee -a "$REPORT_FILE"
+  } | tee -a "$report"
+  run_psql -v doc_count="$size" -f - \
+    < "$ROOT_DIR/scripts/perf/postgres_inventory_benchmark.sql" | tee -a "$report"
 done
 
+# Only replace the last complete report once every dataset has succeeded.
+mv -f "$report" "$REPORT_FILE"
 echo "Benchmark report written to ${REPORT_FILE}"

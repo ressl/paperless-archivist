@@ -4,7 +4,7 @@
 use anyhow::{Result, anyhow};
 use archivist_ai::{
     AiResponse, ChatRequest, MetadataParseDiagnostics, MetadataParseStatus, PromptLanguageContext,
-    parse_metadata_suggestion, prompt_for_metadata,
+    parse_metadata_suggestion, prompt_for_metadata_with_field_settings,
 };
 use archivist_apply::review_apply_baseline_for_archive;
 use archivist_config::AppConfig;
@@ -16,21 +16,23 @@ use archivist_core::{
 };
 use archivist_db::{
     AiArtifactInput, DbPool, JobRecord, append_audit, complete_job, create_review_item,
-    custom_field_ids_for_names, insert_metered_ai_artifact, is_last_active_job,
-    list_allowed_named_entities, list_allowed_tag_names, list_custom_fields,
-    named_entity_id_for_name, record_document_language, tag_id_pairs_for_names, tag_ids_for_names,
+    custom_field_ids_for_names, insert_metered_ai_artifact, list_allowed_named_entities,
+    list_allowed_tag_names, list_custom_fields, named_entity_id_for_name, record_document_language,
+    tag_id_pairs_for_names, tag_ids_for_names,
 };
 use archivist_paperless::PaperlessClient;
 use serde_json::json;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::apply::{apply_patch_with_workflow_tags, tags_for_old_tag_strategy};
+use crate::apply::{
+    apply_patch_with_workflow_tags, auto_apply_permitted, tags_for_old_tag_strategy,
+};
 use crate::failure::{ProcessingFailureClass, classify_processing_failure};
 use crate::lease::job_lease_seconds;
 use crate::providers::{
     apply_active_prompt_with_experiment, apply_retry_prompt, chat_for_stage, chat_with_provider,
-    classify_document_type, ollama_text_num_ctx_for_provider, provider_for_stage,
+    classify_document_type, provider_for_stage,
 };
 use crate::{hash_bytes, hash_text};
 
@@ -274,12 +276,8 @@ pub(crate) async fn process_metadata(
     settings: &RuntimeSettings,
     job: &JobRecord,
     lease_owner: &str,
+    retry_overrides: Option<&archivist_core::MetadataRetryOverrides>,
 ) -> Result<()> {
-    // #445: a review "retry with ..." job carries a provider/model/prompt
-    // choice in its payload. It applies to this job only (and forces manual
-    // review so the result returns to the reviewer); runtime settings stay
-    // untouched.
-    let retry_overrides = archivist_core::MetadataRetryOverrides::from_job_payload(&job.payload);
     anyhow::ensure!(
         retry_overrides.is_some()
             || job
@@ -288,11 +286,7 @@ pub(crate) async fn process_metadata(
                 .is_none(),
         "invalid metadata retry overrides"
     );
-    let retry_settings = retry_overrides
-        .as_ref()
-        .map(|overrides| overrides.apply_to_settings(settings));
-    let settings = retry_settings.as_ref().unwrap_or(settings);
-    if let Some(overrides) = &retry_overrides {
+    if let Some(overrides) = retry_overrides {
         info!(
             job_id = %job.id,
             document_id = job.paperless_document_id,
@@ -303,23 +297,7 @@ pub(crate) async fn process_metadata(
         );
     }
     let enabled = MetadataFieldFlags::from_enabled_stages(&settings.workflow.enabled_stages);
-    if !enabled.any() {
-        if !complete_job(
-            pool,
-            job,
-            lease_owner,
-            json!({ "skipped": "no metadata fields are enabled in workflow settings" }),
-        )
-        .await?
-        {
-            warn!(
-                job_id = %job.id,
-                document_id = job.paperless_document_id,
-                "lease lost before completion; another worker owns this job — skipping"
-            );
-        }
-        return Ok(());
-    }
+    debug_assert!(enabled.any(), "disabled stage handled at dispatch");
 
     let document = paperless.get_document(job.paperless_document_id).await?;
     let content = document.content.clone().unwrap_or_default();
@@ -468,7 +446,7 @@ pub(crate) async fn process_metadata(
         "classified document type for metadata prompt"
     );
 
-    let mut request = prompt_for_metadata(
+    let mut request = prompt_for_metadata_with_field_settings(
         &content,
         &allowed_correspondents,
         &allowed_document_types,
@@ -478,7 +456,7 @@ pub(crate) async fn process_metadata(
         archivist_ai::MetadataCatalogPolicy::from(settings),
         &language,
         settings.effective_tuning().max_tags as usize,
-        settings.fields.max_fields,
+        &settings.fields,
         doc_type_hint,
     );
     // v1.5.30: attach a JSON Schema that mirrors the prompt's
@@ -506,9 +484,7 @@ pub(crate) async fn process_metadata(
         settings.effective_tuning().max_tags as usize,
         settings.fields.max_fields,
     );
-    let retry_prompt_id = retry_overrides
-        .as_ref()
-        .and_then(|overrides| overrides.prompt_id);
+    let retry_prompt_id = retry_overrides.and_then(|overrides| overrides.prompt_id);
     let (prompt_id, prompt_experiment_group) =
         match apply_retry_prompt(pool, retry_prompt_id, &mut request).await? {
             Some(prompt_id) => (Some(prompt_id), None),
@@ -657,8 +633,6 @@ pub(crate) async fn process_metadata(
     //                                         failure, or operator policy says "don't overwrite").
     //   * `Skip(reason)`                     — model omitted the field or the document already had
     //                                         a value we are not allowed to overwrite.
-    let auto_apply =
-        settings.workflow.mode.auto_apply_validated_suggestions() && !settings.workflow.dry_run;
     let correspondent_disagreed = consensus_outcome
         .as_ref()
         .is_some_and(|c| c.correspondent_disagreed);
@@ -890,14 +864,9 @@ pub(crate) async fn process_metadata(
             {
                 let original = adjusted_date.confidence.unwrap_or(0.0);
                 let penalty = settings.metadata.document_date_anchor_penalty;
-                adjusted_date.confidence = Some((original - penalty).max(0.0));
-                date_anchor_warning = Some(format!(
-                    "document_date suggestion '{}' has no anchor phrase (Rechnungsdatum, Issued on, …) within {} chars in the OCR text; confidence reduced from {:.2} to {:.2}",
-                    date.date,
-                    80,
-                    original,
-                    adjusted_date.confidence.unwrap_or(0.0),
-                ));
+                let adjusted = (original - penalty).max(0.0);
+                adjusted_date.confidence = Some(adjusted);
+                date_anchor_warning = Some(anchor_warning(&date.date, original, adjusted));
             }
             match require_agreement(
                 validate_document_date_suggestion(
@@ -1142,6 +1111,7 @@ pub(crate) async fn process_metadata(
         return Ok(());
     }
     let review_warning_count = review_items.len();
+    let auto_apply = auto_apply_permitted(pool, paperless, settings, job).await?;
     let route_to_review = !auto_apply
         || settings.workflow.fallback_to_review_on_validation_failure
         || correspondent_disagreed
@@ -1238,20 +1208,19 @@ pub(crate) async fn process_metadata(
         }
         Ok(())
     } else if !applied_fields.is_empty() {
-        if auto_apply {
-            let final_run_stage = is_last_active_job(pool, job.run_id, job.id).await?;
-            let execution = apply_patch_with_workflow_tags(
+        if auto_apply
+            && let Some(execution) = apply_patch_with_workflow_tags(
                 pool,
                 paperless,
                 settings,
                 job,
                 &document,
-                composite_patch,
+                composite_patch.clone(),
                 &pending_new_objects,
-                final_run_stage,
                 lease_owner,
             )
-            .await?;
+            .await?
+        {
             let written = execution.applied_patch();
             applied_fields.retain(|field| match *field {
                 "title" => written.title.is_some(),
@@ -1357,6 +1326,18 @@ pub(crate) async fn process_metadata(
     }
 }
 
+fn anchor_warning(date: &str, original: f32, adjusted: f32) -> String {
+    let message = format!(
+        "document_date suggestion '{date}' has no anchor phrase (Rechnungsdatum, Issued on, …) within {} chars in the OCR text",
+        archivist_core::DOCUMENT_DATE_ANCHOR_WINDOW
+    );
+    if adjusted < original {
+        format!("{message}. Confidence reduced from {original} to {adjusted}")
+    } else {
+        message
+    }
+}
+
 fn require_agreement<T>(
     result: Result<T, Vec<archivist_core::ValidationError>>,
     disagreed: bool,
@@ -1450,11 +1431,7 @@ async fn run_consensus_check(
         }
     };
     provider.model = secondary_model.clone();
-    request.model = secondary_model.clone();
-    request.num_ctx = ollama_text_num_ctx_for_provider(&provider, tuning.text_num_ctx);
-    request.reasoning_effort = Some(provider.reasoning_effort);
-    request.max_output_tokens = provider.max_output_tokens;
-    request.structured_output = Some(provider.structured_output);
+    provider.configure_chat(&mut request);
 
     let response = match chat_with_provider(pool, config, &provider, request).await {
         Ok(r) => r,
@@ -1563,6 +1540,14 @@ async fn run_consensus_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_anchor_only_reports_a_real_reduction() {
+        let unchanged = anchor_warning("2026-05-12", 0.98, 0.98);
+        assert!(unchanged.contains("has no anchor phrase"));
+        assert!(!unchanged.contains("reduced"));
+        assert!(anchor_warning("2026-05-12", 0.98, 0.979).contains("from 0.98 to 0.979"));
+    }
     use archivist_core::ProcessingMode;
     use archivist_db::{claim_jobs, connect, create_run_with_jobs_with_priority, fail_job};
     use sqlx::Row;

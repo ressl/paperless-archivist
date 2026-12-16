@@ -4,6 +4,7 @@ import { axe, toHaveNoViolations } from 'jest-axe';
 import { I18nProvider } from '../i18n/I18nProvider';
 import { api } from '../api/client';
 import { KpiRow } from './KpiRow';
+import { CostPanel } from './CostPanel';
 import { ProviderTable } from './ProviderTable';
 import type { Counts, DashboardLiveStatus, DashboardStats, Permissions } from '../api/client';
 
@@ -168,6 +169,22 @@ describe('<Dashboard> render smoke', () => {
     expect(heading).toBeTruthy();
   });
 
+  it('keeps the current job counts visible when the comparison payload is missing', async () => {
+    const stats: DashboardStats = {
+      ...dashboardFixture.stats,
+      // @ts-expect-error Simulate an incomplete response at the HTTP boundary.
+      comparison: null,
+      throughput_series: [{
+        bucket: '2026-05-16T09:00:00Z', label: '09:00', jobs_failed: 4,
+        jobs_created: 9, jobs_succeeded: 5, runs_created: 0, runs_failed: 0, runs_succeeded: 0
+      }]
+    };
+    vi.mocked(api.dashboard).mockResolvedValueOnce({ ...dashboardFixture, stats });
+    const { container } = await renderDashboard();
+    await waitFor(() => expect(container.querySelector('.job-failure-summary')).toHaveTextContent('Jobs failed 4'));
+    expect(container.querySelector('.job-failure-summary .delta')).toBeNull();
+  });
+
   it('keeps failed jobs distinct from document errors and omits comparisons for all time', async () => {
     const stats: DashboardStats = {
       ...dashboardFixture.stats,
@@ -326,6 +343,27 @@ describe('<Dashboard> render smoke', () => {
       }
     });
     expect(results).toHaveNoViolations();
+  });
+});
+
+describe('cost estimates', () => {
+  afterEach(cleanup);
+
+  it('keeps priced zeroes visible and explains exclusions without charging them as zero', () => {
+    const row = { model: 'model', input_tokens: 50, output_tokens: 20, request_count: 2, sparkline: [0] };
+    const stats = { ...dashboardFixture.stats, kpis: { ...dashboardFixture.stats.kpis, cost_in_range_usd: 0 },
+      cost_breakdown_by_provider: [
+        { ...row, provider: 'Local', cost_usd: 0 },
+        { ...row, provider: 'Unconfigured', cost_usd: null }
+      ]
+    };
+    window.localStorage.setItem('paperless-archivist.ui-locale', 'en');
+    const view = render(<I18nProvider><CostPanel stats={stats} range="24h" /></I18nProvider>);
+    expect(view.getByText('Local / model')).toBeVisible();
+    expect(view.queryByText('Unconfigured / model')).toBeNull();
+    expect(view.getByText(/Requests without token prices \(2\)/)).toBeVisible();
+    expect(view.getAllByText('$0.00').length).toBeGreaterThanOrEqual(2);
+    expect(view.queryByText(/No billable usage/)).toBeNull();
   });
 });
 

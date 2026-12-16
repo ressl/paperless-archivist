@@ -379,10 +379,28 @@ pub(crate) struct StageProvider {
     pub(crate) base_url: String,
     pub(crate) model: String,
     pub(crate) secret_id: Option<Uuid>,
+    text_num_ctx: Option<i64>,
+    vision_num_ctx: Option<i64>,
     pub(crate) reasoning_effort: ReasoningEffort,
     pub(crate) max_output_tokens: Option<u32>,
     pub(crate) structured_output: StructuredOutputMode,
     pub(crate) request_timeout_seconds: u32,
+}
+
+impl StageProvider {
+    /// Apply the model and connection-specific settings to both the first
+    /// request and any second opinion routed through this provider.
+    pub(crate) fn configure_chat(&self, request: &mut ChatRequest) {
+        request.model = self.model.clone();
+        request.num_ctx = ollama_text_num_ctx_for_provider(self, self.text_num_ctx);
+        request.reasoning_effort = Some(self.reasoning_effort);
+        request.max_output_tokens = self.max_output_tokens;
+        request.structured_output = Some(self.structured_output);
+    }
+
+    pub(crate) fn vision_context(&self) -> Option<i64> {
+        ollama_vision_num_ctx_for_provider(self, self.vision_num_ctx)
+    }
 }
 
 pub(crate) fn provider_for_stage(
@@ -390,57 +408,34 @@ pub(crate) fn provider_for_stage(
     stage: Stage,
     vision: bool,
 ) -> Result<StageProvider> {
-    let stage_override = settings
+    let provider_name = settings.ai.provider_name_for_stage(stage);
+    let provider = settings
         .ai
-        .stage_models
-        .iter()
-        .find(|override_model| override_model.stage == stage);
-    let provider_name = stage_override
-        .map(|override_model| override_model.provider.as_str())
-        .unwrap_or(&settings.ai.default_provider);
-    let mut provider = settings
-        .ai
-        .providers
-        .iter()
-        .find(|provider| provider.enabled && provider.name.eq_ignore_ascii_case(provider_name))
-        .cloned()
-        .or_else(|| {
-            if provider_name.eq_ignore_ascii_case("ollama") {
-                Some(archivist_core::AiProviderSettings::ollama_default())
-            } else {
-                None
-            }
-        })
+        .configured_provider(provider_name)
+        .filter(|provider| provider.enabled)
         .ok_or_else(|| anyhow!("AI provider '{provider_name}' is not configured or disabled"))?;
-    if provider.name.eq_ignore_ascii_case("ollama") {
-        provider.base_url = settings.ai.ollama_base_url.clone();
+    if stage == Stage::Metadata && provider.kind == AiProviderKind::Mineru {
+        return Err(anyhow!(
+            "AI provider '{provider_name}' supports OCR only. Choose a text provider for metadata."
+        ));
     }
     let model = settings
         .ai
         .model_for_stage_provider(&provider, stage, vision);
     let base_url = provider_base_url(&provider.name, &provider.base_url)?;
-    let reasoning_effort = provider.tuning.reasoning_effort.unwrap_or_default();
-    let max_output_tokens = provider
-        .tuning
-        .max_output_tokens
-        .filter(|tokens| *tokens > 0);
-    let structured_output = provider.tuning.structured_output.unwrap_or_default();
-    // Per-request AI timeout: a 0/unset value inherits the built-in default.
-    let request_timeout_seconds = provider
-        .tuning
-        .request_timeout_seconds
-        .filter(|secs| *secs > 0)
-        .unwrap_or(archivist_core::DEFAULT_AI_REQUEST_TIMEOUT_SECS);
+    let tuning = settings.effective_tuning_for_provider(&provider);
     Ok(StageProvider {
         name: provider.name,
         kind: provider.kind,
         base_url,
         model,
         secret_id: provider.secret_id,
-        reasoning_effort,
-        max_output_tokens,
-        structured_output,
-        request_timeout_seconds,
+        text_num_ctx: tuning.text_num_ctx,
+        vision_num_ctx: tuning.vision_num_ctx,
+        reasoning_effort: tuning.reasoning_effort,
+        max_output_tokens: tuning.max_output_tokens.filter(|tokens| *tokens > 0),
+        structured_output: tuning.structured_output,
+        request_timeout_seconds: tuning.request_timeout_seconds,
     })
 }
 
@@ -527,16 +522,7 @@ pub(crate) async fn chat_for_stage(
     mut request: ChatRequest,
 ) -> Result<AiResponse> {
     let provider = provider_for_stage(settings, stage, false)?;
-    request.model = provider.model.clone();
-    // Local-runner context window: only applies to Ollama. Remote providers
-    // (OpenAI / Anthropic / OpenAI-compatible) ignore the field — see
-    // `build_ollama_chat_payload`. Floored at the point of use so a
-    // too-small per-provider override can't truncate the metadata prompts.
-    request.num_ctx =
-        ollama_text_num_ctx_for_provider(&provider, settings.effective_tuning().text_num_ctx);
-    request.reasoning_effort = Some(provider.reasoning_effort);
-    request.max_output_tokens = provider.max_output_tokens;
-    request.structured_output = Some(provider.structured_output);
+    provider.configure_chat(&mut request);
     chat_with_provider(pool, config, &provider, request).await
 }
 
@@ -565,7 +551,7 @@ const OLLAMA_TEXT_NUM_CTX_FLOOR: i64 = 32768;
 
 /// Resolve the Ollama text `num_ctx`, never returning a value below the
 /// prompt-safe floor.
-pub(crate) fn ollama_text_num_ctx_for_provider(
+fn ollama_text_num_ctx_for_provider(
     provider: &StageProvider,
     configured: Option<i64>,
 ) -> Option<i64> {
@@ -581,7 +567,7 @@ const OLLAMA_VISION_NUM_CTX_FLOOR: i64 = 16384;
 
 /// Resolve the Ollama vision `num_ctx`, never returning a value below the
 /// GGML-safe floor.
-pub(crate) fn ollama_vision_num_ctx_for_provider(
+fn ollama_vision_num_ctx_for_provider(
     provider: &StageProvider,
     configured: Option<i64>,
 ) -> Option<i64> {
@@ -799,6 +785,8 @@ mod tests {
             base_url: "http://x".to_owned(),
             model: "m".to_owned(),
             secret_id: None,
+            text_num_ctx: None,
+            vision_num_ctx: None,
             reasoning_effort: ReasoningEffort::default(),
             max_output_tokens: None,
             structured_output: StructuredOutputMode::default(),
@@ -1079,6 +1067,41 @@ mod tests {
     }
 
     #[test]
+    fn stage_requests_take_context_from_their_own_provider_then_globals() {
+        let mut settings = RuntimeSettings::default();
+        settings.ai.ollama_text_num_ctx = 48_000;
+        settings.ai.ollama_vision_num_ctx = 56_000;
+        let mut other = archivist_core::AiProviderSettings::ollama_default();
+        other.name = "secondary".into();
+        other.tuning.text_num_ctx = Some(65_536);
+        other.tuning.vision_num_ctx = Some(81_920);
+        settings.ai.providers.push(other);
+        settings.ai.stage_models = [Stage::Metadata, Stage::Ocr]
+            .map(|stage| archivist_core::StageModelOverride {
+                stage,
+                provider: "secondary".into(),
+                model: format!("test-{stage}"),
+            })
+            .to_vec();
+        let contexts = |settings: &RuntimeSettings| {
+            let text = provider_for_stage(settings, Stage::Metadata, false).unwrap();
+            let vision = provider_for_stage(settings, Stage::Ocr, true).unwrap();
+            let mut request = archivist_ai::prompt_for_doc_type_classify("invoice");
+            text.configure_chat(&mut request);
+            assert_eq!(request.model, "test-metadata");
+            assert_eq!(vision.model, "test-ocr");
+            (request.num_ctx, vision.vision_context())
+        };
+        assert_eq!(contexts(&settings), (Some(65_536), Some(81_920)));
+        let tuning = &mut settings.ai.providers.last_mut().unwrap().tuning;
+        tuning.text_num_ctx = None;
+        tuning.vision_num_ctx = None;
+        assert_eq!(contexts(&settings), (Some(48_000), Some(56_000)));
+        settings.ai.providers.last_mut().unwrap().kind = AiProviderKind::OpenaiCompatible;
+        assert_eq!(contexts(&settings), (None, None));
+    }
+
+    #[test]
     fn provider_for_stage_carries_max_output_tokens_and_structured_output() {
         let mut settings = RuntimeSettings::default();
         settings.ai.ensure_default_providers();
@@ -1097,6 +1120,40 @@ mod tests {
             provider_for_stage(&settings, Stage::Metadata, false).expect("provider resolves");
         assert_eq!(resolved.max_output_tokens, Some(8192));
         assert_eq!(resolved.structured_output, StructuredOutputMode::JsonObject);
+    }
+
+    #[test]
+    fn provider_for_stage_preserves_disable_and_canonicalizes_legacy_model_references() {
+        let mut settings = RuntimeSettings::default();
+        settings.ai.providers = vec![archivist_core::AiProviderSettings::ollama_default()];
+        settings.ai.providers[0].enabled = false;
+        assert!(provider_for_stage(&settings, Stage::Metadata, false).is_err());
+        settings.ai.providers.clear();
+        assert_eq!(
+            provider_for_stage(&settings, Stage::Metadata, false)
+                .unwrap()
+                .name,
+            "ollama"
+        );
+        let mut provider = archivist_core::AiProviderSettings::ollama_default();
+        provider.name = "Büro".into();
+        settings.ai.providers.push(provider.clone());
+        settings
+            .ai
+            .stage_models
+            .push(archivist_core::StageModelOverride {
+                stage: Stage::Metadata,
+                provider: "BÜRO".into(),
+                model: "exact/ID".into(),
+            });
+        assert_eq!(
+            provider_for_stage(&settings, Stage::Metadata, false)
+                .unwrap()
+                .model,
+            "exact/ID"
+        );
+        settings.ai.providers.push(provider);
+        assert!(provider_for_stage(&settings, Stage::Metadata, false).is_err());
     }
 
     #[test]
@@ -1123,5 +1180,14 @@ mod tests {
         assert_eq!(resolved.kind, AiProviderKind::Mineru);
         assert_eq!(resolved.model, "mineru");
         assert_eq!(resolved.base_url, "http://localhost:8001");
+        settings.ai.stage_models.clear();
+        settings.ai.default_provider = "mineru".into();
+        assert_eq!(
+            provider_for_stage(&settings, Stage::Ocr, true)
+                .unwrap()
+                .model,
+            "mineru"
+        );
+        assert!(provider_for_stage(&settings, Stage::Metadata, false).is_err());
     }
 }

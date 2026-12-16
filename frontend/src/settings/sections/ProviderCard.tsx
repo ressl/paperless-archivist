@@ -6,11 +6,12 @@ import { useI18n } from '../../i18n/I18nProvider';
 import { Button, FormField } from '../../lib/ui';
 import { ProviderModelSelect } from './ProviderModelSelect';
 import { TuningDisclosure, type TuningField } from './tuning';
-import { optionalNumber } from './helpers';
 import type { OllamaModelLoadState } from './types';
 
 type Provider = RuntimeSettings['ai']['providers'][number];
-export type ProviderFieldErrors = { name?: string; baseUrl?: string };
+export type RateKey = 'cost_per_1m_input_tokens_usd' | 'cost_per_1m_output_tokens_usd';
+export type RateDrafts = Partial<Record<RateKey, string>>;
+export type ProviderFieldErrors = { name?: string; baseUrl?: string; inputCost?: string; outputCost?: string };
 
 // Every backend provider kind, in menu order; labels come from i18n. (#434)
 const PROVIDER_KINDS: readonly AiProviderKind[] = ['ollama', 'openai', 'anthropic', 'openai_compatible', 'mineru'];
@@ -20,9 +21,12 @@ export function ProviderCard({
   catalog,
   globals,
   ollamaState,
+  savedConnectionName,
   secret,
   onSecretChange,
   onChangeProvider,
+  rates,
+  onRateChange,
   onChangeTuning,
   onResetTuningBlock,
   onRefreshModels,
@@ -35,9 +39,12 @@ export function ProviderCard({
   catalog: ModelCatalogEntry[];
   globals: RuntimeSettings;
   ollamaState?: OllamaModelLoadState;
+  savedConnectionName?: string;
   secret: string;
   onSecretChange: (value: string) => void;
   onChangeProvider: (patch: Partial<Provider>) => void;
+  rates?: RateDrafts;
+  onRateChange: (key: RateKey, value: string) => void;
   onChangeTuning: (patch: Partial<ProviderTuning>) => void;
   onResetTuningBlock: (fields: readonly TuningField[]) => void;
   onRefreshModels: () => void;
@@ -96,7 +103,9 @@ export function ProviderCard({
       <FormField
         label={t('settings.provider.base_url')}
         htmlFor={ids.baseUrl}
-        help={provider.kind === 'mineru' ? t('settings.provider.mineru_base_url_hint') : undefined}
+        help={provider.kind === 'mineru'
+          ? t('settings.provider.mineru_base_url_hint')
+          : provider.enabled && ollamaState?.requiresSave ? t('settings.models.save_first') : undefined}
         error={errors.baseUrl}
         errorId={baseUrlErrorId}
       >
@@ -109,24 +118,22 @@ export function ProviderCard({
           onChange={(event) => onChangeProvider({ base_url: event.target.value })}
         />
       </FormField>
-      <FormField label={t('settings.provider.input_cost')} htmlFor={ids.inputCost}>
+      <FormField label={t('settings.provider.input_cost')} htmlFor={ids.inputCost} error={errors.inputCost}>
         <input
           id={ids.inputCost}
-          type="number"
-          min="0"
-          step="0.01"
-          value={provider.cost_per_1m_input_tokens_usd ?? ''}
-          onChange={(event) => onChangeProvider({ cost_per_1m_input_tokens_usd: optionalNumber(event.target.value) })}
+          type="text"
+          inputMode="decimal"
+          value={rates?.cost_per_1m_input_tokens_usd ?? provider.cost_per_1m_input_tokens_usd ?? ''}
+          onChange={(event) => onRateChange('cost_per_1m_input_tokens_usd', event.target.value)}
         />
       </FormField>
-      <FormField label={t('settings.provider.output_cost')} htmlFor={ids.outputCost}>
+      <FormField label={t('settings.provider.output_cost')} htmlFor={ids.outputCost} error={errors.outputCost}>
         <input
           id={ids.outputCost}
-          type="number"
-          min="0"
-          step="0.01"
-          value={provider.cost_per_1m_output_tokens_usd ?? ''}
-          onChange={(event) => onChangeProvider({ cost_per_1m_output_tokens_usd: optionalNumber(event.target.value) })}
+          type="text"
+          inputMode="decimal"
+          value={rates?.cost_per_1m_output_tokens_usd ?? provider.cost_per_1m_output_tokens_usd ?? ''}
+          onChange={(event) => onRateChange('cost_per_1m_output_tokens_usd', event.target.value)}
         />
       </FormField>
       {provider.kind !== 'mineru' && (
@@ -200,6 +207,7 @@ export function ProviderCard({
       <TuningDisclosure
         provider={provider}
         globals={globals}
+        savedConnectionName={savedConnectionName}
         onChangeTuning={onChangeTuning}
         onResetBlock={onResetTuningBlock}
       />

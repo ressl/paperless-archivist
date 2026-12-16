@@ -134,6 +134,21 @@ describe('<Prompts> unsaved draft navigation guard', () => {
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
   });
 
+  it('clears the discarded draft when both stages have no versions', async () => {
+    prompts = [];
+    const { Prompts } = await import('./Prompts');
+    render(<I18nProvider><Prompts setError={() => undefined} /></I18nProvider>);
+    const draft = await screen.findByRole('textbox', { name: 'Prompt content' });
+    fireEvent.change(draft, { target: { value: 'OCR draft' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Prompt name' }), { target: { value: 'OCR only' } });
+    fireEvent.click(metadataStageButton());
+    fireEvent.click(within(await screen.findByRole('alertdialog')).getByRole('button', { name: 'Discard and switch' }));
+    expect(metadataStageButton()).toHaveAttribute('aria-pressed', 'true');
+    expect(draft).toHaveValue('');
+    expect(screen.getByRole('textbox', { name: 'Prompt name' })).toHaveValue('default');
+    expect(screen.getByRole('button', { name: 'Save New Version' })).toBeDisabled();
+  });
+
   it('does not treat unchecking activate-after-save as an unsaved draft (#435)', async () => {
     const { version } = await renderWorkbench();
     const activate = screen.getByRole('checkbox', {

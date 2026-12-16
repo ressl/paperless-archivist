@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import {
   api,
   type ProviderTestRequest,
@@ -7,6 +7,7 @@ import {
   type RuntimeSettings
 } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
+import { clickOnMount } from '../test/clickOnMount';
 import { axe, toHaveNoViolations } from 'jest-axe';
 
 expect.extend(toHaveNoViolations);
@@ -152,12 +153,18 @@ vi.mock('../api/client', async () => {
     ...actual,
     api: {
       ...actual.api,
+      paperlessCustomFields: vi.fn(async () => ({ items: [], truncated: false })),
       settings: vi.fn(async () => apiState.savedSettings ?? settingsFixture()),
+      aiRuntimeHints: vi.fn(async (provider: string) => ({
+        provider, reachable: true, version: 'test-server-1', loaded_models: []
+      })),
       ollamaModels: vi.fn(async () => ({ provider: 'ollama', models: [] })),
       saveSettings: vi.fn(async (settings: RuntimeSettings) => {
         apiState.savedSettings = settings;
         return settings;
       }),
+      testPaperless: vi.fn(),
+      testNotification: vi.fn(),
       testProvider: vi.fn(async (input: ProviderTestRequest) => ({
         ok: true,
         provider: input.name,
@@ -176,10 +183,336 @@ describe('<SettingsPage> provider draft test', () => {
     cleanup();
     window.localStorage.clear();
     apiState.savedSettings = null;
+    vi.mocked(api.aiRuntimeHints).mockClear();
     testProviderMock.mockClear();
     saveSettingsMock.mockClear();
     ollamaModelsMock.mockReset();
     ollamaModelsMock.mockResolvedValue({ provider: 'ollama', models: [] });
+  });
+
+  it('blocks negative token rates and keeps zero and fractional rates distinct', async () => {
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const provider = within(await screen.findByRole('group', { name: 'draft-provider' }));
+    const input = provider.getByLabelText('Input $/1M tokens');
+    const output = provider.getByLabelText('Output $/1M tokens');
+    const save = screen.getByRole('button', { name: 'Save' });
+    fireEvent.change(input, { target: { value: '-0.1' } });
+    fireEvent.change(output, { target: { value: '-1' } });
+    expect(save).toBeDisabled();
+    expect(input).toHaveAccessibleDescription(/Enter a price/);
+    expect(output).toHaveAccessibleDescription(/Enter a price/);
+    fireEvent.change(input, { target: { value: '0' } });
+    fireEvent.change(output, { target: { value: '0.00001' } });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    const saved = saveSettingsMock.mock.calls[0][0].ai?.providers?.find((p) => p.name === 'draft-provider');
+    expect(saved?.cost_per_1m_input_tokens_usd).toBe(0);
+    expect(saved?.cost_per_1m_output_tokens_usd).toBe(0.00001);
+  });
+
+  it('preserves unfinished prices across sections and only sends parsed amounts or intentional blanks', async () => {
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const provider = within(await screen.findByRole('group', { name: 'draft-provider' }));
+    const rate = provider.getByLabelText('Input $/1M tokens');
+    const budget = screen.getByLabelText('Monthly AI cost budget (USD)');
+    const save = screen.getByRole('button', { name: 'Save' });
+    fireEvent.change(rate, { target: { value: '1e' } });
+    fireEvent.blur(rate);
+    expect(screen.getByText('Unsaved changes')).toBeVisible();
+    fireEvent.change(budget, { target: { value: '1000000001' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Workflow' }));
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Check providers' }));
+    await waitFor(() => expect(rate).toHaveFocus());
+    expect(rate).toHaveValue('1e');
+    fireEvent.change(rate, { target: { value: '0,05' } });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Check budget' }));
+    await waitFor(() => expect(budget).toHaveFocus());
+    expect(budget).toHaveAccessibleDescription(/Enter a positive amount/);
+    fireEvent.change(budget, { target: { value: '10,25' } });
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    const saved = saveSettingsMock.mock.calls[0][0];
+    expect(saved.ai?.providers?.find((p) => p.name === 'draft-provider')?.cost_per_1m_input_tokens_usd).toBe(0.05);
+    expect(saved.ui?.monthly_cost_budget_usd).toBe(10.25);
+    fireEvent.change(budget, { target: { value: '' } });
+    fireEvent.click(save);
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(2));
+    expect(saveSettingsMock.mock.calls[1][0].ui?.monthly_cost_budget_usd).toBeNull();
+  });
+
+  it('reveals a duplicate ID beyond the first page even after filtering, collapsing and changing sections', async () => {
+    const fixture = settingsFixture();
+    const base = fixture.ai.model_catalog[0];
+    fixture.ai.model_catalog.push(...Array.from({ length: 20 }, (_, i) => ({ ...base, model_id: `custom-${i}` })));
+    fixture.ai.model_catalog.push({ ...base, model_id: '  draft-model ' });
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const check = await screen.findByRole('button', { name: 'Check catalog' });
+    const save = screen.getByRole('button', { name: 'Save' });
+    expect(save).toBeDisabled();
+    fireEvent.click(check);
+    const duplicate = await screen.findByRole('textbox', { name: 'Model ID', description: /row 1 / });
+    expect(duplicate).toHaveValue('  draft-model ');
+    expect(duplicate).toHaveFocus();
+    fireEvent.change(duplicate, { target: { value: '' } });
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search models or providers' }), { target: { value: 'invisible' } });
+    expect(duplicate).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText(/Model catalog \(/));
+    fireEvent.click(screen.getByRole('button', { name: 'Workflow' }));
+    expect(save).toBeDisabled();
+    fireEvent.click(check);
+    const invalid = await screen.findByRole('textbox', { name: 'Model ID', description: 'Enter a model ID.' });
+    expect(invalid).toHaveFocus();
+    fireEvent.change(invalid, { target: { value: '  My/Model ' } });
+    fireEvent.blur(invalid);
+    expect(invalid).toHaveValue('My/Model');
+    expect(save).toBeEnabled();
+    fireEvent.click(save);
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    expect(saveSettingsMock.mock.calls[0][0].ai?.model_catalog?.[21]?.model_id).toBe('My/Model');
+  });
+
+  it('sets a stage model independently, clears it on provider change and preserves other mappings', async () => {
+    const fixture = settingsFixture();
+    const apply = { stage: 'apply' as const, provider: 'draft-provider', model: 'legacy' };
+    fixture.ai.stage_models = [apply, { stage: 'ocr', provider: 'draft-provider', model: 'pinned' }];
+    fixture.workflow.enabled_stages = ['ocr'];
+    fixture.ai.providers.push({
+      ...fixture.ai.providers[0], name: 'other', kind: 'openai_compatible', default_text_model: 'other-model'
+    });
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const models = within(await screen.findByRole('group', { name: 'Models by stage' }));
+    expect(models.getByText('Inactive')).toBeVisible();
+    expect(models.getByLabelText('OCR model ID')).toHaveValue('pinned');
+    const metadata = models.getByLabelText('Metadata provider');
+    expect(metadata).toHaveValue('');
+    expect(within(metadata).queryByRole('option', { name: 'ollama-cloud' })).toBeNull();
+    fireEvent.change(metadata, { target: { value: 'draft-provider' } });
+    const input = models.getByLabelText('Metadata model ID');
+    expect(input).toHaveAttribute('placeholder', 'saved-model');
+    fireEvent.change(input, { target: { value: 'custom/local:1' } });
+    fireEvent.change(metadata, { target: { value: 'other' } });
+    expect(input).toHaveValue('');
+    expect(input).toHaveAttribute('placeholder', 'other-model');
+    expect((input as HTMLInputElement).list?.querySelector('[value="draft-model"]')).not.toBeNull();
+    fireEvent.change(input, { target: { value: 'custom/extra:latest' } });
+    fireEvent.change(models.getByLabelText('OCR provider'), { target: { value: '' } });
+    expect(models.queryByLabelText('OCR model ID')).toBeNull();
+    expect(models.getByText('saved-vision')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    const saved = saveSettingsMock.mock.calls[0][0];
+    expect(saved.ai?.stage_models).toEqual([
+      apply, { stage: 'metadata', provider: 'other', model: 'custom/extra:latest' }
+    ]);
+    expect(saved.ai?.default_provider).toBe('draft-provider');
+    expect(saved.workflow?.enabled_stages).toEqual(['ocr']);
+  });
+
+  it('requires a text provider when an enabled metadata step inherits a vision-only default', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.providers.push({ ...fixture.ai.providers[0], name: 'pdf', kind: 'mineru' });
+    fixture.ai.default_provider = 'pdf';
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const models = within(await screen.findByRole('group', { name: 'Models by stage' }));
+    const metadata = models.getByLabelText('Metadata provider');
+    expect(metadata).toHaveAccessibleDescription(/MinerU only supports OCR/);
+    const save = screen.getByRole('button', { name: 'Save' });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Check providers' }));
+    await waitFor(() => expect(metadata).toHaveFocus());
+    fireEvent.change(metadata, { target: { value: 'draft-provider' } });
+    expect(save).toBeEnabled();
+    fireEvent.change(metadata, { target: { value: '' } });
+    expect(save).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Default provider'), { target: { value: 'draft-provider' } });
+    expect(save).toBeEnabled();
+  });
+
+  it('offers MinerU only for OCR and lets the user repair a stale provider without losing the other stage', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.providers.push({ ...fixture.ai.providers[0], name: 'pdf', kind: 'mineru' });
+    fixture.ai.stage_models = [{ stage: 'metadata', provider: 'gone', model: 'obsolete' }];
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const models = within(await screen.findByRole('group', { name: 'Models by stage' }));
+    const metadata = models.getByLabelText('Metadata provider');
+    expect(within(metadata).queryByRole('option', { name: 'pdf' })).toBeNull();
+    expect(metadata).toHaveAttribute('aria-invalid', 'true');
+    expect(metadata).toHaveValue('gone');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.change(models.getByLabelText('OCR provider'), { target: { value: 'pdf' } });
+    expect(models.queryByLabelText('OCR model ID')).toBeNull();
+    fireEvent.change(metadata, { target: { value: 'draft-provider' } });
+    expect(metadata).not.toHaveAttribute('aria-invalid', 'true');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    expect(saveSettingsMock.mock.calls[0][0].ai?.stage_models).toEqual([
+      { stage: 'metadata', provider: 'draft-provider', model: '' },
+      { stage: 'ocr', provider: 'pdf', model: 'mineru' }
+    ]);
+  });
+
+  it('preserves intentional model inheritance on an unrelated save', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.default_text_model = '';
+    fixture.ai.providers.push({
+      ...fixture.ai.providers[0], name: 'other', default_text_model: null, default_vision_model: null, secret_id: null
+    });
+    fixture.ai.stage_models = [{ stage: 'ocr', provider: 'other', model: '' }];
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    await screen.findByRole('group', { name: 'other' });
+    fireEvent.change(screen.getByLabelText('Hourly document limit'), { target: { value: '20' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    const saved = saveSettingsMock.mock.calls[0][0].ai;
+    expect(saved?.default_text_model).toBe('');
+    expect(saved?.providers?.[1]).toMatchObject({ default_text_model: null, default_vision_model: null });
+    expect(saved?.stage_models).toEqual(fixture.ai.stage_models);
+  });
+
+  it('keeps existing stage references and explicit model IDs attached on provider rename', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.providers.push({ ...fixture.ai.providers[0], name: 'other', secret_id: null });
+    fixture.ai.stage_models = [
+      { stage: 'ocr', provider: 'draft-provider', model: 'pinned-vision' },
+      { stage: 'metadata', provider: 'other', model: '' }
+    ];
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const card = await screen.findByRole('group', { name: 'draft-provider' });
+    const name = within(card).getByRole('textbox', { name: 'Name' });
+    fireEvent.change(name, { target: { value: '' } });
+    fireEvent.change(name, { target: { value: 'other' } });
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    fireEvent.change(name, { target: { value: 'renamed' } });
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    const saved = saveSettingsMock.mock.calls[0][0].ai;
+    expect(saved?.default_provider).toBe('renamed');
+    expect(saved?.stage_models).toEqual([
+      { stage: 'ocr', provider: 'renamed', model: 'pinned-vision' },
+      { stage: 'metadata', provider: 'other', model: '' }
+    ]);
+  });
+
+  it('keeps an unavailable default visible so the first enabled provider can be selected as a repair', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.default_provider = 'removed';
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const defaults = within(await screen.findByRole('group', { name: 'AI Defaults' }));
+    const provider = defaults.getByLabelText('Default provider');
+    expect(provider).toHaveValue('removed');
+    expect(screen.getByText('Settings need attention')).toBeVisible();
+    expect(screen.queryByText('All changes saved')).toBeNull();
+    expect(defaults.getByRole('button', { name: 'Test' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Workflow' }));
+    expect(provider).not.toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Check providers' }));
+    await waitFor(() => expect(provider).toHaveFocus());
+    expect(provider).toBeVisible();
+    fireEvent.change(provider, { target: { value: 'draft-provider' } });
+    expect(provider).toHaveValue('draft-provider');
+    expect(screen.queryByRole('button', { name: 'Check providers' })).toBeNull();
+    expect(defaults.getByLabelText('Default text model')).toHaveValue('saved-model');
+    expect(defaults.getByLabelText('Default vision model')).toHaveValue('saved-vision');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
+  });
+
+  it('tests the effective Ollama address and global model even if older provider defaults differ', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.default_provider = 'ollama';
+    fixture.ai.providers[0] = {
+      ...fixture.ai.providers[0], kind: 'ollama', name: 'ollama', base_url: 'http://old:11434',
+      default_text_model: 'provider-model', secret_id: null
+    };
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const defaults = within(await screen.findByRole('group', { name: 'AI Defaults' }));
+    const ollama = within(screen.getByRole('group', { name: 'ollama' }));
+    const url = defaults.getByLabelText('Ollama URL');
+    const endpoint = ollama.getByLabelText('Base URL');
+    fireEvent.change(url, { target: { value: 'http://draft:11434' } });
+    fireEvent.click(defaults.getByRole('button', { name: 'Test' }));
+    await waitFor(() => expect(testProviderMock).toHaveBeenCalledWith(expect.objectContaining({
+      model: 'saved-model', base_url: 'http://draft:11434'
+    })));
+    expect(endpoint).toHaveValue('http://draft:11434');
+    fireEvent.change(endpoint, { target: { value: 'http://new:11434' } });
+    expect(url).toHaveValue('http://new:11434');
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saveSettingsMock).toHaveBeenCalledTimes(1));
+    const saved = saveSettingsMock.mock.calls[0][0].ai;
+    expect(saved?.providers?.[0].base_url).toBe('http://new:11434');
+    expect(saved?.ollama_base_url).toBe('http://new:11434');
+  });
+
+  it.each([
+    ['AI Defaults', 'testProvider', 'Provider connection works'],
+    ['Paperless', 'testPaperless', 'Paperless connection works'],
+    ['Notifications', 'testNotification', 'Notification webhook works']
+  ] as const)('keeps the first %s check active until it completes', async (name, method, success) => {
+    const request = vi.mocked(api[method]);
+    let finish!: () => void;
+    request.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ ok: true, provider: 'draft-provider', model: 'saved-model' });
+    }));
+    const { SettingsPage } = await import('./SettingsPage');
+    const button = await clickOnMount(
+      () => {
+        const group = screen.queryByRole('group', { name });
+        return group && within(group).queryByRole('button', { name: 'Test' });
+      },
+      async () => {
+        render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+        await screen.findByRole('group', { name });
+      }
+    );
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(button).toBeDisabled();
+    await act(async () => finish());
+    expect(await screen.findByText(success)).toBeVisible();
+    expect(button).toBeEnabled();
+  });
+
+  it('does not show successful checks for an obsolete draft after an edit', async () => {
+    let finish!: () => void;
+    testProviderMock.mockImplementationOnce((input) => new Promise((resolve) => {
+      finish = () => resolve({ ok: true, provider: input.name, model: input.model });
+    }));
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const defaults = within(await screen.findByRole('group', { name: 'AI Defaults' }));
+    const card = within(screen.getByRole('group', { name: 'draft-provider' }));
+    const test = defaults.getByRole('button', { name: 'Test' });
+    fireEvent.click(test);
+    expect(test).toBeDisabled();
+    fireEvent.change(card.getByLabelText('Base URL'), { target: { value: 'https://new.example.test' } });
+    await act(async () => finish());
+    expect(defaults.queryByText('Provider connection works')).not.toBeInTheDocument();
+    fireEvent.click(test);
+    expect(await defaults.findByText('Provider connection works')).toBeVisible();
+    fireEvent.change(card.getByLabelText('Name'), { target: { value: 'new-name' } });
+    expect(defaults.queryByText('Provider connection works')).not.toBeInTheDocument();
   });
 
   it('sends the visible unsaved provider, model, tuning, and transient secret', async () => {
@@ -204,7 +537,7 @@ describe('<SettingsPage> provider draft test', () => {
       target: { value: 'transient-draft-secret' }
     });
     fireEvent.click(within(providerCard).getByText('Tuning'));
-    const maxOutput = within(providerCard).getByRole('spinbutton', {
+    const maxOutput = await within(providerCard).findByRole('spinbutton', {
       name: /^Max output tokens \(max_tokens\)/
     });
     fireEvent.change(maxOutput, { target: { value: '777' } });
@@ -503,6 +836,71 @@ describe('<SettingsPage> provider draft test', () => {
     const renamedInput = within(renamed).getByRole('textbox', { name: 'Name' });
     expect(renamedInput).toBe(name);
     expect(renamedInput).toHaveFocus();
+  });
+
+  it('only looks up local runtime hints on demand, using the saved connection after a rename', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.providers[0].kind = 'ollama';
+    apiState.savedSettings = fixture;
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const card = within(await screen.findByRole('group', { name: 'draft-provider' }));
+    const toggle = card.getByText('Tuning');
+    expect(card.queryByText('Worker concurrency')).toBeNull();
+    expect(api.aiRuntimeHints).not.toHaveBeenCalled();
+    fireEvent.change(card.getByRole('textbox', { name: 'Name' }), { target: { value: 'local-rename' } });
+    fireEvent.click(toggle);
+    expect(await card.findByText('test-server-1')).toBeVisible();
+    expect(api.aiRuntimeHints).toHaveBeenCalledWith('draft-provider', { signal: expect.any(AbortSignal) });
+    const signal = vi.mocked(api.aiRuntimeHints).mock.calls[0][1]?.signal;
+    const concurrency = card.getByText('Worker concurrency').closest('label')!.querySelector('input')!;
+    fireEvent.change(concurrency, { target: { value: '6' } });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(signal?.aborted).toBe(true));
+    expect(concurrency.isConnected).toBe(true);
+    fireEvent.change(card.getByRole('textbox', { name: 'Base URL' }), { target: { value: 'http://other.test' } });
+    fireEvent.click(toggle);
+    await waitFor(() => expect(concurrency).toBeVisible());
+    expect(concurrency).toHaveDisplayValue('6');
+    expect(card.queryByText('test-server-1')).toBeNull();
+    expect(api.aiRuntimeHints).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps model discovery on the saved connection and ignores a late list after saving', async () => {
+    const fixture = settingsFixture();
+    fixture.ai.providers[0].kind = 'ollama';
+    apiState.savedSettings = fixture;
+    let finish!: () => void;
+    ollamaModelsMock.mockImplementationOnce((provider) => new Promise((resolve) => {
+      finish = () => resolve({ provider, models: [{ name: 'obsolete-model' }] });
+    }));
+    ollamaModelsMock.mockImplementation(async (provider) => ({
+      provider, models: [{ name: 'fresh-model' }]
+    }));
+    const { SettingsPage } = await import('./SettingsPage');
+    render(<I18nProvider><SettingsPage setError={vi.fn()} /></I18nProvider>);
+    const card = within(await screen.findByRole('group', { name: 'draft-provider' }));
+    const reload = card.getAllByRole('button', { name: 'Reload installed Ollama models' })[0];
+    expect(reload).toBeDisabled();
+    fireEvent.change(card.getByLabelText('Base URL'), { target: { value: 'http://new:11434' } });
+    expect(reload).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const select = within(card.getByLabelText('draft-provider text model'));
+    expect(await select.findByRole('option', { name: /fresh-model/ })).toBeInTheDocument();
+    await act(async () => finish());
+    expect(select.queryByRole('option', { name: /obsolete-model/ })).toBeNull();
+    expect(reload).toBeEnabled();
+    fireEvent.change(card.getByLabelText('Name'), { target: { value: 'renamed' } });
+    fireEvent.click(reload);
+    expect(ollamaModelsMock).toHaveBeenLastCalledWith('draft-provider');
+    await waitFor(() => expect(reload).toBeEnabled());
+    fireEvent.change(card.getByLabelText('Base URL'), { target: { value: 'http://third:11434' } });
+    expect(reload).toBeDisabled();
+    expect(card.getByText('Save the connection to refresh its model list.')).toBeVisible();
+    expect(select.queryByRole('option', { name: /fresh-model/ })).toBeNull();
+    fireEvent.change(card.getByLabelText('Base URL'), { target: { value: 'http://new:11434' } });
+    expect(select.getByRole('option', { name: /fresh-model/ })).toBeVisible();
+    ollamaModelsMock.mockReset();
   });
 
   it('restarts an unaffected in-flight model load when another provider is removed', async () => {

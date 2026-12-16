@@ -113,14 +113,26 @@ legend {
 
 .audit-filters { margin: 0; padding: 16px; border-radius: var(--radius-lg); box-shadow: var(--shadow-sm); }
 .audit-filters > .toolbar { align-self: end; grid-column: 1 / -1; }
+.audit-download { margin-inline-start: auto; }
+.audit-filter-note { grid-column: 1 / -1; margin: 0; }
+.audit-page time { font-variant-numeric: tabular-nums; }
+@container administration (min-width: 931px) {
+  .audit-page .audit-filters { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .audit-filters .form-field:has(#audit-event-types) { grid-column: span 2; }
+}
+@container administration (max-width: 575px) {
+  .audit-filters .audit-download { width: 100%; justify-content: center; }
+}
 .audit-page .actor-type { display: block; font-weight: 400; font-size: 12px; color: var(--muted); }
 .audit-page .data-table td { font-size: 13px; }
 .audit-page .data-table .chip-button { border-radius: 7px; }
+.audit-diff-body th code { overflow-wrap: anywhere; white-space: pre-wrap; }
 .audit-diff-body :is(del, ins) {
   padding: 2px 5px;
   border-radius: 4px;
   font-size: 13px;
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
   text-decoration: none;
 }
 .audit-diff-body del { color: var(--danger); background: var(--danger-soft); }

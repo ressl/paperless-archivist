@@ -248,6 +248,25 @@ async fn settled_failed_intent_is_reprepared_and_skipped_by_the_drain() {
         return;
     };
     let review_id = seed_review(&pool, "pending").await;
+    sqlx::query(
+        r#"update review_items set baseline = '{"archive_identity":"test"}' where id = $1"#,
+    )
+    .bind(review_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        list_pending_review_items_for_autopilot_drain(
+            &pool,
+            "test",
+            &Stage::all_business_stages(),
+            10
+        )
+        .await
+        .unwrap()[0]
+            .id,
+        review_id
+    );
     let first = prepare_apply_intent(&pool, &intent_input(review_id))
         .await
         .expect("prepare");
@@ -259,9 +278,14 @@ async fn settled_failed_intent_is_reprepared_and_skipped_by_the_drain() {
 
     // A terminally failed review is left for a human; the drain must not
     // pick it up every tick.
-    let drainable = list_pending_review_items_for_autopilot_drain(&pool, 10)
-        .await
-        .expect("drain list");
+    let drainable = list_pending_review_items_for_autopilot_drain(
+        &pool,
+        "test",
+        &Stage::all_business_stages(),
+        10,
+    )
+    .await
+    .expect("drain list");
     assert!(drainable.iter().all(|review| review.id != review_id));
 
     // Unsettled: still blocked.

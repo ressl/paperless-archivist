@@ -3,6 +3,7 @@ import { axe, toHaveNoViolations } from 'jest-axe';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, type ChatStreamHandlers, type DocumentChatMessage } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
+import { UnsavedChangesProvider } from '../lib/unsavedChanges';
 
 expect.extend(toHaveNoViolations);
 
@@ -45,7 +46,9 @@ async function renderChat() {
   const setError = vi.fn();
   const view = render(
     <I18nProvider>
-      <DocumentChat setError={setError} />
+      <UnsavedChangesProvider>
+        <DocumentChat setError={setError} />
+      </UnsavedChangesProvider>
     </I18nProvider>
   );
   return { setError, view };
@@ -139,6 +142,99 @@ describe('<DocumentChat> streaming, sources and session management (#449)', () =
     await waitFor(() => expect(screen.queryByTitle('Session A')).not.toBeInTheDocument());
     expect(api.deleteChatSession).toHaveBeenCalledWith('session-a');
     await waitFor(() => expect(api.chatMessages).toHaveBeenLastCalledWith('session-b', expect.anything()));
+  });
+
+  it('keeps unsent text and document selection with each conversation until the tab is left', async () => {
+    await renderChat();
+    await screen.findByTitle('Session A');
+    const question = screen.getByRole('textbox', { name: 'Question' });
+    const scope = screen.getByRole('textbox', { name: 'Document IDs' });
+    fireEvent.change(question, { target: { value: 'Invoice A' } });
+    fireEvent.change(scope, { target: { value: '42' } });
+    fireEvent.click(screen.getByTitle('Session B'));
+    expect(question).toHaveValue('');
+    expect(scope).toHaveValue('');
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+    fireEvent.change(question, { target: { value: 'Invoice B' } });
+    fireEvent.change(scope, { target: { value: '8, 9' } });
+    fireEvent.click(screen.getByTitle('Session A'));
+    expect(question).toHaveValue('Invoice A');
+    expect(scope).toHaveValue('42');
+    fireEvent.change(question, { target: { value: '' } });
+    fireEvent.click(screen.getByTitle('Session B'));
+    expect(question).toHaveValue('Invoice B');
+    expect(scope).toHaveValue('8, 9');
+    fireEvent.change(question, { target: { value: '' } });
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+  });
+
+  it('restores a failed question to its original conversation after a session switch', async () => {
+    let fail!: (err: Error) => void;
+    vi.mocked(api.streamChatMessage).mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await renderChat();
+    await screen.findByTitle('Session A');
+    const question = screen.getByRole('textbox', { name: 'Question' });
+    fireEvent.change(question, { target: { value: 'Retry the invoice question' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }));
+    fireEvent.click(screen.getByTitle('Session B'));
+    await act(async () => fail(new Error('provider unavailable')));
+    expect(question).toHaveValue('');
+    fireEvent.click(screen.getByTitle('Session A'));
+    expect(question).toHaveValue('Retry the invoice question');
+  });
+
+  it('retains the Inventory draft when visiting a saved session before the first send', async () => {
+    window.history.replaceState(null, '', '/chat?documents=42,7');
+    await renderChat();
+    await screen.findByTitle('Session A');
+    const question = screen.getByRole('textbox', { name: 'Question' });
+    const scope = screen.getByRole('textbox', { name: 'Document IDs' });
+    fireEvent.change(question, { target: { value: 'Compare the dates' } });
+    fireEvent.click(screen.getByTitle('Session A'));
+    expect(scope).toHaveValue('');
+    expect(question).toHaveValue('');
+    fireEvent.click(screen.getByRole('button', { name: /Draft/ }));
+    expect(scope).toHaveValue('42, 7');
+    expect(question).toHaveValue('Compare the dates');
+    expect(api.createChatSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps invalid document filters visible for correction and never submits them as global searches', async () => {
+    window.history.replaceState(null, '', '/chat?documents=12,not-an-id');
+    await renderChat();
+    await screen.findByTitle('Session A');
+    const input = screen.getByRole('textbox', { name: 'Document IDs' });
+    expect(input).toHaveValue('12,not-an-id');
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAccessibleDescription(/50/);
+    fireEvent.change(screen.getByRole('textbox', { name: 'Question' }), { target: { value: 'Which invoice?' } });
+    expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+    fireEvent.submit(input.closest('form')!);
+    expect(api.createChatSession).not.toHaveBeenCalled();
+    expect(api.streamChatMessage).not.toHaveBeenCalled();
+    fireEvent.change(input, { target: { value: '12, 98' } });
+    expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+    expect(input).toHaveAccessibleDescription(/#12, #98/);
+    expect(api.chatMessages).not.toHaveBeenCalled();
+  });
+
+  it('validates question length by Unicode code points before creating a conversation', async () => {
+    window.history.replaceState(null, '', '/chat?documents=12');
+    await renderChat();
+    await screen.findByTitle('Session A');
+    const input = screen.getByRole('textbox', { name: 'Question' });
+    for (const value of ['  a?  ', '📝📝', 'a'.repeat(4001)]) {
+      fireEvent.change(input, { target: { value } });
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled();
+      fireEvent.submit(input.closest('form')!);
+    }
+    expect(api.createChatSession).not.toHaveBeenCalled();
+    expect(api.streamChatMessage).not.toHaveBeenCalled();
+    for (const value of ['📝📝?', '📝'.repeat(4000)]) {
+      fireEvent.change(input, { target: { value } });
+      expect(screen.getByRole('button', { name: 'Send' })).toBeEnabled();
+    }
   });
 
   it('starts a fresh chat scoped to documents handed over from the Inventory', async () => {

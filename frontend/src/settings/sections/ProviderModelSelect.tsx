@@ -29,6 +29,7 @@ const recommendationProfile = (hardwareRecommendations as HardwareRecommendation
 
 export function ProviderModelSelect({
   capability,
+  label,
   allowEmpty = false,
   provider,
   value,
@@ -38,6 +39,7 @@ export function ProviderModelSelect({
   onRefresh
 }: {
   capability: ModelCapability;
+  label?: string;
   allowEmpty?: boolean;
   provider: ModelProviderDescriptor;
   value: string;
@@ -64,6 +66,10 @@ export function ProviderModelSelect({
     : catalogModelOptions(provider, capability, value, catalog ?? [], syncedModels, t);
   const liveNames = syncedModels?.map((model) => model.name) ?? [];
   const currentIsMissing = Boolean(value) && hasReliableList && !liveNames.some((name) => name === value);
+  const refreshLabel = t(usesInstalledModels ? 'settings.ollama.reload_models' : 'settings.models.refresh');
+  const modelLabel = label ?? t(capability === 'vision' ? 'settings.models.named_vision' : 'settings.models.named_text', {
+    provider: provider.name
+  });
 
   return (
     <div className="model-select-block">
@@ -71,11 +77,14 @@ export function ProviderModelSelect({
         <select
           value={value}
           title={options.find((option) => option.value === value)?.label ?? value}
-          aria-label={`${provider.name} ${capability} model`}
+          aria-label={modelLabel}
           onChange={(event) => onChange(event.target.value)}
         >
           {allowEmpty && <option value="">{t('generic.none')}</option>}
-          {options.filter((option) => !allowEmpty || option.value).map((option) => (
+          {!allowEmpty && !value && (
+            <option value="">{options.find((option) => !option.value)?.label ?? t('settings.stage_models.default')}</option>
+          )}
+          {options.filter((option) => option.value).map((option) => (
             <option key={option.value || option.label} value={option.value} disabled={!option.value}>
               {option.label}
             </option>
@@ -84,39 +93,41 @@ export function ProviderModelSelect({
         {usesInstalledModels && <HardwareRecommendationInfo />}
         <button
           className="icon-button"
-          title={t('settings.ollama.reload_models')}
-          aria-label={t('settings.ollama.reload_models')}
+          title={ollamaState?.requiresSave ? t('settings.models.save_first') : refreshLabel}
+          aria-label={refreshLabel}
           type="button"
-          disabled={ollamaState?.loading}
+          disabled={ollamaState?.loading || ollamaState?.requiresSave}
           onClick={onRefresh}
         >
           <RefreshCw size={16} />
         </button>
       </div>
-      <OllamaModelStatus state={ollamaState} currentIsMissing={currentIsMissing} />
+      <ModelListStatus state={ollamaState} local={usesInstalledModels} currentIsMissing={currentIsMissing} />
     </div>
   );
 }
 
-function OllamaModelStatus({
+function ModelListStatus({
   state,
+  local,
   currentIsMissing
 }: {
   state?: OllamaModelLoadState;
+  local: boolean;
   currentIsMissing: boolean;
 }) {
   const { t } = useI18n();
   if (state?.loading) {
-    return <p className="field-hint">{t('settings.ollama.loading')}</p>;
+    return <p className="field-hint">{t(local ? 'settings.ollama.loading' : 'settings.models.loading')}</p>;
   }
   if (state?.error) {
     return <p className="field-hint error">{state.error}</p>;
   }
   if (state?.loaded && state.models.length === 0) {
-    return <p className="field-hint warning">{t('settings.ollama.no_models')}</p>;
+    return <p className="field-hint warning">{t(local ? 'settings.ollama.no_models' : 'settings.models.none')}</p>;
   }
   if (currentIsMissing) {
-    return <p className="field-hint warning">{t('settings.ollama.model_missing')}</p>;
+    return <p className="field-hint warning">{t(local ? 'settings.ollama.model_missing' : 'settings.models.missing')}</p>;
   }
   return null;
 }

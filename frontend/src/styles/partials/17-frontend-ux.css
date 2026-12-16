@@ -10,6 +10,7 @@
   inset: 0;
   z-index: 80;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: center;
   padding: var(--space-4);
 }
@@ -24,6 +25,8 @@
 .confirm-dialog {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
   gap: var(--space-3);
   width: min(480px, 100%);
   max-height: calc(100vh - 2 * var(--space-4));
@@ -35,6 +38,23 @@
   border-radius: var(--radius-lg);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
+}
+
+.confirm-dialog-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-body[tabindex="0"] {
+  border-bottom: 1px solid var(--line);
+}
+
+.confirm-dialog header svg {
+  flex-shrink: 0;
 }
 
 .confirm-dialog header {
@@ -66,6 +86,70 @@
   font-size: var(--font-size-sm);
 }
 
+.workflow-preview {
+  display: grid;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.workflow-preview dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.workflow-preview dl > div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: end;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.workflow-preview dd {
+  margin: 0;
+  color: var(--ink);
+  font-size: var(--font-size-lg);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.workflow-preview-retry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.retention-preview {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.retention-preview dl {
+  margin: var(--space-1) 0;
+  border-block: 1px solid var(--line);
+}
+
+.retention-preview dl > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-block: var(--space-1);
+}
+
+.retention-preview dd {
+  margin: 0;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+
 .confirm-dialog-actions {
   display: flex;
   flex-wrap: wrap;
@@ -77,6 +161,29 @@
 .confirm-dialog .danger-button {
   border-color: var(--danger-solid);
   background: var(--danger-solid);
+}
+
+@media (max-width: 430px), (max-height: 540px) {
+  .confirm-dialog {
+    padding: var(--space-4);
+  }
+
+  .confirm-dialog-actions {
+    margin-top: 0;
+  }
+
+  .confirm-dialog-actions button {
+    flex: 1 1 0;
+    padding-inline: var(--space-2);
+  }
+
+  .workflow-preview dl > div {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding-block: var(--space-1);
+  }
 }
 
 .state-block {
@@ -145,15 +252,45 @@
 }
 
 .settings-validation-summary {
-  flex-basis: 100%;
-  max-height: 20dvh;
-  overflow-y: auto;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  padding: 12px 14px;
+  overflow-wrap: anywhere;
 }
+
+.settings-validation-summary ul { margin: 6px 0 0; padding-left: 18px; font-weight: 500; }
+.settings-save-bar .check-settings { color: var(--danger); border-color: var(--danger-border); }
 
 .settings-save-state {
   display: inline-flex;
   align-items: center;
   min-height: 24px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@container settings (max-width: 560px) {
+  .toolbar.settings-save-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    gap: 6px;
+    padding: 8px 10px max(8px, env(safe-area-inset-bottom));
+  }
+
+  .settings-save-bar:has(.check-settings) .settings-save-state {
+    grid-column: 1 / -1;
+  }
+
+  .settings-save-bar button {
+    align-self: stretch;
+    gap: 4px;
+    padding-inline: 6px;
+  }
+
+  .settings-body [aria-invalid=true] {
+    scroll-margin-bottom: min(210px, 40dvh);
+  }
 }
 
 .row-actions button[aria-busy='true'] {

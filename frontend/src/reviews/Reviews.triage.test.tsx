@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe, toHaveNoViolations } from 'jest-axe';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { api, type ReviewItem } from '../api/client';
+import { ApiError, api, type ReviewItem } from '../api/client';
 import { I18nProvider } from '../i18n/I18nProvider';
 import { isTypingTarget } from './ReviewTriage';
 
@@ -28,6 +28,7 @@ vi.mock('../api/client', async () => {
       })),
       paperlessDocumentTypes: vi.fn(async () => ({ items: [{ id: 5, name: 'Invoice' }], truncated: false })),
       reviewRetryOptions: vi.fn(async () => ({
+        metadata_enabled: true,
         providers: [
           { name: 'ollama', default_model: 'qwen3:8b' },
           { name: 'cloud', default_model: 'gpt-large' }
@@ -145,33 +146,43 @@ describe('<Reviews> triage features', () => {
     fireEvent.keyDown(window, { key: 'j' });
     expect(document.activeElement).toBe(card(101));
     expect(card(101)).toHaveAttribute('aria-current', 'true');
-    fireEvent.keyDown(window, { key: 'j' });
+    fireEvent.keyDown(window, { key: 'j', repeat: true });
     expect(document.activeElement).toBe(card(102));
     fireEvent.keyDown(window, { key: 'k' });
     expect(document.activeElement).toBe(card(101));
 
-    // Typing in the select must not trigger shortcuts.
+    // Enter an editable review before settling it. Once a decision is
+    // pending the field is disabled, then the card leaves the queue.
     const combo = within(card(101)).getByRole('combobox', { name: 'Edit Correspondent' });
-    combo.focus();
+    fireEvent.keyDown(card(101), { key: 'e' });
+    expect(document.activeElement).toBe(combo);
+
+    // Typing in the select must not trigger shortcuts.
     fireEvent.keyDown(combo, { key: 'a' });
     fireEvent.keyDown(combo, { key: 'r' });
     expect(api.approveReview).not.toHaveBeenCalled();
     expect(api.rejectReview).not.toHaveBeenCalled();
 
-    // Modifier combinations pass through.
+    // Modifiers, composition and held keys must not submit a decision.
     card(101).focus();
     fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'r', isComposing: true });
+    fireEvent.keyDown(window, { key: 'a', repeat: true });
+    fireEvent.keyDown(window, { key: 'r', repeat: true });
     expect(api.approveReview).not.toHaveBeenCalled();
+    expect(api.rejectReview).not.toHaveBeenCalled();
 
+    vi.mocked(api.reviews)
+      .mockResolvedValueOnce({ items: [items[1]], total: 1, has_more: false })
+      .mockResolvedValueOnce({ items: [], total: 0, has_more: false });
     fireEvent.keyDown(card(101), { key: 'a' });
     await waitFor(() => expect(api.approveReview).toHaveBeenCalledWith('r-1'));
+    await waitFor(() => expect(screen.queryByText('Document 101')).toBeNull());
     fireEvent.keyDown(window, { key: 'j' });
+    expect(document.activeElement).toBe(card(102));
     fireEvent.keyDown(window, { key: 'r' });
     await waitFor(() => expect(api.rejectReview).toHaveBeenCalledWith('r-2'));
-
-    // e moves focus into the current card's edit field.
-    fireEvent.keyDown(window, { key: 'e' });
-    expect(document.activeElement).toBe(within(card(102)).getByRole('combobox', { name: 'Edit Correspondent' }));
+    await waitFor(() => expect(screen.queryByText('Document 102')).toBeNull());
   });
 
   it('opens an accessible shortcut help with ? and closes it with Escape (#445)', async () => {
@@ -192,13 +203,108 @@ describe('<Reviews> triage features', () => {
     expect(container.querySelector('.page')).not.toBeNull();
   });
 
+  it('keeps pending reviews when metadata processing is disabled', async () => {
+    vi.mocked(api.reviewRetryOptions).mockResolvedValueOnce({
+      metadata_enabled: false, providers: [], default_provider: 'ollama', prompts: []
+    });
+    await renderReviews();
+    fireEvent.click(within(card(101)).getByRole('button', { name: /Retry with/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Retry with another model or prompt' }));
+    expect(await dialog.findByText(/metadata processing is disabled/i)).toBeVisible();
+    expect(dialog.getByRole('button', { name: /Queue retry/ })).toBeDisabled();
+    expect(dialog.getByRole('combobox', { name: 'Provider' })).toBeDisabled();
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    expect(api.retryReview).not.toHaveBeenCalled();
+    expect(card(101)).toBeInTheDocument();
+  });
+
+  it('requires a usable text provider even when the configured default is OCR-only', async () => {
+    vi.mocked(api.reviewRetryOptions).mockResolvedValueOnce({
+      metadata_enabled: true,
+      providers: [{ name: 'ollama', default_model: 'qwen3:8b' }],
+      default_provider: 'mineru',
+      prompts: []
+    });
+    await renderReviews();
+    fireEvent.click(within(card(101)).getByRole('button', { name: /Retry with/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Retry with another model or prompt' }));
+    const provider = dialog.getByRole('combobox', { name: 'Provider' });
+    const submit = dialog.getByRole('button', { name: /Queue retry/ });
+    expect(await dialog.findByText(/Select an enabled text provider/)).toBeVisible();
+    expect(provider).toHaveAccessibleDescription(/Select an enabled text provider/);
+    expect(submit).toBeDisabled();
+    fireEvent.change(provider, { target: { value: 'ollama' } });
+    expect(submit).toBeEnabled();
+    expect(dialog.queryByRole('alert')).toBeNull();
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.retryReview).toHaveBeenCalledWith('r-1', {
+      provider_name: 'ollama', model: null, prompt_id: null
+    }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  });
+
+  it('keeps a model on its original provider when that provider disappears during submission', async () => {
+    let reject!: (error: Error) => void;
+    vi.mocked(api.retryReview).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    await renderReviews();
+    fireEvent.click(within(card(101)).getByRole('button', { name: /Retry with/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Retry with another model or prompt' }));
+    const provider = dialog.getByRole('combobox', { name: 'Provider' });
+    const model = dialog.getByRole('textbox', { name: 'Model' });
+    await waitFor(() => expect(model).toBeEnabled());
+    fireEvent.change(model, { target: { value: 'local-only' } });
+    vi.mocked(api.reviewRetryOptions).mockResolvedValueOnce({
+      metadata_enabled: true,
+      providers: [{ name: 'cloud', default_model: 'gpt-large' }],
+      default_provider: 'cloud',
+      prompts: []
+    });
+    fireEvent.click(dialog.getByRole('button', { name: /Queue retry/ }));
+    expect(api.retryReview).toHaveBeenCalledWith('r-1', {
+      provider_name: 'ollama', model: 'local-only', prompt_id: null
+    });
+    expect(dialog.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('dialog')).toBeVisible();
+    reject(new ApiError('Provider disabled', 400));
+    expect(await dialog.findByText(/Select an enabled text provider/)).toBeVisible();
+    expect(provider).toHaveValue('ollama');
+    expect(within(provider).getByRole('option', { name: 'ollama' })).toBeDisabled();
+    expect(dialog.getByRole('button', { name: /Queue retry/ })).toBeDisabled();
+    fireEvent.change(provider, { target: { value: '' } });
+    expect(model).toHaveValue('');
+    expect(model).toHaveAttribute('placeholder', 'gpt-large');
+    expect(dialog.getByRole('button', { name: /Queue retry/ })).toBeEnabled();
+    expect(api.retryReview).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloads the current options if the stage is disabled while the retry dialog is open', async () => {
+    const { setSuccess } = await renderReviews();
+    fireEvent.click(within(card(101)).getByRole('button', { name: /Retry with/ }));
+    const dialog = within(await screen.findByRole('dialog', { name: 'Retry with another model or prompt' }));
+    const submit = dialog.getByRole('button', { name: /Queue retry/ });
+    await waitFor(() => expect(submit).toBeEnabled());
+    vi.mocked(api.retryReview).mockRejectedValueOnce(new ApiError('Workflow changed', 409));
+    vi.mocked(api.reviewRetryOptions).mockResolvedValueOnce({
+      metadata_enabled: false, providers: [], default_provider: 'ollama', prompts: []
+    });
+    fireEvent.click(submit);
+    expect(await dialog.findByText(/metadata processing is disabled/i)).toBeVisible();
+    expect(submit).toBeDisabled();
+    expect(api.reviewRetryOptions).toHaveBeenCalledTimes(2);
+    expect(api.retryReview).toHaveBeenCalledTimes(1);
+    expect(setSuccess).not.toHaveBeenCalled();
+  });
+
   it('retries a metadata review with the chosen provider, model and prompt version (#445)', async () => {
     const { setSuccess } = await renderReviews();
     fireEvent.click(within(card(101)).getByRole('button', { name: /Retry with/ }));
     const dialog = await screen.findByRole('dialog', { name: 'Retry with another model or prompt' });
     const provider = within(dialog).getByRole('combobox', { name: 'Provider' });
     await waitFor(() => expect(within(provider).getByRole('option', { name: 'cloud' })).toBeInTheDocument());
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Model' }), { target: { value: 'old-model' } });
     fireEvent.change(provider, { target: { value: 'cloud' } });
+    expect(within(dialog).getByRole('textbox', { name: 'Model' })).toHaveValue('');
     expect(within(dialog).getByRole('textbox', { name: 'Model' })).toHaveAttribute('placeholder', 'gpt-large');
     fireEvent.change(within(dialog).getByRole('textbox', { name: 'Model' }), { target: { value: ' gpt-x ' } });
     fireEvent.change(within(dialog).getByRole('combobox', { name: 'Prompt version' }), { target: { value: 'p-1' } });

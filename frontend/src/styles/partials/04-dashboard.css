@@ -752,6 +752,7 @@
 
 .timeline-entry strong {
   display: block;
+  overflow-wrap: anywhere;
   color: var(--ink);
   font-size: 13px;
 }

@@ -6,10 +6,15 @@
 //!
 //! Run locally with `DATABASE_URL=postgres://... cargo test -p archivist-db -- --ignored`.
 
-use archivist_core::{Role, Timestamp};
+use archivist_core::{
+    PaperlessCustomField, PaperlessDocumentSummary, PaperlessNamedEntity, PaperlessTag, Role,
+    Timestamp,
+};
 use archivist_db::{
-    DbPool, InventoryUpsert, connect, create_session, create_user_with_roles, find_session,
-    migrate, upsert_inventory_item, upsert_paperless_custom_field, upsert_paperless_named_entity,
+    CatalogScan, DbPool, InventoryUpsert, connect, create_session, create_user_with_roles,
+    find_session, migrate, ordered_inventory_documents, paperless_sync_cursor,
+    publish_trigger_scan, trigger_cursor, update_paperless_sync_cursor, upsert_inventory_batch,
+    upsert_inventory_item, upsert_paperless_custom_field, upsert_paperless_named_entity,
     upsert_paperless_tag,
 };
 use sqlx::{Executor, Row};
@@ -86,6 +91,348 @@ async fn apply_inventory(pool: &DbPool, item: &InventoryUpsert) {
         .await
         .expect("upsert inventory item");
     tx.commit().await.expect("commit");
+}
+
+fn catalog_tag(id: i32, name: &str) -> PaperlessTag {
+    PaperlessTag {
+        id,
+        name: name.into(),
+        color: None,
+        slug: None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn each_consumer_rechecks_renamed_tags_even_after_the_other_has_refreshed()
+-> anyhow::Result<()> {
+    let (_guard, pool) = fresh_pool().await.expect("disposable database");
+    let mut settings = archivist_db::get_runtime_settings(&pool).await?;
+    let key = uuid::Uuid::now_v7().to_string();
+    settings.paperless.active_archive = key.clone();
+    settings.paperless.base_url = "https://test.invalid/archive".into();
+    let start = Timestamp::now();
+    let original = [catalog_tag(4, "Inbox"), catalog_tag(9, "Paid")];
+    let renamed = [catalog_tag(4, "File"), catalog_tag(9, "Paid")];
+    // A pre-upgrade cursor has no record of what tags meant.
+    sqlx::query(
+        "insert into paperless_sync_state (archive_name, last_delta_cursor) values ($1, $2)",
+    )
+    .bind(&key)
+    .bind(start)
+    .execute(&pool)
+    .await?;
+    let api = paperless_sync_cursor(&pool, &settings, &original).await?;
+    assert!(api.since.is_none());
+    let mut tx = pool.begin().await?;
+    update_paperless_sync_cursor(&mut tx, &key, "full_initial", start, &api).await?;
+    tx.commit().await?;
+    let worker = trigger_cursor(&pool, &key, &settings, &original).await?;
+    assert!(worker.since.is_none());
+    publish_trigger_scan(&pool, &key, start, &[], &worker).await?;
+    let reordered = [
+        catalog_tag(9, "Paid"),
+        catalog_tag(4, "Inbox"),
+        catalog_tag(10, "New"),
+    ];
+    assert!(
+        paperless_sync_cursor(&pool, &settings, &reordered)
+            .await?
+            .since
+            .is_some()
+    );
+    assert!(
+        trigger_cursor(&pool, &key, &settings, &reordered)
+            .await?
+            .since
+            .is_some()
+    );
+    assert!(
+        paperless_sync_cursor(&pool, &settings, &original[..1])
+            .await?
+            .since
+            .is_none()
+    );
+    let changed = paperless_sync_cursor(&pool, &settings, &renamed).await?;
+    assert!(changed.since.is_none());
+    let mut tx = pool.begin().await?;
+    update_paperless_sync_cursor(
+        &mut tx,
+        &key,
+        "full_initial",
+        start + Duration::minutes(1),
+        &changed,
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(
+        paperless_sync_cursor(&pool, &settings, &renamed)
+            .await?
+            .since
+            .is_some()
+    );
+    assert!(
+        trigger_cursor(&pool, &key, &settings, &renamed)
+            .await?
+            .since
+            .is_none()
+    );
+    settings.workflow.tags.trigger_process = "File".into();
+    assert!(
+        paperless_sync_cursor(&pool, &settings, &renamed)
+            .await?
+            .since
+            .is_none()
+    );
+    assert!(
+        trigger_cursor(&pool, &key, &settings, &original)
+            .await?
+            .since
+            .is_none()
+    );
+    settings.workflow.tags.trigger_process = "ai-process".into();
+    settings.paperless.base_url = "https://test.invalid/another".into();
+    assert!(
+        paperless_sync_cursor(&pool, &settings, &renamed)
+            .await?
+            .since
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn a_late_catalog_entry_repairs_an_unresolved_id_after_empty_deltas() -> anyhow::Result<()> {
+    let (_guard, pool) = fresh_pool().await.expect("disposable database");
+    let settings = archivist_db::get_runtime_settings(&pool).await?;
+    let key = uuid::Uuid::now_v7().to_string();
+    let start = Timestamp::now();
+    let tags = [catalog_tag(1, "old")];
+    let mut worker = trigger_cursor(&pool, &key, &settings, &tags).await?;
+    let document = serde_json::from_value(serde_json::json!({"id": 42, "tags": [1, 300]}))?;
+    worker.observe_documents(&[document]);
+    publish_trigger_scan(&pool, &key, start, &[], &worker).await?;
+    let next = trigger_cursor(&pool, &key, &settings, &tags).await?;
+    assert!(next.since.is_some());
+    publish_trigger_scan(&pool, &key, start + Duration::minutes(1), &[], &next).await?;
+    let recovered = [catalog_tag(1, "old"), catalog_tag(300, "ai-ocr")];
+    assert!(
+        trigger_cursor(&pool, &key, &settings, &recovered)
+            .await?
+            .since
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn bulk_inventory_preserves_duplicate_order_and_per_document_status() -> anyhow::Result<()> {
+    let (_guard, pool) = fresh_pool().await.expect("disposable database");
+    let tags = archivist_db::get_runtime_settings(&pool)
+        .await?
+        .workflow
+        .tags;
+    let literal = r#"Müller, "A" {2} \ Archiv"#;
+    let names = [
+        (1, tags.completion_processed.as_str()),
+        (2, tags.completion_metadata.as_str()),
+        (3, literal),
+    ]
+    .into_iter()
+    .collect();
+    let document = |id, title: &str, ids| PaperlessDocumentSummary {
+        id,
+        title: Some(title.into()),
+        created: Some("2024-02-29".into()),
+        modified: Some("2026-05-03T08:24:21.123456+01:00".into()),
+        content: None,
+        tags: ids,
+        correspondent: None,
+        document_type: Some(3),
+        original_file_name: None,
+    };
+    apply_inventory(&pool, &inventory_item()).await;
+    pool.execute("update document_inventory set ocr_status='rejected', metadata_status='skipped'")
+        .await?;
+    let mut old = document(42, "stale", vec![]);
+    old.modified = Some("2026-05-03T07:24:21.123455Z".into());
+    let mut docs = vec![
+        document(43, "other", vec![1]),
+        document(42, "first", vec![2]),
+        document(42, "latest", vec![1, 3]),
+        old,
+        document(41, "empty", vec![]),
+    ];
+    let size = i32::try_from(archivist_db::INVENTORY_SYNC_BATCH_SIZE)?;
+    docs.extend((1..=size).rev().map(|i| document(100 + i, "tail", vec![])));
+    let ordered = ordered_inventory_documents(&docs);
+    let mut tx = pool.begin().await?;
+    upsert_inventory_batch(&mut tx, &[], &names, &tags).await?;
+    upsert_inventory_batch(&mut tx, &ordered, &names, &tags).await?;
+    tx.commit().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from document_inventory")
+            .fetch_one(&pool)
+            .await?,
+        i64::from(size) + 3
+    );
+    let result = sqlx::query(
+        "select title, current_tags, ocr_status, metadata_status, complete,
+                document_date::text as date, correspondent_id, document_type_id
+         from document_inventory where paperless_document_id = 42",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(result.get::<String, _>("title"), "latest");
+    assert_eq!(
+        result.get::<Vec<String>, _>("current_tags"),
+        [tags.completion_processed.as_str(), literal]
+    );
+    assert_eq!(result.get::<String, _>("ocr_status"), "rejected");
+    assert_eq!(result.get::<String, _>("metadata_status"), "succeeded");
+    assert!(result.get::<bool, _>("complete"));
+    assert_eq!(result.get::<String, _>("date"), "2024-02-29");
+    assert_eq!(result.get::<Option<i32>, _>("correspondent_id"), None);
+    assert_eq!(result.get::<i32, _>("document_type_id"), 3);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "select ocr_status from document_inventory where paperless_document_id in (41, 43)
+         order by paperless_document_id"
+        )
+        .fetch_all(&pool)
+        .await?,
+        ["unknown", "succeeded"]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn catalog_refresh_retires_deleted_ids_and_distinguishes_unavailable_from_empty()
+-> anyhow::Result<()> {
+    let (_guard, pool) = fresh_pool().await.expect("disposable database");
+    let settings = archivist_db::get_runtime_settings(&pool).await?;
+    let tags = [PaperlessTag {
+        id: 1,
+        name: settings.workflow.tags.trigger_process.to_uppercase(),
+        color: None,
+        slug: None,
+    }];
+    let names = [
+        PaperlessNamedEntity {
+            id: 3,
+            name: "First".into(),
+        },
+        PaperlessNamedEntity {
+            id: 4,
+            name: "Second".into(),
+        },
+    ];
+    let fields = [PaperlessCustomField {
+        id: 8,
+        name: "Amount".into(),
+        data_type: Some("monetary".into()),
+    }];
+    let mut previous = None;
+    for _ in 0..2 {
+        let scan = CatalogScan::begin(&pool, &settings).await?;
+        let mut tx = pool.begin().await?;
+        assert!(
+            scan.publish(&mut tx, &tags, &names, &names, Some(&fields))
+                .await?
+        );
+        tx.commit().await?;
+        let versions = [
+            row_version(&pool, "paperless_tags", "id", 1).await,
+            row_version(&pool, "paperless_correspondents", "id", 3).await,
+            row_version(&pool, "paperless_document_types", "id", 4).await,
+            row_version(&pool, "paperless_custom_fields", "id", 8).await,
+        ];
+        if let Some(old) = previous {
+            assert_eq!(old, versions);
+        }
+        previous = Some(versions);
+    }
+    assert!(
+        sqlx::query_scalar::<_, bool>("select is_workflow from paperless_tags where id = 1")
+            .fetch_one(&pool)
+            .await?
+    );
+    let scan = CatalogScan::begin(&pool, &settings).await?;
+    let mut tx = pool.begin().await?;
+    let changed = [PaperlessNamedEntity {
+        id: 3,
+        name: "Renamed".into(),
+    }];
+    assert!(
+        scan.publish(&mut tx, &[], &changed, &names[1..], None)
+            .await?
+    );
+    tx.commit().await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from paperless_tags")
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("select name from paperless_correspondents")
+            .fetch_all(&pool)
+            .await?,
+        ["Renamed"]
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>("select id from paperless_document_types")
+            .fetch_all(&pool)
+            .await?,
+        [4]
+    );
+    assert_eq!(archivist_db::list_custom_fields(&pool).await?[0].id, 8);
+    let empty = CatalogScan::begin(&pool, &settings).await?;
+    let mut tx = pool.begin().await?;
+    assert!(empty.publish(&mut tx, &[], &[], &[], Some(&[])).await?);
+    tx.commit().await?;
+    assert!(archivist_db::list_custom_fields(&pool).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn catalog_refresh_fences_old_responses_and_rolls_back_publication() -> anyhow::Result<()> {
+    let (_guard, pool) = fresh_pool().await.expect("disposable database");
+    let settings = archivist_db::get_runtime_settings(&pool).await?;
+    let first = CatalogScan::begin(&pool, &settings).await?;
+    let second = CatalogScan::begin(&pool, &settings).await?;
+    let aborted = CatalogScan::begin(&pool, &settings).await?;
+    let stale = [PaperlessNamedEntity {
+        id: 2,
+        name: "Old".into(),
+    }];
+    let mut tx = pool.begin().await?;
+    assert!(aborted.publish(&mut tx, &[], &stale, &[], None).await?);
+    tx.rollback().await?;
+    let mut tx = pool.begin().await?;
+    assert!(second.publish(&mut tx, &[], &[], &[], None).await?);
+    tx.commit().await?;
+    let mut tx = pool.begin().await?;
+    assert!(!first.publish(&mut tx, &[], &stale, &[], None).await?);
+    assert!(!first.current_for_batch(&mut tx).await?);
+    assert!(second.current_for_batch(&mut tx).await?);
+    tx.commit().await?;
+    assert!(
+        archivist_db::list_paperless_correspondent_options(&pool, 10)
+            .await?
+            .is_empty()
+    );
+    let mut other_settings = settings;
+    other_settings.revision = Some(uuid::Uuid::now_v7());
+    let obsolete = CatalogScan::begin(&pool, &other_settings).await?;
+    let mut tx = pool.begin().await?;
+    assert!(!obsolete.publish(&mut tx, &[], &stale, &[], None).await?);
+    tx.rollback().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -271,6 +618,51 @@ async fn inventory_upsert_guard_preserves_status_ratchet_semantics() {
 
 #[tokio::test]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn sync_keeps_stage_decisions_when_processed_markers_arrive() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    for (ocr, metadata) in [
+        ("rejected", "waiting_review"),
+        ("waiting_review", "rejected"),
+        ("skipped", "not_needed"),
+    ] {
+        let mut item = inventory_item();
+        apply_inventory(&pool, &item).await;
+        sqlx::query(
+            "update document_inventory set ocr_status = $1, metadata_status = $2
+             where paperless_document_id = 42",
+        )
+        .bind(ocr)
+        .bind(metadata)
+        .execute(&pool)
+        .await
+        .unwrap();
+        item.has_full_completion_tag = true;
+        // A previous success marker can still exist during a manual rerun
+        // waiting for approval. The other stage has only the global tag.
+        item.has_tagging_completion_tag = metadata == "waiting_review";
+        item.has_ocr_completion_tag = ocr == "waiting_review";
+        apply_inventory(&pool, &item).await;
+        let statuses: (String, String, bool) = sqlx::query_as(
+            "select ocr_status, metadata_status, complete from document_inventory
+             where paperless_document_id = 42",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(statuses, (ocr.to_owned(), metadata.to_owned(), true));
+        let before = row_version(&pool, "document_inventory", "paperless_document_id", 42).await;
+        apply_inventory(&pool, &item).await;
+        assert_eq!(
+            row_version(&pool, "document_inventory", "paperless_document_id", 42).await,
+            before
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
 async fn inventory_upsert_ratchets_metadata_and_full_completion_tags() {
     let Some((_db_lock, pool)) = fresh_pool().await else {
         return;
@@ -382,6 +774,70 @@ async fn inventory_upsert_does_not_erase_known_modified_timestamp() {
     .await
     .expect("fetch modified timestamp");
     assert_eq!(stored, Some(known_modified));
+}
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL 18 database"]
+async fn confirmed_writes_defer_incomplete_stale_or_unrelated_snapshots_to_sync() {
+    let Some((_db_lock, pool)) = fresh_pool().await else {
+        return;
+    };
+    let mut settings = archivist_core::RuntimeSettings::default();
+    settings.paperless.base_url = "https://archive.example.test".into();
+    let archive = settings.paperless.archive_identity().unwrap();
+    sqlx::query(
+        "insert into settings (key, value) values ('runtime', $1)
+         on conflict (key) do update set value = excluded.value",
+    )
+    .bind(serde_json::json!(settings))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut item = inventory_item();
+    item.paperless_modified_at = Some("2026-07-15T13:00:00Z".parse().unwrap());
+    apply_inventory(&pool, &item).await;
+    apply_tag(&pool, None).await;
+    let before = row_version(&pool, "document_inventory", "paperless_document_id", 42).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let fresh = Some("2026-07-15T13:01:00Z");
+    for (identity, modified, tags) in [
+        ("another archive", fresh, vec![1]),
+        (&archive, Some("2026-07-15T12:00:00Z"), vec![1]),
+        (&archive, None, vec![1]),
+        (&archive, Some("unknown"), vec![1]),
+        (&archive, fresh, vec![1, 101]),
+    ] {
+        let document = serde_json::from_value(serde_json::json!({
+            "id": 42, "title": "must not overwrite", "modified": modified, "tags": tags
+        }))
+        .unwrap();
+        archivist_db::refresh_applied_document(&mut conn, identity, &document)
+            .await
+            .unwrap();
+        assert_eq!(
+            row_version(&pool, "document_inventory", "paperless_document_id", 42).await,
+            before
+        );
+    }
+    let document = serde_json::from_value(serde_json::json!({
+        "id": 42, "title": "new", "modified": fresh, "tags": [1]
+    }))
+    .unwrap();
+    archivist_db::refresh_applied_document(&mut conn, &archive, &document)
+        .await
+        .unwrap();
+    let after = row_version(&pool, "document_inventory", "paperless_document_id", 42).await;
+    assert_ne!(before, after);
+    archivist_db::refresh_applied_document(&mut conn, &archive, &document)
+        .await
+        .unwrap();
+    assert_eq!(
+        row_version(&pool, "document_inventory", "paperless_document_id", 42).await,
+        after
+    );
+    pool.execute("delete from settings where key = 'runtime'")
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

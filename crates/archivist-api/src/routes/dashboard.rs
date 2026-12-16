@@ -50,11 +50,17 @@ pub(crate) async fn dashboard_cost_budget(
     let mut usage = archivist_db::provider_usage_between(pool, month_start, now).await?;
     enrich_provider_usage_costs(&mut usage, settings);
     let month_to_date = month_to_date_cost(&usage);
+    let unpriced = usage
+        .iter()
+        .filter(|item| item.estimated_cost_usd.is_none())
+        .map(|item| item.request_count)
+        .sum();
     Ok(Some(cost_budget_json(
         budget_usd,
         settings.ui.cost_budget_warning_percent,
         month_to_date,
         month_start,
+        unpriced,
     )))
 }
 
@@ -95,6 +101,7 @@ pub(crate) fn cost_budget_json(
     warning_percent: u8,
     month_to_date_cost_usd: Option<f64>,
     month_start: Timestamp,
+    unpriced_request_count: i64,
 ) -> Value {
     let (level, percent_used) =
         archivist_core::cost_budget_level(budget_usd, warning_percent, month_to_date_cost_usd);
@@ -103,6 +110,7 @@ pub(crate) fn cost_budget_json(
         "warning_percent": warning_percent,
         "month_start": month_start,
         "month_to_date_cost_usd": month_to_date_cost_usd,
+        "unpriced_request_count": unpriced_request_count,
         "percent_used": percent_used,
         "level": level,
     })
@@ -259,42 +267,39 @@ pub(crate) struct UsageAgg {
     pub(crate) request_count: i64,
     pub(crate) input_tokens: i64,
     pub(crate) output_tokens: i64,
-    pub(crate) duration_sum: f64,
-    pub(crate) duration_n: f64,
+    duration_sum_ms: i64,
+    duration_count: i64,
+    cost_usd: Option<f64>,
+    unpriced_request_count: i64,
 }
 
 impl UsageAgg {
-    pub(crate) fn add(&mut self, row: &archivist_db::StatisticsUsageRow) {
+    fn add(&mut self, row: &archivist_db::StatisticsUsageRow, cost: Option<f64>) {
         self.request_count += row.request_count;
         self.input_tokens += row.input_tokens;
         self.output_tokens += row.output_tokens;
-        if let Some(avg) = row.avg_duration_ms {
-            // Weight the per-cell average by its request count to recover a
-            // correct overall mean.
-            self.duration_sum += avg * row.request_count as f64;
-            self.duration_n += row.request_count as f64;
+        // Older artifacts may lack a duration. Only measured calls
+        // contribute to the denominator, including a real zero.
+        self.duration_sum_ms += row.duration_sum_ms;
+        self.duration_count += row.duration_count;
+        if let Some(cost) = cost {
+            *self.cost_usd.get_or_insert(0.0) += cost;
+        } else {
+            self.unpriced_request_count += row.request_count;
         }
     }
     pub(crate) fn avg_ms(&self) -> Option<f64> {
-        (self.duration_n > 0.0).then(|| self.duration_sum / self.duration_n)
+        (self.duration_count > 0).then(|| self.duration_sum_ms as f64 / self.duration_count as f64)
     }
-    pub(crate) fn cost(&self, costs: Option<&(Option<f64>, Option<f64>)>) -> Option<f64> {
-        let (Some(ci), Some(co)) = *costs? else {
-            return None;
-        };
-        Some(
-            (self.input_tokens as f64 / 1_000_000.0 * ci)
-                + (self.output_tokens as f64 / 1_000_000.0 * co),
-        )
-    }
-    pub(crate) fn to_json(&self, key_field: &str, key: &str, cost: Option<f64>) -> Value {
+    fn to_json(&self, key_field: &str, key: &str) -> Value {
         json!({
             key_field: key,
             "request_count": self.request_count,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
             "avg_duration_ms": self.avg_ms(),
-            "estimated_cost_usd": cost,
+            "estimated_cost_usd": self.cost_usd,
+            "unpriced_request_count": self.unpriced_request_count,
         })
     }
 }
@@ -321,22 +326,6 @@ pub(crate) async fn statistics(
     let throughput = statistics_throughput_rows(&state.pool, from, to, &bucket).await?;
     let settings = get_runtime_settings(&state.pool).await?;
 
-    // provider name -> (input cost / 1M, output cost / 1M)
-    let cost_map: HashMap<String, (Option<f64>, Option<f64>)> = settings
-        .ai
-        .providers
-        .iter()
-        .map(|p| {
-            (
-                p.name.to_ascii_lowercase(),
-                (
-                    p.cost_per_1m_input_tokens_usd,
-                    p.cost_per_1m_output_tokens_usd,
-                ),
-            )
-        })
-        .collect();
-
     let mut total = UsageAgg::default();
     let mut by_provider: std::collections::BTreeMap<String, UsageAgg> = Default::default();
     let mut by_model: std::collections::BTreeMap<String, UsageAgg> = Default::default();
@@ -344,14 +333,28 @@ pub(crate) async fn statistics(
     let mut series: std::collections::BTreeMap<Timestamp, UsageAgg> = Default::default();
 
     for row in &usage {
-        total.add(row);
+        // Price at the provider boundary, before merging a model or stage
+        // that may be shared by providers with different token rates.
+        let cost = provider_cost(
+            &settings,
+            &row.provider,
+            row.input_tokens,
+            row.output_tokens,
+        );
+        total.add(row, cost);
         by_provider
             .entry(row.provider.clone())
             .or_default()
-            .add(row);
-        by_model.entry(row.model.clone()).or_default().add(row);
-        by_stage.entry(row.stage.clone()).or_default().add(row);
-        series.entry(row.bucket).or_default().add(row);
+            .add(row, cost);
+        by_model
+            .entry(row.model.clone())
+            .or_default()
+            .add(row, cost);
+        by_stage
+            .entry(row.stage.clone())
+            .or_default()
+            .add(row, cost);
+        series.entry(row.bucket).or_default().add(row, cost);
     }
 
     // Pipeline throughput per bucket: succeeded / failed / cancelled.
@@ -385,29 +388,9 @@ pub(crate) async fn statistics(
         throughput_series.entry(bucket_start).or_default();
     }
 
-    let total_cost: Option<f64> = {
-        let mut any = false;
-        let mut sum = 0.0;
-        for (name, agg) in &by_provider {
-            if let Some(c) = agg.cost(cost_map.get(&name.to_ascii_lowercase())) {
-                any = true;
-                sum += c;
-            }
-        }
-        any.then_some(sum)
-    };
-
     let to_series = |s: &std::collections::BTreeMap<Timestamp, UsageAgg>| -> Vec<Value> {
         s.iter()
-            .map(|(bucket, agg)| {
-                json!({
-                    "bucket": bucket.to_rfc3339(),
-                    "request_count": agg.request_count,
-                    "input_tokens": agg.input_tokens,
-                    "output_tokens": agg.output_tokens,
-                    "avg_duration_ms": agg.avg_ms(),
-                })
-            })
+            .map(|(bucket, agg)| agg.to_json("bucket", &bucket.to_rfc3339()))
             .collect()
     };
 
@@ -420,7 +403,8 @@ pub(crate) async fn statistics(
             "input_tokens": total.input_tokens,
             "output_tokens": total.output_tokens,
             "avg_duration_ms": total.avg_ms(),
-            "estimated_cost_usd": total_cost,
+            "estimated_cost_usd": total.cost_usd,
+            "unpriced_request_count": total.unpriced_request_count,
             "jobs_succeeded": tot_ok,
             "jobs_failed": tot_fail,
             "jobs_cancelled": tot_cancel,
@@ -432,11 +416,9 @@ pub(crate) async fn statistics(
             "failed": fail,
             "cancelled": cancel,
         })).collect::<Vec<_>>(),
-        "by_provider": by_provider.iter().map(|(name, agg)| {
-            agg.to_json("provider", name, agg.cost(cost_map.get(&name.to_ascii_lowercase())))
-        }).collect::<Vec<_>>(),
-        "by_model": by_model.iter().map(|(name, agg)| agg.to_json("model", name, None)).collect::<Vec<_>>(),
-        "by_stage": by_stage.iter().map(|(name, agg)| agg.to_json("stage", name, None)).collect::<Vec<_>>(),
+        "by_provider": by_provider.iter().map(|(name, agg)| agg.to_json("provider", name)).collect::<Vec<_>>(),
+        "by_model": by_model.iter().map(|(name, agg)| agg.to_json("model", name)).collect::<Vec<_>>(),
+        "by_stage": by_stage.iter().map(|(name, agg)| agg.to_json("stage", name)).collect::<Vec<_>>(),
     })))
 }
 
@@ -450,11 +432,14 @@ fn provider_cost(
         .ai
         .providers
         .iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))?;
-    Some(
-        input_tokens as f64 / 1_000_000.0 * provider.cost_per_1m_input_tokens_usd?
-            + output_tokens as f64 / 1_000_000.0 * provider.cost_per_1m_output_tokens_usd?,
-    )
+        .find(|p| archivist_core::catalog_names_equal(&p.name, name))?;
+    // Keep historical configurations with invalid rates out of estimates.
+    if !provider.valid_token_prices() {
+        return None;
+    }
+    let cost = input_tokens as f64 / 1_000_000.0 * provider.cost_per_1m_input_tokens_usd?
+        + output_tokens as f64 / 1_000_000.0 * provider.cost_per_1m_output_tokens_usd?;
+    cost.is_finite().then_some(cost)
 }
 
 pub(crate) fn enrich_provider_usage_costs(
@@ -566,6 +551,25 @@ fn priced_series(
 #[cfg(test)]
 mod cost_tests {
     use super::*;
+
+    #[test]
+    fn missing_and_invalid_prices_are_distinct_from_a_configured_zero() {
+        let mut settings = RuntimeSettings::default();
+        let estimate =
+            |settings: &RuntimeSettings| provider_cost(settings, "ollama", 1_000_000, 100);
+        settings.ai.providers = vec![AiProviderSettings::ollama_default()];
+        assert_eq!(estimate(&settings), Some(0.0));
+        settings.ai.providers[0].cost_per_1m_input_tokens_usd = None;
+        assert_eq!(estimate(&settings), None);
+        for invalid in [-0.001, f64::INFINITY, f64::NAN] {
+            settings.ai.providers[0].cost_per_1m_input_tokens_usd = Some(invalid);
+            assert!(settings.ai.normalize_and_validate_providers().is_err());
+            assert_eq!(estimate(&settings), None);
+        }
+        settings.ai.providers[0].cost_per_1m_input_tokens_usd = Some(0.000_01);
+        settings.ai.normalize_and_validate_providers().unwrap();
+        assert_eq!(estimate(&settings), Some(0.000_01));
+    }
 
     #[test]
     fn each_bucket_uses_its_own_provider_prices_and_shared_model_rows_have_one_sparkline() {

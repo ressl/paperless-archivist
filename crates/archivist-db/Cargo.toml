@@ -3,13 +3,13 @@ name = "archivist-db"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 aes-gcm.workspace = true
 anyhow.workspace = true
 archivist-core = { path = "../archivist-core", features = ["postgres"] }
 base64.workspace = true
-futures.workspace = true
 hex.workspace = true
 rand.workspace = true
 secrecy.workspace = true

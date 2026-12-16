@@ -141,6 +141,17 @@ async fn retention_deletes_a_chain_prefix_not_a_created_at_prefix() {
     settings.security.audit_retention_days = 50;
     settings.security.ai_artifact_retention_days = 365;
 
+    let preview = archivist_db::preview_security_retention(
+        &pool,
+        &settings,
+        archivist_core::Timestamp::now(),
+    )
+    .await
+    .expect("preview retention");
+    assert_eq!(
+        preview.audit_events, 2,
+        "only the contiguous expired prefix"
+    );
     let result = apply_security_retention(&pool, &settings, Uuid::now_v7())
         .await
         .expect("apply retention");

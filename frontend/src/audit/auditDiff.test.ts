@@ -26,6 +26,32 @@ describe('diffAuditSnapshots (#448)', () => {
     expect(diffAuditSnapshots({ a: 1 }, { a: 1 })).toEqual([]);
   });
 
+  it('preserves literal dots, brackets and empty keys beside nested paths', () => {
+    const before = { 'a.b': 'literal', a: { b: 'nested' }, '': { a: 1 }, '["a.b"]': 0 };
+    const after = { ...before, 'a.b': 'changed', '': { a: 2 } };
+    expect(diffAuditSnapshots(before, after)).toEqual([
+      { path: '[""].a', kind: 'changed', before: 1, after: 2 },
+      { path: '["a.b"]', kind: 'changed', before: 'literal', after: 'changed' }
+    ]);
+  });
+
+  it('ignores object key order inside arrays while preserving array order', () => {
+    expect(diffAuditSnapshots(
+      { fields: [{ id: 1, value: { x: true, y: 2 } }] },
+      { fields: [{ value: { y: 2, x: true }, id: 1 }] }
+    )).toEqual([]);
+  });
+
+  it('distinguishes an empty string, a missing value and JSON-looking text', () => {
+    expect(formatAuditValue('')).toBe('""');
+    expect(formatAuditValue('  ')).toBe('"  "');
+    expect(formatAuditValue('-')).toBe('"-"');
+    expect(formatAuditValue('false')).not.toBe(formatAuditValue(false));
+    expect(formatAuditValue('null')).not.toBe(formatAuditValue(null));
+    expect(formatAuditValue('0')).not.toBe(formatAuditValue(0));
+    expect(formatAuditValue('[1]')).not.toBe(formatAuditValue([1]));
+  });
+
   it('formats values compactly', () => {
     expect(formatAuditValue('text')).toBe('text');
     expect(formatAuditValue([1, 2])).toBe('[1,2]');

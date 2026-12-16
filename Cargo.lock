@@ -110,7 +110,7 @@ checksum = "2a4385e2e34eb35d6b3efe798b9eb88096925d87726c0798709bf56d9ed84af3"
 
 [[package]]
 name = "archivist-ai"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "archivist-core",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-api"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "archivist-ai",
@@ -145,7 +145,6 @@ dependencies = [
  "base64",
  "bytes",
  "cookie",
- "futures",
  "hex",
  "http",
  "jsonwebtoken",
@@ -170,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-apply"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "archivist-core",
@@ -190,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-config"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "clap",
  "secrecy",
@@ -200,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-core"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "archivist-sqlx",
  "hex",
@@ -216,14 +215,13 @@ dependencies = [
 
 [[package]]
 name = "archivist-db"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "archivist-core",
  "archivist-sqlx",
  "base64",
- "futures",
  "hex",
  "rand 0.9.4",
  "secrecy",
@@ -239,26 +237,22 @@ dependencies = [
 
 [[package]]
 name = "archivist-ocr"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "anyhow",
- "base64",
  "html5ever",
  "markup5ever_rcdom",
- "mime_guess",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "archivist-paperless"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "archivist-core",
- "async-trait",
  "axum",
  "bytes",
  "reqwest",
@@ -273,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-sqlx"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "sqlx-core",
  "sqlx-postgres",
@@ -281,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "archivist-worker"
-version = "1.21.1"
+version = "1.22.0"
 dependencies = [
  "anyhow",
  "archivist-ai",

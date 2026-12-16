@@ -1150,6 +1150,7 @@
     <tr><td><code>trigger_document_date</code></td><td><code>ai-document-date</code></td><td>Funnel → Metadata</td></tr>
     <tr><td><code>trigger_fields</code></td><td><code>ai-fields</code></td><td>Funnel → Metadata</td></tr>
     <tr><td><code>completion_ocr</code></td><td><code>archivist-ocr</code></td><td>OCR fertig</td></tr>
+    <tr><td><code>completion_metadata</code></td><td><code>archivist-metadata</code></td><td>Metadaten fertig. Das ältere Tag <code>archivist-tags</code> wird ebenfalls erkannt.</td></tr>
     <tr><td><code>completion_processed</code></td><td><code>ai-processed</code></td><td>Komplette Pipeline fertig</td></tr>
     <tr><td><code>failed</code></td><td><code>ai-failed</code></td><td>Stage komplett gescheitert</td></tr>
     <tr><td><code>review_needed</code></td><td><code>ai-review-needed</code></td><td>Sitzt in Review-Liste</td></tr>
@@ -1317,19 +1318,16 @@ You are the OCR stage for a Paperless-ngx archive. Transcribe the document image
 
 <h3>5.5 Output-Validierung &amp; Content-Hash-Speicherung</h3>
 <p>
-  Die Seiten-Texte werden mit <code>normalize_ocr_pages</code> bereinigt, danach
-  <code>validate_ocr_text</code> kontrolliert auf Mindestlänge (<code>ocr.min_chars</code>)
-  und Sprach-Konsistenz. Bei Erfolg:
+  <code>normalize_and_validate_ocr_pages</code> bereinigt die Seitentexte und
+  prüft unter anderem die Mindestlänge (<code>ocr.min_chars</code>).
 </p>
 <ul>
-  <li><code>insert_ai_artifact(stage=ocr, content=$volltext, models_used, pages_from_cache, ...)</code></li>
-  <li><span class="badge new">v1.5.14 (D #117)</span>
-      <code>set_document_inventory_ocr_content_hash(doc_id, sha256(combined_text))</code> —
-      stempelt den OCR-Text-Hash in <code>document_inventory.ocr_content_hash</code> für die
-      Dedup-Erkennung in Phase 5.</li>
-  <li><code>complete_job</code> → <code>jobs.status='succeeded'</code>,
-      <code>document_inventory.ocr_status='succeeded'</code>,
-      <code>has_ocr_completion_tag=true</code> in Paperless.</li>
+  <li>Der Worker erfasst Modell, Zeichenzahl und Cache-Treffer im OCR-Artefakt.</li>
+  <li>Bei manueller Prüfung bleibt der Vorschlag bis zur Entscheidung offen.</li>
+  <li>Sobald Paperless die Übernahme bestätigt, aktualisiert
+      <code>index_accepted_ocr_tx</code> den Suchtext und die SHA-256-Prüfsumme
+      für die Duplikaterkennung gemeinsam. Das gilt auch für redaktionelle
+      Korrekturen und für den Abgleich nach einer unterbrochenen Antwort.</li>
 </ul>
 
 <hr class="section-end">
@@ -1616,12 +1614,13 @@ You are a focused cross-check classifier. Return ONLY a JSON object with two key
     <ul>
       <li>vorgeschlagenen Tags aus dem Patch</li>
       <li>Stage-Completion-Tag (z.B. <code>archivist-ocr</code>)</li>
-      <li>Bei final stage: <code>completion_processed</code> (<code>ai-processed</code>)</li>
+      <li><code>ai-processed</code> beim letzten Auftrag, sofern alle anderen
+          aktivierten Schritte bereits erledigt sind</li>
     </ul>
   </li>
-  <li>Trigger-Tags der jetzigen Stage werden <em>entfernt</em>
-      (<code>ai-process</code>, <code>ai-ocr</code>, etc.) — sonst würde der nächste Poll
-      sofort wieder einen neuen Run starten.</li>
+  <li>Archivist entfernt die Trigger des erledigten Schritts, etwa <code>ai-ocr</code>.
+      Bei einem Teillauf bleibt <code>ai-process</code> erhalten, solange ein
+      aktivierter Schritt noch aussteht.</li>
   <li>Unveränderte Felder werden geprunt (kein <code>"correspondent": current_value</code> im Patch).</li>
   <li><code>PATCH /api/documents/{id}/</code> + Audit-Event <code>document.patch_applied</code>.</li>
 </ol>

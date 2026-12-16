@@ -27,7 +27,7 @@ const reviewFixtures: ReviewItem[] = [
     status: 'pending',
     suggested_patch: { tags: ['Invoice'], standard_metadata: { confidence: 0.4 } },
     edited_patch: null,
-    validation_warnings: ['confidence_below_threshold'],
+    validation_warnings: ['confidence_below_threshold', { TooManyTags: { count: 7, max: 5 } }, { UnknownTag: 'Pending' }],
     debug_context: null,
     created_at: '2026-05-15T09:05:00Z'
   },
@@ -84,6 +84,9 @@ describe('<Reviews> a11y shell', () => {
       }
     });
     expect(results).toHaveNoViolations();
+    expect(screen.getByText('Confidence below threshold')).toBeInTheDocument();
+    expect(screen.getByText('Tag count exceeds configured maximum · 7 / 5')).toBeInTheDocument();
+    expect(screen.getByText('Unknown tag · Pending')).toBeInTheDocument();
   });
 
   it('shows field names for an optimistic-concurrency conflict', async () => {

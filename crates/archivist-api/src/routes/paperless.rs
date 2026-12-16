@@ -442,12 +442,25 @@ pub(crate) async fn paperless_document_type_options(
     Ok(metadata_options_body(items))
 }
 
+pub(crate) async fn paperless_custom_field_options(
+    State(state): State<AppState>,
+    _auth: Authenticated,
+) -> ApiResult<Json<Value>> {
+    let items = archivist_db::list_paperless_custom_field_options(
+        &state.pool,
+        MAX_METADATA_OPTIONS as i64 + 1,
+    )
+    .await?;
+    Ok(metadata_options_body(items))
+}
+
 pub(crate) async fn sync_paperless_inventory(
     pool: &DbPool,
     client: &PaperlessClient,
     settings: &RuntimeSettings,
-) -> Result<Value> {
+) -> ApiResult<Value> {
     let archive_name = settings.paperless.active_archive.clone();
+    let scan = archivist_db::CatalogScan::begin(pool, settings).await?;
     let sync_started_at = Timestamp::now();
     let mut tags = client.list_tags().await?;
     // Only hit `ensure_tag` for workflow tags that are genuinely absent. Each
@@ -463,17 +476,17 @@ pub(crate) async fn sync_paperless_inventory(
             tags.push(client.ensure_tag(workflow_tag).await?);
         }
     }
-    let cursor = paperless_sync_cursor(pool, &archive_name).await?;
-    let delta_cursor = cursor
+    let mut binding = paperless_sync_cursor(pool, settings, &tags).await?;
+    let delta_cursor = binding
+        .since
         .map(|cursor| cursor - Duration::minutes(settings.paperless.delta_sync_overlap_minutes));
     // These four catalog fetches are independent GETs against Paperless; run
     // them concurrently rather than serially. The tag list above must stay
-    // sequential because the workflow-tag loop mutates it in place. custom_fields
-    // keeps its best-effort `unwrap_or_default` semantics inside the join.
+    // sequential because the workflow-tag loop mutates it in place.
     let (correspondents, document_types, custom_fields, (sync_mode, documents)) = tokio::try_join!(
         client.list_correspondents(),
         client.list_document_types(),
-        async { anyhow::Ok(client.list_custom_fields().await.unwrap_or_default()) },
+        async { anyhow::Ok(client.list_custom_fields().await.ok()) },
         async {
             if settings.paperless.delta_sync_enabled {
                 if let Some(cursor) = delta_cursor {
@@ -495,76 +508,35 @@ pub(crate) async fn sync_paperless_inventory(
         },
     )?;
 
+    binding.observe_documents(&documents);
+    let ordered = archivist_db::ordered_inventory_documents(&documents);
     let mut tx = pool.begin().await?;
-    for tag in &tags {
-        upsert_paperless_tag(
+    if custom_fields.is_none() {
+        tracing::warn!("Paperless custom fields unavailable, keeping the previous field catalog");
+    }
+    if !scan
+        .publish(
             &mut tx,
-            tag.id,
-            &tag.name,
-            tag.slug.as_deref(),
-            tag.color.as_deref(),
-            settings.workflow.tags.is_workflow_tag(&tag.name),
+            &tags,
+            &correspondents,
+            &document_types,
+            custom_fields.as_deref(),
         )
-        .await?;
+        .await?
+    {
+        tx.rollback().await?;
+        return Err(ApiError::conflict(
+            "another sync or settings update superseded this sync",
+        ));
     }
-    for entity in &correspondents {
-        upsert_paperless_named_entity(&mut tx, "paperless_correspondents", entity.id, &entity.name)
-            .await?;
-    }
-    for entity in &document_types {
-        upsert_paperless_named_entity(&mut tx, "paperless_document_types", entity.id, &entity.name)
-            .await?;
-    }
-    for field in &custom_fields {
-        upsert_paperless_custom_field(&mut tx, field.id, &field.name, field.data_type.as_deref())
-            .await?;
-    }
-
     // O(1) id→name lookups: building this map once avoids the previous
     // O(documents × tags) nested linear scan, which was pure CPU burned inside
     // the sync transaction on instances with many tags/documents.
     let tag_names_by_id: HashMap<i32, &str> =
         tags.iter().map(|tag| (tag.id, tag.name.as_str())).collect();
-    for document in &documents {
-        let tag_names = document
-            .tags
-            .iter()
-            .filter_map(|id| tag_names_by_id.get(id).copied())
-            .map(|name| name.to_owned())
-            .collect::<Vec<_>>();
-        upsert_inventory_item(
-            &mut tx,
-            &archivist_db::InventoryUpsert {
-                paperless_document_id: document.id,
-                title: document.title.clone(),
-                original_file_name: document.original_file_name.clone(),
-                current_tags: tag_names.clone(),
-                current_tag_ids: document.tags.clone(),
-                correspondent_id: document.correspondent,
-                document_type_id: document.document_type,
-                document_date: archivist_db::parse_paperless_document_date(
-                    document.created.as_deref(),
-                ),
-                paperless_modified_at: archivist_db::parse_paperless_modified_at(
-                    document.modified.as_deref(),
-                ),
-                has_ocr_completion_tag: settings
-                    .workflow
-                    .tags
-                    .has_completion(&tag_names, archivist_core::Stage::Ocr),
-                has_tagging_completion_tag: settings
-                    .workflow
-                    .tags
-                    .has_completion(&tag_names, archivist_core::Stage::Metadata),
-                has_full_completion_tag: settings
-                    .workflow
-                    .tags
-                    .has_completion(&tag_names, archivist_core::Stage::Apply),
-            },
-        )
+    upsert_inventory_batch(&mut tx, &ordered, &tag_names_by_id, &settings.workflow.tags).await?;
+    update_paperless_sync_cursor(&mut tx, &archive_name, sync_mode, sync_started_at, &binding)
         .await?;
-    }
-    update_paperless_sync_cursor(&mut tx, &archive_name, sync_mode, sync_started_at).await?;
     tx.commit().await?;
 
     Ok(json!({
@@ -574,7 +546,8 @@ pub(crate) async fn sync_paperless_inventory(
         "tags": tags.len(),
         "correspondents": correspondents.len(),
         "document_types": document_types.len(),
-        "custom_fields": custom_fields.len(),
+        "custom_fields": custom_fields.as_ref().map_or(0, Vec::len),
+        "custom_fields_synced": custom_fields.is_some(),
         "documents": documents.len()
     }))
 }

@@ -1,5 +1,12 @@
 import { localizedMessage, type TFunction } from '../i18n/I18nProvider';
 
+/** Native date inputs hide invalid dates, while Date normalizes some to the next month. */
+export function isCalendarDay(value: string) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
+  const day = new Date(value);
+  return Number.isFinite(day.getTime()) && day.toISOString().startsWith(value);
+}
+
 export function stageLabel(stage: string, t?: TFunction) {
   const labels: Record<string, string> = {
     ocr: 'OCR',

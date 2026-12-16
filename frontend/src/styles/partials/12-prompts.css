@@ -180,6 +180,8 @@
 
 .prompt-stat {
   display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
   gap: 2px;
   padding: 10px;
   border: 1px solid var(--line);
@@ -289,6 +291,15 @@
   min-height: 120px;
 }
 
+.prompt-test-grid p { margin: 0; overflow-wrap: anywhere; }
+.prompt-test-grid .prompt-sample-hint { align-self: center; line-height: 1.45; }
+.prompt-test-grid .prompt-sample-hint.field-hint {
+  color: var(--info);
+  background: var(--info-soft);
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+}
+
 .prompt-warning-list {
   padding-left: 0;
   list-style: none;
@@ -307,19 +318,53 @@
   gap: 10px;
 }
 
-.prompt-diff div {
+.prompt-diff > div {
+  align-content: start;
   min-width: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-2);
 }
 
-.prompt-diff pre {
-  min-height: 300px;
-  max-height: 480px;
+.prompt-diff-toggle,
+.prompt-change-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.prompt-diff-toggle button { flex: 1 1 90px; }
+.prompt-diff-toggle [aria-pressed="true"] {
+  border-color: var(--info-border);
+  color: var(--info);
+  background: var(--info-soft);
+}
+
+.prompt-change-view,
+.prompt-diff,
+.test-result,
+.prompt-compare-results {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.prompt-change-key span {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.prompt-change-view .added { background: var(--success-soft); }
+.prompt-change-view .removed { background: var(--danger-soft); }
+
+.prompt-changes,
+.prompt-diff pre,
+.test-result pre {
+  max-height: min(420px, 55vh);
   overflow: auto;
-  margin: 0;
-  padding: var(--space-3);
+  margin: var(--space-2) 0 0;
+  padding: 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   background: var(--surface-2);
@@ -329,8 +374,32 @@
   white-space: pre-wrap;
 }
 
+.prompt-changes { padding: 0; }
+.prompt-changes > div {
+  display: grid;
+  grid-template-columns: 1.5em minmax(0, 1fr);
+  padding: 6px 10px;
+}
+
+.prompt-changes .prompt-gap {
+  display: block;
+  background: var(--surface);
+  color: var(--muted);
+  text-align: center;
+}
+
+.prompt-changes code { font: 12px/1.55 monospace; white-space: break-spaces; }
+.prompt-changes b { user-select: none; }
+.prompt-changes:focus-visible,
+.prompt-diff pre:focus-visible,
+.test-result pre:focus-visible {
+  outline: 2px solid var(--info);
+  outline-offset: 2px;
+}
+
 .test-result {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   margin-top: 14px;
   padding: var(--space-4);
@@ -346,20 +415,32 @@
   gap: 10px;
 }
 
-.test-result pre {
-  overflow: auto;
-  max-height: 340px;
+.prompt-error-list {
+  margin: 0;
+  padding-inline-start: 16px;
+  font-size: 13px;
+  color: var(--danger);
 }
+
+.prompt-warning-list svg { flex: none; }
+.prompt-diff p[role="alert"] { color: var(--danger); margin: 0; }
+.prompt-diff summary, .test-result summary { font-size: 13px; cursor: pointer; }
 
 /* #446: side-by-side test of two prompt versions. */
 .prompt-compare-results {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   margin-top: var(--space-3);
 }
 
-.prompt-compare-results .prompt-diff div {
-  align-content: start;
+.prompt-same {
+  padding: 10px;
+  margin: 0;
+  color: var(--ink);
+  background: var(--success-soft);
+  border-radius: var(--radius-md);
+  font-size: 13px;
 }
 
 .prompt-compare-results table caption {
@@ -370,6 +451,23 @@
 
 .prompt-compare-results td {
   overflow-wrap: anywhere;
+}
+
+/* The comparison can be narrow both in a split view and on small screens. */
+.prompt-compare-card { container: comparison / inline-size; }
+@container comparison (max-width: 350px) {
+  .prompt-diff-summary { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .prompt-diff-summary .prompt-stat {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 10px;
+    border: 0;
+    border-radius: 0;
+  }
+  .prompt-diff-summary .prompt-stat:first-child { border-radius: var(--radius-md) var(--radius-md) 0 0; }
+  .prompt-diff-summary .prompt-stat:last-child { border-radius: 0 0 var(--radius-md) var(--radius-md); }
 }
 
 @container prompts (max-width: 830px) {

@@ -85,6 +85,10 @@ export function diffLines(before: string, after: string): LineDiffOp[] {
 }
 
 export function lineDiffStats(before: string, after: string): LineDiffStats {
+  return summarizeLines(diffLines(before, after));
+}
+
+export function summarizeLines(operations: LineDiffOp[]): LineDiffStats {
   const stats: LineDiffStats = { changedLines: 0, addedLines: 0, removedLines: 0 };
   let hunkAdded = 0;
   let hunkRemoved = 0;
@@ -96,11 +100,55 @@ export function lineDiffStats(before: string, after: string): LineDiffStats {
     hunkAdded = 0;
     hunkRemoved = 0;
   };
-  for (const op of diffLines(before, after)) {
+  for (const op of operations) {
     if (op.kind === 'added') hunkAdded += 1;
     else if (op.kind === 'removed') hunkRemoved += 1;
     else flush();
   }
   flush();
   return stats;
+}
+
+type ChangeBlock =
+  | { kind: LineDiffOp['kind']; text: string }
+  | { kind: 'gap'; count: number };
+
+// A single line can be a paragraph that would push the edit off a phone screen.
+const MAX_CONTEXT_CHARS = 160;
+
+/** Group adjacent edits, keeping up to two short context lines on each side. */
+export function changeBlocks(operations: LineDiffOp[]): ChangeBlock[] {
+  if (operations.every((op) => op.kind === 'equal')) return [];
+  const blocks: ChangeBlock[] = [];
+  const append = (kind: LineDiffOp['kind'], from: number, to: number) => {
+    if (from < to) blocks.push({ kind, text: operations.slice(from, to).map((op) => op.line).join('\n') });
+  };
+  for (let start = 0; start < operations.length;) {
+    const kind = operations[start].kind;
+    let end = start + 1;
+    while (operations[end]?.kind === kind) end++;
+    if (kind !== 'equal') {
+      append(kind, start, end);
+    } else {
+      let left = start;
+      let right = end;
+      let headBudget = start > 0 ? MAX_CONTEXT_CHARS : 0;
+      let tailBudget = end < operations.length ? MAX_CONTEXT_CHARS : 0;
+      while (left < end && left < start + 2 && operations[left].line.length < headBudget) {
+        headBudget -= operations[left++].line.length;
+      }
+      while (left < right && right > end - 2 && operations[right - 1].line.length < tailBudget) {
+        tailBudget -= operations[--right].line.length;
+      }
+      if (right === left || (right - left === 1 && operations[left].line.length < MAX_CONTEXT_CHARS)) {
+        append(kind, start, end);
+      } else {
+        append(kind, start, left);
+        blocks.push({ kind: 'gap', count: right - left });
+        append(kind, right, end);
+      }
+    }
+    start = end;
+  }
+  return blocks;
 }

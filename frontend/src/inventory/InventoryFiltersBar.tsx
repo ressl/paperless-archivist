@@ -1,7 +1,7 @@
 import { Bookmark, Copy, Filter, RefreshCw, Search, X } from 'lucide-react';
 import { useI18n } from '../i18n/I18nProvider';
 import { run } from '../lib/ui';
-import { EMPTY_FILTERS, isFiltersEmpty, type Filters } from './types';
+import { EMPTY_FILTERS, MISSING_METADATA, isFiltersEmpty, type Filters } from './types';
 
 function ChipButton({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
   return (
@@ -15,7 +15,9 @@ type InventoryFiltersBarProps = {
   filters: Filters;
   setFilters: React.Dispatch<React.SetStateAction<Filters>>;
   searchText: string;
-  setSearchText: (value: string) => void;
+  setSearchText: (value: string | null) => void;
+  searchPending: boolean;
+  invalidId: boolean;
   commitSearch: () => void;
   busy: boolean;
   setBusy: (value: boolean) => void;
@@ -34,6 +36,8 @@ export function InventoryFiltersBar({
   setFilters,
   searchText,
   setSearchText,
+  searchPending,
+  invalidId,
   commitSearch,
   busy,
   setBusy,
@@ -60,7 +64,7 @@ export function InventoryFiltersBar({
   };
 
   const clearAll = () => {
-    setSearchText('');
+    setSearchText(null);
     setFilters(EMPTY_FILTERS);
   };
 
@@ -68,35 +72,52 @@ export function InventoryFiltersBar({
   const chipFailedOcrActive = filters.ocr_status.includes('failed');
   const chipWaitingReviewActive = filters.run_status.includes('waiting_review');
   const chipHasErrorActive = filters.has_error === true;
-  const missingMetadata = ['queued', 'unknown'];
-  const chipMissingMetadataActive = missingMetadata.every((value) => filters.metadata_status.includes(value));
+  const chipMissingMetadataActive = MISSING_METADATA.every((value) => filters.metadata_status.includes(value));
 
   return (
     <>
-      <div className="toolbar inventory-search-bar" role="search">
-        <div className="inventory-search-input">
-          <Search size={16} aria-hidden="true" />
-          <input
-            type="text"
-            placeholder={t('inventory.search_placeholder')}
-            aria-label={t('inventory.search_placeholder')}
-            value={searchText}
-            onChange={(event) => setSearchText(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') commitSearch();
-            }}
-          />
-          <button className="primary-button" onClick={commitSearch}>{t('inventory.search_apply')}</button>
+      <div className="inventory-search" role="search">
+        <div className="toolbar inventory-search-bar">
+          <div className="inventory-search-input">
+            <Search size={16} aria-hidden="true" />
+            <input
+              type="text"
+              placeholder={t('inventory.search_placeholder')}
+              aria-label={t('inventory.search_placeholder')}
+              aria-describedby={searchPending ? 'inventory-search-feedback' : undefined}
+              aria-invalid={invalidId || undefined}
+              value={searchText}
+              onChange={(event) => setSearchText(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === 'Enter') commitSearch();
+                if (event.key === 'Escape') setSearchText(null);
+              }}
+            />
+            <button className="primary-button" disabled={invalidId} onClick={commitSearch}>
+              {t('inventory.search_apply')}
+            </button>
+          </div>
+          <button
+            className="inventory-reload"
+            aria-label={t('generic.reload')}
+            title={t('generic.reload')}
+            disabled={busy || searchPending}
+            onClick={() => void run(setBusy, setError, reload, t)}
+          >
+            <RefreshCw size={16} aria-hidden="true" />
+          </button>
         </div>
-        <button
-          className="inventory-reload"
-          aria-label={t('generic.reload')}
-          title={t('generic.reload')}
-          disabled={busy}
-          onClick={() => void run(setBusy, setError, reload, t)}
-        >
-          <RefreshCw size={16} aria-hidden="true" />
-        </button>
+        {searchPending && (
+          <div className="inventory-search-feedback">
+            <small id="inventory-search-feedback" role="status">
+              {t(invalidId ? 'inventory.invalid_id' : 'inventory.search_pending')}
+            </small>
+            <button className="chip-button" onClick={() => setSearchText(null)}>
+              {t('generic.cancel')}
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="toolbar inventory-chips">
@@ -118,7 +139,7 @@ export function InventoryFiltersBar({
         <ChipButton
           label={t('inventory.chip.missing_metadata')}
           active={chipMissingMetadataActive}
-          onClick={() => toggleStatus('metadata_status', missingMetadata)}
+          onClick={() => toggleStatus('metadata_status', MISSING_METADATA)}
         />
         <button
           className={`chip-button${advancedOpen ? ' active' : ''}`}

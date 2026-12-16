@@ -1,11 +1,11 @@
-import { type InventoryItem, type InventoryQueryParams, type Stage } from '../api/client';
+import { inventoryFilterSearchParams, type InventoryItem, type InventoryQueryParams } from '../api/client';
+import { parseDocumentId } from '../lib/documentId';
 import type { languageOptions } from '../data/worldLanguages';
 
 export const PAGE_SIZE = 500;
-// Default stage set for a bulk re-run: the full business pipeline. Re-running a
-// "succeeded-but-wrong" document should regenerate OCR + metadata from scratch.
-export const RERUN_STAGES: Stage[] = ['ocr', 'metadata'];
-export const STATUS_OPTIONS = ['queued', 'running', 'succeeded', 'failed', 'waiting_review', 'unknown', 'not_needed', 'skipped', 'stale'] as const;
+export const MISSING_METADATA = ['queued', 'unknown'];
+// Stage columns have their own status set (migration 0043). Running is a run status.
+export const STATUS_OPTIONS = ['queued', 'succeeded', 'failed', 'waiting_review', 'rejected', 'unknown', 'not_needed', 'skipped'] as const;
 export const RUN_STATUS_OPTIONS = ['queued', 'running', 'waiting_review', 'applying', 'succeeded', 'failed', 'rejected', 'cancelled'] as const;
 
 export type Filters = {
@@ -37,23 +37,31 @@ export const EMPTY_FILTERS: Filters = {
   document_type: [],
 };
 
-export function parseFiltersFromUrl(): Filters {
-  return parseFiltersFromSearch(window.location.search);
-}
-
 /** Parse filters from a query string (the URL, or a saved view's query, #447). */
-export function parseFiltersFromSearch(search: string): Filters {
+export function parseFiltersFromSearch(search: string): Filters | null {
   const sp = new URLSearchParams(search);
+  // Repeated filter keys cannot be represented in the saved-view contract.
+  for (const key of [
+    'id', 'q', 'ocr_status', 'metadata_status', 'run_status', 'tag', 'not_tag', 'lang',
+    'date_from', 'date_to', 'has_error', 'needs_review', 'correspondent', 'document_type'
+  ]) {
+    if (sp.getAll(key).length > 1) return null;
+  }
   const csv = (key: string) => {
     const value = sp.get(key);
     if (!value) return [];
     return value.split(',').map((s) => s.trim()).filter(Boolean);
   };
   const idValue = sp.get('id');
+  const id = idValue === null ? undefined : parseDocumentId(idValue);
+  if (id === null) return null;
   const hasError = sp.get('has_error');
   const needsReview = sp.get('needs_review');
+  if ([hasError, needsReview].some((value) => value !== null && value !== 'true' && value !== 'false')) {
+    return null;
+  }
   return {
-    id: idValue ? Number(idValue) || undefined : undefined,
+    id,
     q: sp.get('q') ?? undefined,
     ocr_status: csv('ocr_status'),
     metadata_status: csv('metadata_status'),
@@ -71,22 +79,7 @@ export function parseFiltersFromSearch(search: string): Filters {
 }
 
 export function filtersToUrl(filters: Filters): string {
-  const sp = new URLSearchParams();
-  if (filters.id != null) sp.set('id', String(filters.id));
-  if (filters.q) sp.set('q', filters.q);
-  if (filters.ocr_status.length) sp.set('ocr_status', filters.ocr_status.join(','));
-  if (filters.metadata_status.length) sp.set('metadata_status', filters.metadata_status.join(','));
-  if (filters.run_status.length) sp.set('run_status', filters.run_status.join(','));
-  if (filters.tags_include.length) sp.set('tag', filters.tags_include.join(','));
-  if (filters.tags_exclude.length) sp.set('not_tag', filters.tags_exclude.join(','));
-  if (filters.language) sp.set('lang', filters.language);
-  if (filters.date_from) sp.set('date_from', filters.date_from);
-  if (filters.date_to) sp.set('date_to', filters.date_to);
-  if (filters.has_error != null) sp.set('has_error', String(filters.has_error));
-  if (filters.needs_review != null) sp.set('needs_review', String(filters.needs_review));
-  if (filters.correspondent.length) sp.set('correspondent', filters.correspondent.join(','));
-  if (filters.document_type.length) sp.set('document_type', filters.document_type.join(','));
-  const qs = sp.toString();
+  const qs = inventoryFilterSearchParams(filtersToParams(filters)).toString();
   return qs ? `?${qs}` : '';
 }
 

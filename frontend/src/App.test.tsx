@@ -5,6 +5,7 @@ import { api, type Me, type Permissions } from './api/client';
 import { App } from './App';
 import { I18nProvider } from './i18n/I18nProvider';
 import { registerBeforeNavigate } from './lib/router';
+import { clickOnMount } from './test/clickOnMount';
 
 expect.extend(toHaveNoViolations);
 
@@ -202,6 +203,12 @@ describe('<App> URL routing (#424)', () => {
     expect(await heading('Inventory page ?id=42')).toBeInTheDocument();
   });
 
+  it('keeps a malformed inventory ID available for the invalid-link message', async () => {
+    window.history.replaceState(null, '', '/inventory/1e2');
+    await renderApp(makeMe({}, ['viewer']));
+    expect(await heading('Inventory page ?id=1e2')).toBeInTheDocument();
+  });
+
   it('lets a beforeNavigate guard veto tab switches', async () => {
     await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
     await heading(/Dashboard page/);
@@ -253,12 +260,26 @@ describe('<App> navigation accessibility (#431)', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('keeps an immediate first menu click and collapses the menu on history navigation', async () => {
+    const menu = await clickOnMount(
+      () => screen.queryByRole('button', { name: 'Menu' }),
+      () => renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']))
+    );
+    await heading(/Dashboard page/);
+    expect(menu).toHaveAttribute('aria-expanded', 'true');
+    browserHistoryTo('/inventory');
+    await heading(/Inventory page/);
+    expect(menu).toHaveAttribute('aria-expanded', 'false');
+  });
+
   it('closes the mobile menu on Escape and restores focus without changing the page', async () => {
     await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
     const menu = screen.getByRole('button', { name: 'Menu' });
     fireEvent.click(menu);
+    expect(menu).toHaveAttribute('aria-expanded', 'true');
     const link = screen.getByRole('link', { name: 'Inventory' });
     link.focus();
+    expect(link).toHaveFocus();
     fireEvent.keyDown(link, { key: 'Escape' });
     expect(menu).toHaveAttribute('aria-expanded', 'false');
     expect(menu).toHaveFocus();

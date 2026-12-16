@@ -20,20 +20,17 @@ pub(crate) async fn trigger_document(
     State(state): State<AppState>,
     auth: Authenticated,
     Path(document_id): Path<i32>,
+    Query(confirmation): Query<QueueConfirmation>,
     Json(request): Json<TriggerRequest>,
 ) -> ApiResult<Json<Value>> {
     if let Some(user_id) = auth.0.user_id {
         Span::current().record("user_id", tracing::field::display(user_id));
     }
-    let settings = get_runtime_settings(&state.pool).await?;
+    let settings = confirmation.settings(&state.pool).await?;
     let stages = request
         .stages
         .unwrap_or_else(|| settings.workflow.enabled_stages.clone());
-    if stages.is_empty() || stages.contains(&Stage::Apply) {
-        return Err(ApiError::bad_request(
-            "expected one or more executable stages",
-        ));
-    }
+    check_manual_stages(&settings, &stages)?;
     let mode = request.mode.unwrap_or(settings.workflow.mode);
     // v1.4.0 priority scheduling: manual triggers carry priority 0 so an operator-initiated
     // run jumps ahead of every queued auto-selected run regardless of document age.

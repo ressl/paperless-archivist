@@ -9,13 +9,20 @@ pub struct PaperlessTrigger {
     pub trigger_tag: String,
 }
 
-pub async fn trigger_cursor(pool: &DbPool, archive: &str) -> Result<Option<Timestamp>> {
-    Ok(sqlx::query_scalar(
-        "select last_cursor from paperless_trigger_progress where archive_identity = $1",
+pub async fn trigger_cursor(
+    pool: &DbPool,
+    archive: &str,
+    settings: &RuntimeSettings,
+    tags: &[archivist_core::PaperlessTag],
+) -> Result<SyncCursor> {
+    let row = sqlx::query(
+        "select last_cursor as cursor_at, tag_binding_hash, highest_tag_id
+         from paperless_trigger_progress where archive_identity = $1",
     )
     .bind(archive)
     .fetch_optional(pool)
-    .await?)
+    .await?;
+    SyncCursor::from_row(row, settings, tags)
 }
 
 /// Publish requests and advance the consumer cursor atomically. A crash
@@ -25,16 +32,20 @@ pub async fn publish_trigger_scan(
     archive: &str,
     started_at: Timestamp,
     requests: &[PaperlessTrigger],
+    binding: &SyncCursor,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
     let fresh = sqlx::query(
-        "insert into paperless_trigger_progress (archive_identity, last_cursor)
-         values ($1, $2)
-         on conflict (archive_identity) do update set last_cursor = excluded.last_cursor
+        "insert into paperless_trigger_progress (archive_identity, last_cursor, tag_binding_hash, highest_tag_id)
+         values ($1, $2, $3, $4)
+         on conflict (archive_identity) do update set last_cursor = excluded.last_cursor,
+            tag_binding_hash = excluded.tag_binding_hash, highest_tag_id = excluded.highest_tag_id
          where paperless_trigger_progress.last_cursor <= excluded.last_cursor",
     )
     .bind(archive)
     .bind(started_at)
+    .bind(&binding.tag_binding_hash)
+    .bind(binding.highest_tag_id)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -94,7 +105,7 @@ pub async fn schedule_pending_triggers(
     for id in ids {
         let mut tx = pool.begin().await?;
         lock_active_run_document_tx(&mut tx, id).await?;
-        let live = get_runtime_settings_from(&mut *tx).await?;
+        let live = read_runtime_settings_tx(&mut tx).await?;
         if live.workflow.paused || live.revision != settings.revision {
             tx.rollback().await?;
             break;
@@ -119,7 +130,7 @@ pub async fn schedule_pending_triggers(
         let names = request
             .try_get::<Option<Vec<String>>, _>("current_tags")?
             .unwrap_or_default();
-        let requested = live.workflow.tags.stages_requested_by_tags(&names);
+        let requested = live.workflow.stages_for_paperless_tags(&names);
         stages.retain(|stage| requested.contains(stage));
         let modified: Option<Timestamp> = request.try_get("modified_at")?;
         let tag: String = request.try_get("trigger_tag")?;
@@ -128,12 +139,14 @@ pub async fn schedule_pending_triggers(
             sql_terminal_run_statuses!(),
             r#")
                      then coalesce(pr.finished_at, pr.updated_at) end as finished,
-                    array(select j.stage::text from jobs j where j.run_id = pr.id) as jobs
+                    array(select j.stage::text from jobs j where j.run_id = pr.id
+                           and j.result->>'skip_reason' is distinct from $2) as jobs
                from pipeline_runs pr
               where pr.paperless_document_id = $1
               order by pr.created_at desc, pr.id desc limit 1"#
         ))
         .bind(id)
+        .bind(STAGE_DISABLED_REASON)
         .fetch_optional(&mut *tx)
         .await?;
         let handled = if let Some(row) = latest {
@@ -157,11 +170,14 @@ pub async fn schedule_pending_triggers(
                 append_audit_tx(&mut tx, event).await?;
                 created += 1;
             } else {
-                let jobs: Vec<String> =
-                    sqlx::query_scalar("select stage from jobs where run_id = $1")
-                        .bind(run.run_id)
-                        .fetch_all(&mut *tx)
-                        .await?;
+                let jobs: Vec<String> = sqlx::query_scalar(
+                    "select stage from jobs where run_id = $1
+                        and result->>'skip_reason' is distinct from $2",
+                )
+                .bind(run.run_id)
+                .bind(STAGE_DISABLED_REASON)
+                .fetch_all(&mut *tx)
+                .await?;
                 if !stages.iter().all(|stage| jobs.contains(&stage.to_string())) {
                     // Reusing an unrelated active run did not schedule this
                     // request. Keep it durable until the document is free.
