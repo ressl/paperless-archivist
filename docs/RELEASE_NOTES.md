@@ -38,6 +38,8 @@ changes made since the backup before resuming automatic processing.
 - Navigate beyond 500 pending reviews, follow links directly to a review and
   keep unsaved edits when refreshing or recovering from a failed request.
   The inventory and review queue now explain the next outstanding step.
+- Open the mobile menu as soon as it appears. The first click stays in effect
+  and Escape closes the menu and returns focus to its button.
 - Diagnose metadata changes using the recorded write, readable catalog names
   and field-specific warnings. Edit custom field mappings and test prompts
   against the same input before choosing a version.

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   CircleUserRound,
   LayoutDashboard,
@@ -184,11 +184,14 @@ function AppShell() {
     if (activeTab !== route.tab || !route.known) replaceLocation(routePath('dashboard'));
   }, [viewable, activeTab, route.tab, route.id, route.known]);
 
-  // A new page starts without the previous page's banners and with the mobile
-  // menu collapsed — also on browser back/forward.
+  // Collapse before paint on every page change, including back/forward. A
+  // passive reset can undo a click made as soon as the menu button appears.
+  useLayoutEffect(() => {
+    setMenuOpen(false);
+  }, [activeTab]);
+
   useEffect(() => {
     toast.clear('page');
-    setMenuOpen(false);
     if (activeTab) document.scrollingElement?.scrollTo?.(0, 0);
   }, [activeTab, toast]);
 

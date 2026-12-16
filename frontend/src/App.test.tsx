@@ -259,12 +259,36 @@ describe('<App> navigation accessibility (#431)', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('keeps an immediate first menu click and collapses the menu on history navigation', async () => {
+    // The first click can arrive between the shell mounting and its passive effects.
+    const observer = new MutationObserver(() => {
+      const toggle = screen.queryByRole('button', { name: 'Menu' });
+      if (!toggle) return;
+      observer.disconnect();
+      fireEvent.click(toggle);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    try {
+      await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
+      await heading(/Dashboard page/);
+      const menu = screen.getByRole('button', { name: 'Menu' });
+      expect(menu).toHaveAttribute('aria-expanded', 'true');
+      browserHistoryTo('/inventory');
+      await heading(/Inventory page/);
+      expect(menu).toHaveAttribute('aria-expanded', 'false');
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it('closes the mobile menu on Escape and restores focus without changing the page', async () => {
     await renderApp(makeMe(ADMIN_PERMISSIONS, ['admin']));
     const menu = screen.getByRole('button', { name: 'Menu' });
     fireEvent.click(menu);
+    expect(menu).toHaveAttribute('aria-expanded', 'true');
     const link = screen.getByRole('link', { name: 'Inventory' });
     link.focus();
+    expect(link).toHaveFocus();
     fireEvent.keyDown(link, { key: 'Escape' });
     expect(menu).toHaveAttribute('aria-expanded', 'false');
     expect(menu).toHaveFocus();
