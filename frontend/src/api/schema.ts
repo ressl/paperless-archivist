@@ -4661,7 +4661,7 @@ export interface components {
             tags?: number;
             correspondents?: number;
             document_types?: number;
-            /** @description Custom fields returned by the scan */
+            /** @description Custom fields returned by the scan, zero if unavailable. */
             custom_fields?: number;
             /** @description False when Paperless did not return a complete list and the previous custom field catalog was retained. */
             custom_fields_synced?: boolean;

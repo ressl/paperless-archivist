@@ -1196,7 +1196,9 @@ components:
         tags: { type: integer }
         correspondents: { type: integer }
         document_types: { type: integer }
-        custom_fields: { type: integer, description: Custom fields returned by the scan, zero if unavailable. }
+        custom_fields:
+          type: integer
+          description: Custom fields returned by the scan, zero if unavailable.
         custom_fields_synced:
           type: boolean
           description: False when Paperless did not return a complete list and the previous custom field catalog was retained.
