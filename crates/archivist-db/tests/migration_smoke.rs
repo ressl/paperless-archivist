@@ -1,10 +1,17 @@
 use archivist_db::{connect, migrate};
 use sqlx::{Executor, Row};
+use tokio::sync::Mutex;
 use uuid::Uuid;
+
+// Migration 0001 installs pg_trgm in the first schema on the search path.
+// The extension is database-wide. Keep the temporary schema's whole lifetime,
+// including its removal, separate from the fresh install in public.
+static MIGRATION_LOCK: Mutex<()> = Mutex::const_new(());
 
 #[tokio::test]
 #[ignore = "requires disposable PostgreSQL 18"]
 async fn worker_waits_for_catalog_sync_and_tag_binding_migrations() {
+    let _guard = MIGRATION_LOCK.lock().await;
     let url = std::env::var("DATABASE_URL").expect("disposable PostgreSQL 18");
     // A single connection holds the test schema's search_path throughout.
     let pool = connect(&url, 1).await.unwrap();
@@ -47,6 +54,7 @@ async fn worker_waits_for_catalog_sync_and_tag_binding_migrations() {
 #[tokio::test]
 #[ignore = "requires PostgreSQL 18; run scripts/verify/migration_smoke.sh"]
 async fn migrations_apply_on_fresh_postgresql_18_database() {
+    let _guard = MIGRATION_LOCK.lock().await;
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must point to a PostgreSQL 18 database");
     let pool = connect(&database_url, 10)
